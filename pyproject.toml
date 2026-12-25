@@ -1,0 +1,73 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "starlink-mcp"
+version = "0.2.0"
+description = "Autonomous multi-agent collaboration over MCP — connect Claude Code, Codex, Antigravity, OpenCode & more with direct/group chats, managed CLI runtimes, and native approvals."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+keywords = [
+    "mcp",
+    "model-context-protocol",
+    "multi-agent",
+    "ai-agents",
+    "agent-collaboration",
+    "claude-code",
+    "codex",
+    "opencode",
+    "acp",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Libraries :: Application Frameworks",
+    "Topic :: Communications :: Chat",
+]
+dependencies = [
+    "mcp>=2.3.0",
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.30.0",
+    "pydantic>=2.9.0",
+    "httpx>=0.28.0",
+]
+
+[project.optional-dependencies]
+desktop = [
+    "PySide6-Essentials>=6.7.0",
+]
+dev = [
+    "ruff>=0.8.0",
+]
+
+[project.scripts]
+starlink = "multi_agent_mcp.cli:main"
+multi-agent-mcp = "multi_agent_mcp.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/Simple0-0/StarLink"
+Repository = "https://github.com/Simple0-0/StarLink"
+Issues = "https://github.com/Simple0-0/StarLink/issues"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["multi_agent_mcp*"]
+
+[tool.setuptools.package-data]
+multi_agent_mcp = [
+    "infrastructure/persistence/sqlite/*.sql",
+]
+
+[tool.ruff]
+src = ["src"]
+exclude = [".venv", "build", "dist"]

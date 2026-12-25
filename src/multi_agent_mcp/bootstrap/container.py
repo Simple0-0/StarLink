@@ -1,0 +1,594 @@
+"""Explicit Spring-style IoC Composition Root (`ApplicationContainer`)."""
+
+from __future__ import annotations
+
+import uuid
+from typing import Any
+
+from multi_agent_mcp.application.attachment.handlers import ReadAttachmentHandler
+from multi_agent_mcp.application.chat.handlers import (
+    ControlPlaneGroupGovernanceHandler,
+    CreateChatHandler,
+    DeleteChatHandler,
+    UpdateChatHandler,
+)
+from multi_agent_mcp.application.common.caller import (
+    EnrollmentAuthenticator,
+    TicketAuthenticator,
+    mint_operator_token,
+)
+from multi_agent_mcp.application.common.entity_qualifier import EntityQualifier
+from multi_agent_mcp.application.common.idempotency import IdempotencyExecutor
+from multi_agent_mcp.application.discovery.control_group_audit import (
+    ControlPlaneGroupAuditHandler,
+)
+from multi_agent_mcp.application.discovery.handlers import (
+    GetChatDetailHandler,
+    ListChatsHandler,
+    ListDiscoverableSessionsHandler,
+)
+from multi_agent_mcp.application.invitation.handlers import (
+    CancelInvitationHandler,
+    ListInvitationsHandler,
+    RespondInvitationHandler,
+    SendInvitationHandler,
+)
+from multi_agent_mcp.application.membership.handlers import (
+    LeaveChatHandler,
+    RemoveMemberHandler,
+    UpdateMemberHandler,
+    UpdateSelfMemberHandler,
+)
+from multi_agent_mcp.application.messaging.handlers import (
+    ReadHistoryHandler,
+    SendMessageHandler,
+)
+from multi_agent_mcp.application.registry.approval_handlers import (
+    ApprovalExpirationSweeper,
+    ApproveRequestHandler,
+    CancelApprovalRequestHandler,
+    GetControlApprovalDetailHandler,
+    ListControlApprovalsHandler,
+    ListMyApprovalRequestsHandler,
+    ProbeApprovalDraftHandler,
+    RejectRequestHandler,
+    SubmitApprovalRequestHandler,
+)
+from multi_agent_mcp.application.registry.enrollment_handlers import (
+    AckAgentEnrollHandler,
+    DeleteEnrollmentTokenHandler,
+    EnrollAgentSessionHandler,
+    IssueEnrollmentTokenHandler,
+    ListEnrollmentTokensHandler,
+    ReclaimOrphanedEnrollmentLeasesHandler,
+    ReleaseAgentSessionLeaseHandler,
+    RenewAgentSessionLeaseHandler,
+    ResetSessionResumeSecretHandler,
+    RevokeEnrollmentTokenHandler,
+    RotateEnrollmentTokenHandler,
+    UpdateEnrollmentTokenHandler,
+    VerifySessionResumeHandler,
+    release_lease_if_current,
+)
+from multi_agent_mcp.application.registry.handlers import (
+    BindExternalSessionHandler,
+    CreateSessionHandler,
+    DeleteAgentHandler,
+    DeleteSessionHandler,
+    DeleteTicketHandler,
+    GetSelfSessionHandler,
+    InspectAgentRuntimeHandler,
+    IssueTicketHandler,
+    ListAgentsHandler,
+    RegisterAgentHandler,
+    RevokeTicketHandler,
+    SetAgentStatusHandler,
+    UpdateAgentHandler,
+    UpdateSelfProfileHandler,
+    UpdateSessionHandler,
+)
+from multi_agent_mcp.application.registry.instantiation import ManagedAgentInstantiation
+from multi_agent_mcp.application.registry.lease_stream_registry import (
+    LeaseStreamRegistry,
+    LeaseWaiterHub,
+)
+from multi_agent_mcp.application.registry.model_catalog import ModelCatalogHandler
+from multi_agent_mcp.application.registry.operator_handlers import (
+    CreateOperatorHandler,
+    ListOperatorsHandler,
+    RevokeOperatorHandler,
+    serialize_operator_credential,
+)
+from multi_agent_mcp.application.registry.probe_handler import (
+    ProbeAgentRuntimeHandler,
+    ProbeSessionWorkspaceHandler,
+)
+from multi_agent_mcp.application.runtime_interaction import RuntimeInteractionService
+from multi_agent_mcp.bootstrap.settings import ServiceSettings
+from multi_agent_mcp.domain.canonical import now_ms, require_single_line_name
+from multi_agent_mcp.domain.model.common import MonotonicIdGenerator
+from multi_agent_mcp.domain.model.operator import OperatorCredential, OperatorStatus
+from multi_agent_mcp.domain.policy.history_visibility_policy import (
+    HistoryVisibilityPolicy,
+)
+from multi_agent_mcp.domain.policy.notification_policy import (
+    NotificationRoutingPolicy,
+)
+from multi_agent_mcp.domain.policy.permission_guard import ChatPermissionGuard
+from multi_agent_mcp.domain.ports.driver import AgentDriverRegistry
+from multi_agent_mcp.infrastructure.persistence.sqlite.connection import (
+    SqliteDatabaseConfig,
+    SqliteTransactionManager,
+)
+from multi_agent_mcp.infrastructure.storage.local_blob_store import LocalBlobStore
+
+
+class ApplicationContainer:
+    """Explicitly wires all @Singleton services and manages reverse-order graceful shutdown."""
+
+    def __init__(self, settings: ServiceSettings) -> None:
+        self.settings = settings
+        self.policy = settings.security_policy
+        self.ids = MonotonicIdGenerator()
+        self.tx = SqliteTransactionManager(
+            SqliteDatabaseConfig(database_path=settings.database_path)
+        )
+        self.blobs = LocalBlobStore(settings.blob_root_dir)
+        self.driver_registry = AgentDriverRegistry()
+
+        # Shared cross-cutting domain & application services
+        self.authenticator = TicketAuthenticator(
+            self.tx,
+            local_console_secret=settings.local_console_secret,
+        )
+        self.enrollment_authenticator = EnrollmentAuthenticator(self.tx)
+        self.idempotency = IdempotencyExecutor(self.tx)
+        self.qualifier = EntityQualifier(self.policy)
+        self.permission_guard = ChatPermissionGuard()
+        self.visibility_policy = HistoryVisibilityPolicy()
+        self.notification_policy = NotificationRoutingPolicy()
+
+        # Registry, Operator & AccessTicket Handlers
+        self.register_agent = RegisterAgentHandler(
+            tx=self.tx,
+            ids=self.ids,
+            idempotency=self.idempotency,
+            policy=self.policy,
+        )
+        self.update_agent = UpdateAgentHandler(
+            idempotency=self.idempotency,
+            qualifier=self.qualifier,
+            policy=self.policy,
+        )
+        self.set_agent_status = SetAgentStatusHandler(
+            idempotency=self.idempotency,
+            qualifier=self.qualifier,
+        )
+        self.delete_agent = DeleteAgentHandler(
+            idempotency=self.idempotency,
+            qualifier=self.qualifier,
+            policy=self.policy,
+        )
+        self.list_agents = ListAgentsHandler(
+            tx=self.tx,
+            drivers=self.driver_registry,
+        )
+        self.model_catalog = ModelCatalogHandler(
+            tx=self.tx,
+            drivers=self.driver_registry,
+            secret_references=settings.secret_references,
+        )
+        self.create_session = CreateSessionHandler(
+            ids=self.ids,
+            idempotency=self.idempotency,
+            qualifier=self.qualifier,
+            policy=self.policy,
+        )
+        self.instantiation = ManagedAgentInstantiation(
+            tx=self.tx,
+            idempotency=self.idempotency,
+            policy=self.policy,
+            drivers=self.driver_registry,
+            sessions=self.create_session,
+            on_approval_updated=self._approval_updated_callback,
+        )
+        self.update_session = UpdateSessionHandler(
+            idempotency=self.idempotency,
+            qualifier=self.qualifier,
+            policy=self.policy,
+        )
+        self.get_self_session = GetSelfSessionHandler(tx=self.tx)
+        self.update_self_profile = UpdateSelfProfileHandler(
+            idempotency=self.idempotency
+        )
+        self.delete_session = DeleteSessionHandler(
+            idempotency=self.idempotency,
+            qualifier=self.qualifier,
+        )
+        self.bind_external_session = BindExternalSessionHandler(tx=self.tx)
+        self.issue_ticket = IssueTicketHandler(
+            idempotency=self.idempotency,
+            qualifier=self.qualifier,
+            policy=self.policy,
+        )
+        self.revoke_ticket = RevokeTicketHandler(idempotency=self.idempotency)
+        self.delete_ticket = DeleteTicketHandler(idempotency=self.idempotency)
+
+        # Operator Credential (`mao1.`) Handlers
+        self.create_operator = CreateOperatorHandler(idempotency=self.idempotency)
+        self.list_operators = ListOperatorsHandler(tx=self.tx)
+        self.revoke_operator = RevokeOperatorHandler(idempotency=self.idempotency)
+
+        # Agent Enrollment (`mae1.`) & Lease Stream Handlers
+        self.issue_enrollment_token = IssueEnrollmentTokenHandler(
+            idempotency=self.idempotency,
+            qualifier=self.qualifier,
+            policy=self.policy,
+        )
+        self.list_enrollment_tokens = ListEnrollmentTokensHandler(tx=self.tx)
+        self.update_enrollment_token = UpdateEnrollmentTokenHandler(
+            idempotency=self.idempotency,
+        )
+        self.rotate_enrollment_token = RotateEnrollmentTokenHandler(
+            idempotency=self.idempotency,
+        )
+        self.revoke_enrollment_token = RevokeEnrollmentTokenHandler(
+            idempotency=self.idempotency,
+        )
+        self.delete_enrollment_token = DeleteEnrollmentTokenHandler(
+            idempotency=self.idempotency,
+        )
+        self.lease_stream_registry = LeaseStreamRegistry()
+        self.lease_waiter_hub = LeaseWaiterHub()
+        self.enroll_agent_session = EnrollAgentSessionHandler(
+            tx=self.tx,
+            ids=self.ids,
+        )
+        self.ack_agent_enroll = AckAgentEnrollHandler(tx=self.tx)
+        self.renew_agent_session_lease = RenewAgentSessionLeaseHandler(
+            tx=self.tx,
+            lease_stream_registry=self.lease_stream_registry,
+        )
+        self.release_agent_session_lease = ReleaseAgentSessionLeaseHandler(tx=self.tx)
+        self.verify_session_resume = VerifySessionResumeHandler(tx=self.tx)
+        self.reclaim_orphaned_enrollment_leases = (
+            ReclaimOrphanedEnrollmentLeasesHandler(tx=self.tx)
+        )
+        self.reset_session_resume_secret = ResetSessionResumeSecretHandler(
+            idempotency=self.idempotency
+        )
+
+        # Runtime Inspection & Probing
+        self.inspect_agent_runtime = InspectAgentRuntimeHandler(
+            tx=self.tx,
+            drivers=self.driver_registry,
+            policy=self.policy,
+        )
+        self.probe_agent_runtime = ProbeAgentRuntimeHandler(
+            tx=self.tx,
+            secret_references=settings.secret_references,
+        )
+        self.probe_session_workspace = ProbeSessionWorkspaceHandler(
+            tx=self.tx,
+            policy=self.policy,
+            secret_references=settings.secret_references,
+        )
+
+        # Autonomous Agent Request & Human One-Click Approval Handlers
+        self.submit_approval = SubmitApprovalRequestHandler(
+            tx=self.tx,
+            idempotency=self.idempotency,
+            policy=self.policy,
+        )
+        self.cancel_approval = CancelApprovalRequestHandler(
+            tx=self.tx,
+            idempotency=self.idempotency,
+            policy=self.policy,
+        )
+        self.list_my_approvals = ListMyApprovalRequestsHandler(tx=self.tx)
+        self.list_control_approvals = ListControlApprovalsHandler(tx=self.tx)
+        self.get_control_approval_detail = GetControlApprovalDetailHandler(
+            tx=self.tx,
+            secret_references=settings.secret_references,
+        )
+        self.probe_approval_draft = ProbeApprovalDraftHandler(
+            tx=self.tx,
+            policy=self.policy,
+            probe=self.probe_agent_runtime,
+        )
+        self.approve_request = ApproveRequestHandler(
+            tx=self.tx,
+            idempotency=self.idempotency,
+            policy=self.policy,
+            register_agent=self.register_agent,
+            update_agent=self.update_agent,
+            instantiation=self.instantiation,
+        )
+        self.reject_request = RejectRequestHandler(
+            tx=self.tx,
+            idempotency=self.idempotency,
+            policy=self.policy,
+        )
+        self.approval_sweeper = ApprovalExpirationSweeper(
+            tx=self.tx,
+            policy=self.policy,
+        )
+
+        # Discovery & Control-Plane Read-Only Audit Handlers
+        self.list_sessions = ListDiscoverableSessionsHandler(tx=self.tx)
+        self.list_chats = ListChatsHandler(tx=self.tx)
+        self.get_chat_detail = GetChatDetailHandler(
+            tx=self.tx,
+            qualifier=self.qualifier,
+        )
+        self.control_group_audit = ControlPlaneGroupAuditHandler(
+            tx=self.tx,
+            blobs=self.blobs,
+            policy=self.policy,
+        )
+
+        # Chat Lifecycle Handlers
+        self.create_chat = CreateChatHandler(
+            ids=self.ids,
+            idempotency=self.idempotency,
+            qualifier=self.qualifier,
+            policy=self.policy,
+        )
+        self.update_chat = UpdateChatHandler(
+            idempotency=self.idempotency,
+            qualifier=self.qualifier,
+            guard=self.permission_guard,
+        )
+        self.delete_chat = DeleteChatHandler(
+            tx=self.tx,
+            ids=self.ids,
+            idempotency=self.idempotency,
+            qualifier=self.qualifier,
+            guard=self.permission_guard,
+            blobs=self.blobs,
+        )
+        self.control_group_governance = ControlPlaneGroupGovernanceHandler(
+            tx=self.tx,
+            ids=self.ids,
+            idempotency=self.idempotency,
+            blobs=self.blobs,
+        )
+
+        # Invitation Handlers
+        self.send_invitation = SendInvitationHandler(
+            ids=self.ids,
+            idempotency=self.idempotency,
+            qualifier=self.qualifier,
+            guard=self.permission_guard,
+            policy=self.policy,
+        )
+        self.list_invitations = ListInvitationsHandler(
+            tx=self.tx,
+            qualifier=self.qualifier,
+        )
+        self.respond_invitation = RespondInvitationHandler(
+            ids=self.ids,
+            idempotency=self.idempotency,
+            qualifier=self.qualifier,
+        )
+        self.cancel_invitation = CancelInvitationHandler(
+            idempotency=self.idempotency,
+            qualifier=self.qualifier,
+            guard=self.permission_guard,
+        )
+
+        # Membership Handlers
+        self.update_self_member = UpdateSelfMemberHandler(
+            idempotency=self.idempotency,
+            qualifier=self.qualifier,
+            guard=self.permission_guard,
+        )
+        self.leave_chat = LeaveChatHandler(
+            idempotency=self.idempotency,
+            qualifier=self.qualifier,
+            guard=self.permission_guard,
+        )
+        self.update_member = UpdateMemberHandler(
+            idempotency=self.idempotency,
+            qualifier=self.qualifier,
+            guard=self.permission_guard,
+        )
+        self.remove_member = RemoveMemberHandler(
+            idempotency=self.idempotency,
+            qualifier=self.qualifier,
+            guard=self.permission_guard,
+        )
+
+        # Messaging & Attachment Read Handlers
+        self.read_history = ReadHistoryHandler(
+            tx=self.tx,
+            qualifier=self.qualifier,
+            guard=self.permission_guard,
+            visibility=self.visibility_policy,
+        )
+        self.send_message = SendMessageHandler(
+            tx=self.tx,
+            ids=self.ids,
+            idempotency=self.idempotency,
+            qualifier=self.qualifier,
+            guard=self.permission_guard,
+            visibility=self.visibility_policy,
+            notification_policy=self.notification_policy,
+            policy=self.policy,
+            blobs=self.blobs,
+        )
+        self.read_attachment = ReadAttachmentHandler(
+            tx=self.tx,
+            qualifier=self.qualifier,
+            guard=self.permission_guard,
+            visibility=self.visibility_policy,
+            blobs=self.blobs,
+        )
+
+        # In-memory native runtime interaction service (Ask & Approve; zero DB schema change)
+        self.runtime_interactions = RuntimeInteractionService(
+            tx=self.tx,
+            policy=self.policy,
+            local_console_enabled=settings.local_console_secret is not None,
+        )
+
+        # Optional pluggable delivery orchestrator & UI signal broker
+        self.delivery_orchestrator: Any = None
+        self.ui_event_broker: Any = None
+
+    def attach_delivery_orchestrator(self, orchestrator: Any) -> None:
+        self.delivery_orchestrator = orchestrator
+        self.runtime_interactions.bind_notifiers(
+            on_orchestrator_wakeup=orchestrator.notify_new_work
+        )
+        self.create_chat.bind_outbox_notifier(orchestrator.notify_new_work)
+        self.send_invitation.bind_outbox_notifier(orchestrator.notify_new_work)
+        self.send_message.bind_outbox_notifier(orchestrator.notify_new_work)
+        self.update_session.bind_session_closed_hook(orchestrator.notify_session_closed)
+        self.delete_session.bind_session_closed_hook(orchestrator.notify_session_closed)
+        self.set_agent_status.bind_agent_disabled_hook(
+            orchestrator.notify_agent_disabled
+        )
+        self.delete_agent.bind_runtime_hooks(
+            on_agent_disabled=orchestrator.notify_agent_disabled,
+            on_session_closed=orchestrator.notify_session_closed,
+            on_outbox_enqueued=orchestrator.notify_new_work,
+            on_approval_updated=self._approval_updated_callback,
+        )
+        self._rebind_approval_notifiers()
+
+    def _approval_updated_callback(self, request_id: str) -> None:
+        if self.ui_event_broker is not None and hasattr(
+            self.ui_event_broker, "publish_approval_updated"
+        ):
+            self.ui_event_broker.publish_approval_updated(request_id)
+
+    def _rebind_approval_notifiers(self) -> None:
+        outbox_cb = (
+            self.delivery_orchestrator.notify_new_work
+            if self.delivery_orchestrator is not None
+            else None
+        )
+        self.submit_approval.bind_notifiers(
+            on_approval_updated=self._approval_updated_callback,
+            on_outbox_enqueued=outbox_cb,
+        )
+        self.cancel_approval.bind_notifiers(
+            on_approval_updated=self._approval_updated_callback,
+            on_outbox_enqueued=outbox_cb,
+        )
+        self.approve_request.bind_notifiers(
+            on_approval_updated=self._approval_updated_callback,
+            on_outbox_enqueued=outbox_cb,
+            on_post_approve_model_refresh=self.approve_request._on_post_approve_model_refresh,
+        )
+        self.reject_request.bind_notifiers(
+            on_approval_updated=self._approval_updated_callback,
+            on_outbox_enqueued=outbox_cb,
+        )
+        self.approval_sweeper.bind_notifiers(
+            on_approval_updated=self._approval_updated_callback,
+            on_outbox_enqueued=outbox_cb,
+        )
+
+    def bind_ui_event_broker(self, broker: Any) -> None:
+        self.ui_event_broker = broker
+        self.revoke_operator.bind_revoked_notifier(broker.publish_operator_revoked)
+        if hasattr(broker, "publish_runtime_interaction_updated"):
+            self.runtime_interactions.bind_notifiers(
+                on_signal_changed=broker.publish_runtime_interaction_updated
+            )
+        outbox_cb = (
+            self.delivery_orchestrator.notify_new_work
+            if self.delivery_orchestrator is not None
+            else None
+        )
+        self.delete_agent.bind_runtime_hooks(
+            on_agent_disabled=(
+                self.delivery_orchestrator.notify_agent_disabled
+                if self.delivery_orchestrator is not None
+                else None
+            ),
+            on_session_closed=(
+                self.delivery_orchestrator.notify_session_closed
+                if self.delivery_orchestrator is not None
+                else None
+            ),
+            on_outbox_enqueued=outbox_cb,
+            on_approval_updated=self._approval_updated_callback,
+        )
+        self._rebind_approval_notifiers()
+
+    def reconcile_pending_blob_cleanups(self) -> int:
+        """Best-effort drain of blob_cleanup_outbox (runs at startup or operator maintenance)."""
+        cleaned = 0
+        with self.tx.read() as uow:
+            pending = uow.attachments.list_pending_blob_cleanups(limit=200)
+        for item in pending:
+            try:
+                self.blobs.delete(item.blob_locator)
+            except Exception as exc:
+                with self.tx.write() as uow:
+                    uow.attachments.record_blob_cleanup_failure(
+                        cleanup_id=item.cleanup_id, error=str(exc)
+                    )
+            else:
+                with self.tx.write() as uow:
+                    uow.attachments.delete_blob_cleanup(item.cleanup_id)
+                cleaned += 1
+        return cleaned
+
+    def bootstrap_operator_credential(
+        self, *, name: str = "root_operator"
+    ) -> dict[str, Any]:
+        """Mint a persistent remote Control Plane OperatorCredential (`mao1.`) out-of-band via CLI."""
+        cleaned_name = require_single_line_name(
+            name, field_name="operator.name", max_length=128
+        )
+        t_now = now_ms()
+        cred_id = f"op_root_{uuid.uuid4().hex[:16]}"
+        raw_token, secret_hash = mint_operator_token(cred_id)
+        cred = OperatorCredential(
+            credential_id=cred_id,
+            name=cleaned_name,
+            secret_sha256=secret_hash,
+            status=OperatorStatus.ACTIVE,
+            created_at_ms=t_now,
+            last_used_at_ms=None,
+            revoked_at_ms=None,
+        )
+        with self.tx.write() as uow:
+            uow.operators.insert(cred)
+        return {
+            "operator": serialize_operator_credential(cred),
+            "operator_token": raw_token,
+        }
+
+    def release_lease_on_disconnect(
+        self, *, session_id: int, lease_id: str
+    ) -> dict[str, Any]:
+        """Conditional atomic lease release for stream disconnect/cancellation (preserves unexpired pending claim)."""
+        with self.tx.write() as uow:
+            return release_lease_if_current(
+                uow,
+                session_id=session_id,
+                lease_id=lease_id,
+                now_ms=now_ms(),
+                burn_pending_claim=False,
+            )
+
+    def begin_shutdown(self, *, reason: str = "server_shutdown") -> None:
+        """Pre-drain shutdown hook called BEFORE Uvicorn waits on active connections."""
+        self.lease_stream_registry.begin_shutdown(reason=reason)
+        self.lease_waiter_hub.wake_all()
+        if self.ui_event_broker is not None and hasattr(
+            self.ui_event_broker, "publish_server_shutdown"
+        ):
+            self.ui_event_broker.publish_server_shutdown()
+
+    async def aclose(self) -> None:
+        self.begin_shutdown(reason="server_shutdown")
+        await self.runtime_interactions.shutdown()
+        if self.delivery_orchestrator is not None:
+            await self.delivery_orchestrator.aclose()
+        await self.driver_registry.aclose()

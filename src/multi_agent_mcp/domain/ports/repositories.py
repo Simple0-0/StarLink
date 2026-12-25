@@ -1,0 +1,637 @@
+"""Repository and Unit-of-Work Protocols isolating domain/application from SQL details."""
+
+from __future__ import annotations
+
+from contextlib import AbstractContextManager
+from typing import Protocol, runtime_checkable
+
+from multi_agent_mcp.domain.model.agent import (
+    AgentSession,
+    ModelCatalogProjection,
+    RegisteredAgent,
+)
+from multi_agent_mcp.domain.model.approval import (
+    ApprovalKind,
+    ApprovalRequest,
+    ApprovalStatus,
+)
+from multi_agent_mcp.domain.model.chat import (
+    Chat,
+    ChatKind,
+    ChatMember,
+    MemberDeliveryState,
+)
+from multi_agent_mcp.domain.model.common import DeliveryTiming, Principal
+from multi_agent_mcp.domain.model.delivery import (
+    ChatWakeupState,
+    DeliveryGuarantee,
+    DeliveryStatus,
+    DeliveryTask,
+    RuntimeLeaseState,
+    SessionRuntimeLease,
+)
+from multi_agent_mcp.domain.model.invitation import ChatInvitation, InvitationStatus
+from multi_agent_mcp.domain.model.message import (
+    BlobCleanupEntry,
+    ChatAttachment,
+    ChatEvent,
+    ChatMessage,
+    CommandLedgerEntry,
+)
+from multi_agent_mcp.domain.model.operator import OperatorCredential, OperatorStatus
+from multi_agent_mcp.domain.model.ticket import (
+    AccessTicket,
+    AgentEnrollmentToken,
+    EnrollmentTokenStatus,
+    TicketStatus,
+)
+
+
+@runtime_checkable
+class AgentRepository(Protocol):
+    def insert(self, agent: RegisteredAgent) -> None: ...
+    def update(self, agent: RegisteredAgent, *, expected_version: int) -> None: ...
+    def update_model_catalog_cas(
+        self,
+        *,
+        agent_id: int,
+        catalog: ModelCatalogProjection,
+        expected_version: int,
+    ) -> bool:
+        """Update model_catalog_json without bumping agent.version when agent version still matches."""
+        ...
+
+    def delete(self, agent_id: int) -> None: ...
+    def get_by_id(self, agent_id: int) -> RegisteredAgent | None: ...
+    def list_agents(
+        self,
+        *,
+        include_disabled: bool = False,
+        keyword: str | None = None,
+        after_id: int = 0,
+        limit: int = 50,
+    ) -> tuple[RegisteredAgent, ...]: ...
+
+
+@runtime_checkable
+class ApprovalRepository(Protocol):
+    def insert(self, req: ApprovalRequest) -> None: ...
+    def update(self, req: ApprovalRequest, *, expected_version: int) -> None: ...
+    def get_by_id(self, request_id: str) -> ApprovalRequest | None: ...
+    def find_pending_duplicate(
+        self,
+        *,
+        requester_session_id: int,
+        kind: ApprovalKind,
+        dedup_key: str,
+        target_agent_id: int | None = None,
+    ) -> ApprovalRequest | None: ...
+    def list_requests(
+        self,
+        *,
+        requester_session_id: int | None = None,
+        status: ApprovalStatus | None = None,
+        kind: ApprovalKind | None = None,
+        target_agent_id: int | None = None,
+        after_id: str = "",
+        limit: int = 50,
+    ) -> tuple[ApprovalRequest, ...]: ...
+    def count_pending(self) -> int: ...
+    def list_expired_pending(
+        self, *, now_ms: int, limit: int = 100
+    ) -> tuple[ApprovalRequest, ...]: ...
+
+
+@runtime_checkable
+class OperatorCredentialRepository(Protocol):
+    def insert(self, cred: OperatorCredential) -> None: ...
+    def get_by_id(self, credential_id: str) -> OperatorCredential | None: ...
+    def list_credentials(
+        self,
+        *,
+        status: OperatorStatus | None = None,
+        limit: int = 100,
+    ) -> tuple[OperatorCredential, ...]: ...
+    def touch_last_used(self, *, credential_id: str, now_ms: int) -> None: ...
+    def revoke(self, *, credential_id: str, now_ms: int) -> bool: ...
+
+
+@runtime_checkable
+class EnrollmentTokenRepository(Protocol):
+    def insert(self, token: AgentEnrollmentToken) -> None: ...
+    def update(self, token: AgentEnrollmentToken, *, expected_version: int) -> None: ...
+    def delete(self, enrollment_id: str) -> None: ...
+    def delete_for_agent(self, agent_id: int) -> tuple[str, ...]: ...
+    def get_by_id(self, enrollment_id: str) -> AgentEnrollmentToken | None: ...
+    def list_tokens(
+        self,
+        *,
+        agent_id: int | None = None,
+        status: EnrollmentTokenStatus | None = None,
+        limit: int = 100,
+    ) -> tuple[AgentEnrollmentToken, ...]: ...
+
+
+@runtime_checkable
+class AgentSessionRepository(Protocol):
+    def insert(self, session: AgentSession) -> None: ...
+    def update(self, session: AgentSession, *, expected_version: int) -> None: ...
+    def delete(self, session_id: int) -> None: ...
+    def get_by_id(self, session_id: int) -> AgentSession | None: ...
+    def find_by_enrollment_request(
+        self, *, enrollment_id: str, request_id: str
+    ) -> AgentSession | None: ...
+    def find_active_by_enrollment_identity_key(
+        self, *, enrollment_id: str, key_sha256: str
+    ) -> AgentSession | None: ...
+    def count_live_leases_for_agent(
+        self,
+        *,
+        agent_id: int,
+        now_ms: int,
+        exclude_session_id: int | None = None,
+    ) -> int: ...
+    def list_sessions_with_active_lease(
+        self, *, after_id: int = 0, limit: int = 200
+    ) -> tuple[AgentSession, ...]: ...
+    def clear_leases_for_enrollment(
+        self, *, enrollment_id: str, now_ms: int
+    ) -> tuple[str, ...]: ...
+    def list_sessions(
+        self,
+        *,
+        agent_id: int | None = None,
+        enrollment_id: str | None = None,
+        discoverable_only: bool = False,
+        active_only: bool = True,
+        keyword: str | None = None,
+        after_id: int = 0,
+        limit: int = 50,
+    ) -> tuple[AgentSession, ...]: ...
+
+
+@runtime_checkable
+class SessionRuntimeLeaseRepository(Protocol):
+    def get_by_session(self, session_id: int) -> SessionRuntimeLease | None: ...
+    def count_live_for_agent(
+        self,
+        *,
+        agent_id: int,
+        now_ms: int,
+        exclude_session_id: int | None = None,
+    ) -> int: ...
+    def acquire_or_takeover(
+        self,
+        *,
+        session_id: int,
+        runtime_instance_id: str,
+        owner_worker_id: str,
+        runtime_fingerprint: str,
+        lease_expires_at_ms: int,
+        now_ms: int,
+    ) -> tuple[SessionRuntimeLease | None, str | None]:
+        """Atomically acquire ownership when unowned or expired; returns `(lease, replaced_runtime_id)`."""
+        ...
+
+    def update_state_and_renew(
+        self,
+        *,
+        session_id: int,
+        runtime_instance_id: str,
+        owner_worker_id: str,
+        state: RuntimeLeaseState,
+        lease_expires_at_ms: int,
+        now_ms: int,
+        update_last_activity: bool = False,
+    ) -> bool: ...
+
+    def release(
+        self,
+        *,
+        session_id: int,
+        runtime_instance_id: str,
+        owner_worker_id: str | None = None,
+    ) -> bool: ...
+
+
+@runtime_checkable
+class TicketRepository(Protocol):
+    def insert(self, ticket: AccessTicket) -> None: ...
+    def update(self, ticket: AccessTicket, *, expected_version: int) -> None: ...
+    def delete(self, ticket_id: str) -> None: ...
+    def delete_for_session(self, session_id: int) -> tuple[str, ...]: ...
+    def get_by_id(self, ticket_id: str) -> AccessTicket | None: ...
+    def revoke_for_runtime(
+        self, *, runtime_instance_id: str, now_ms: int
+    ) -> tuple[str, ...]: ...
+    def revoke_managed_runtime_tickets_for_session(
+        self, *, session_id: int, now_ms: int
+    ) -> tuple[str, ...]: ...
+    def revoke_managed_runtime_tickets_for_agent(
+        self, *, agent_id: int, now_ms: int
+    ) -> tuple[str, ...]: ...
+    def revoke_orphaned_managed_runtime_tickets(
+        self, *, now_ms: int
+    ) -> tuple[str, ...]: ...
+    def extend_managed_runtime_ticket_expiry(
+        self,
+        *,
+        ticket_id: str,
+        expected_version: int,
+        new_expires_at_ms: int,
+        now_ms: int,
+    ) -> bool: ...
+    def revoke_for_enrollment(
+        self, *, enrollment_id: str, now_ms: int
+    ) -> tuple[str, ...]: ...
+    def revoke_for_session_lease(
+        self, *, session_id: int, lease_id: str, now_ms: int
+    ) -> tuple[str, ...]: ...
+    def revoke_enrollment_tickets_for_session(
+        self, *, session_id: int, now_ms: int
+    ) -> tuple[str, ...]: ...
+    def list_tickets(
+        self,
+        *,
+        session_id: int | None = None,
+        status: TicketStatus | None = None,
+        limit: int = 100,
+    ) -> tuple[AccessTicket, ...]: ...
+
+
+@runtime_checkable
+class ChatRepository(Protocol):
+    def insert(self, chat: Chat) -> None: ...
+    def update(self, chat: Chat, *, expected_version: int) -> None: ...
+    def get_by_id(self, chat_id: int) -> Chat | None: ...
+    def get_chat_kind(self, chat_id: int) -> ChatKind | None: ...
+    def get_active_direct_by_pair_key(self, pair_key: str) -> Chat | None: ...
+    def list_groups_for_control_plane(
+        self,
+        *,
+        chat_kind: ChatKind | None = ChatKind.GROUP,
+        status: str | None = None,
+        keyword: str | None = None,
+        after_id: int = 0,
+        limit: int = 100,
+    ) -> tuple[Chat, ...]: ...
+    def list_accessible_for_principal(
+        self,
+        *,
+        principal: Principal,
+        chat_kind: ChatKind | None = None,
+        keyword: str | None = None,
+        after_id: int = 0,
+        limit: int = 50,
+    ) -> tuple[Chat, ...]: ...
+
+
+@runtime_checkable
+class MemberRepository(Protocol):
+    def insert(self, member: ChatMember) -> None: ...
+    def update(self, member: ChatMember, *, expected_version: int) -> None: ...
+    def get_by_id(self, *, chat_id: int, member_id: int) -> ChatMember | None: ...
+    def get_by_principal(
+        self, *, chat_id: int, principal: Principal
+    ) -> ChatMember | None: ...
+    def list_by_chat(
+        self, *, chat_id: int, active_only: bool = True
+    ) -> tuple[ChatMember, ...]: ...
+    def count_active_chats_for_principal(self, principal: Principal) -> int: ...
+    def list_owned_active_groups_for_principal(
+        self, principal: Principal
+    ) -> tuple[Chat, ...]: ...
+    def has_any_direct_chat_membership(self, principal: Principal) -> bool: ...
+
+
+@runtime_checkable
+class DeliveryStateRepository(Protocol):
+    def insert(self, state: MemberDeliveryState) -> None: ...
+    def update(self, state: MemberDeliveryState, *, expected_version: int) -> None: ...
+    def get_for_epoch(
+        self, *, member_id: int, joined_after_sequence: int
+    ) -> MemberDeliveryState | None: ...
+    def list_active_for_chat(
+        self, *, chat_id: int
+    ) -> tuple[MemberDeliveryState, ...]: ...
+    def count_active_bindings_for_session(
+        self,
+        *,
+        session_id: int,
+        exclude_chat_id: int | None = None,
+    ) -> int: ...
+    def detach_session(self, *, session_id: int, now_ms: int) -> int: ...
+
+
+@runtime_checkable
+class InvitationRepository(Protocol):
+    def insert(self, invitation: ChatInvitation) -> None: ...
+    def update(self, invitation: ChatInvitation, *, expected_version: int) -> None: ...
+    def get_by_id(self, invitation_id: int) -> ChatInvitation | None: ...
+    def list_invitations(
+        self,
+        *,
+        chat_id: int | None = None,
+        target_principal: Principal | None = None,
+        status: InvitationStatus | None = None,
+        after_id: int = 0,
+        limit: int = 50,
+    ) -> tuple[ChatInvitation, ...]: ...
+    def cancel_all_pending_for_chat(
+        self,
+        *,
+        chat_id: int,
+        settled_event_sequence: int,
+        reason: str,
+        now_ms: int,
+    ) -> int: ...
+
+
+@runtime_checkable
+class EventRepository(Protocol):
+    def append(self, event: ChatEvent) -> None: ...
+    def list_by_chat(
+        self, *, chat_id: int, after_sequence: int = 0, limit: int = 200
+    ) -> tuple[ChatEvent, ...]: ...
+
+
+@runtime_checkable
+class MessageRepository(Protocol):
+    def insert(self, message: ChatMessage) -> None: ...
+    def get_by_id(self, *, chat_id: int, message_id: int) -> ChatMessage | None: ...
+    def get_by_global_id(self, message_id: int) -> ChatMessage | None: ...
+    def get_by_ids(
+        self, *, chat_id: int, message_ids: tuple[int, ...]
+    ) -> tuple[ChatMessage, ...]: ...
+    def get_latest_visible(
+        self, *, chat_id: int, min_sequence: int, max_sequence: int | None = None
+    ) -> ChatMessage | None: ...
+    def query_window(
+        self,
+        *,
+        chat_id: int,
+        min_sequence: int,
+        max_sequence: int | None,
+        before_sequence: int | None,
+        after_sequence: int | None,
+        sender_name: str | None,
+        keyword: str | None,
+        limit: int,
+    ) -> tuple[tuple[ChatMessage, ...], bool, bool]: ...
+    def count_matching(
+        self,
+        *,
+        chat_id: int,
+        min_sequence: int,
+        max_sequence: int | None = None,
+        before_sequence: int | None = None,
+        after_sequence: int | None = None,
+        sender_name: str | None = None,
+        keyword: str | None = None,
+    ) -> int: ...
+    def count_in_range(
+        self,
+        *,
+        chat_id: int,
+        after_sequence: int,
+        through_sequence: int,
+    ) -> int: ...
+
+
+@runtime_checkable
+class AttachmentRepository(Protocol):
+    def insert(self, attachment: ChatAttachment) -> None: ...
+    def update(self, attachment: ChatAttachment, *, expected_version: int) -> None: ...
+    def get_by_id(self, attachment_id: int) -> ChatAttachment | None: ...
+    def list_by_message_ids(
+        self, message_ids: tuple[int, ...]
+    ) -> dict[int, tuple[ChatAttachment, ...]]: ...
+    def list_by_chat(self, *, chat_id: int) -> tuple[ChatAttachment, ...]: ...
+    def enqueue_blob_cleanup(
+        self, *, cleanup_id: int, blob_locator: str, reason: str, now_ms: int
+    ) -> None: ...
+    def list_pending_blob_cleanups(
+        self, *, limit: int = 100
+    ) -> tuple[BlobCleanupEntry, ...]: ...
+    def delete_blob_cleanup(self, cleanup_id: int) -> None: ...
+    def record_blob_cleanup_failure(self, *, cleanup_id: int, error: str) -> None: ...
+
+
+@runtime_checkable
+class CommandLedgerRepository(Protocol):
+    def get(self, command_identity_sha256: str) -> CommandLedgerEntry | None: ...
+    def insert(self, entry: CommandLedgerEntry) -> None: ...
+
+
+@runtime_checkable
+class DeliveryTaskRepository(Protocol):
+    def insert(self, task: DeliveryTask) -> None: ...
+    def coalesce_pending_chat_message_task(
+        self,
+        *,
+        chat_id: int,
+        member_id: int,
+        joined_after_sequence: int,
+        through_sequence: int,
+        delivery_timing: DeliveryTiming,
+        now_ms: int,
+        defer_until_ms: int | None = None,
+    ) -> tuple[bool, int | None]:
+        """Coalesce into unfrozen tail respecting delivery_timing & event_sequence; returns `(coalesced, tail_through_seq)`."""
+        ...
+
+    def get_by_id(self, delivery_id: str) -> DeliveryTask | None: ...
+    def get_by_input_uuid(self, input_uuid: str) -> DeliveryTask | None: ...
+    def list_tasks_for_control_plane(
+        self,
+        *,
+        include_direct_chats: bool = True,
+        chat_id: int | None = None,
+        status: DeliveryStatus | None = None,
+        limit: int = 100,
+    ) -> tuple[DeliveryTask, ...]: ...
+    def count_active_claimed_for_session(
+        self, *, session_id: int, now_ms: int
+    ) -> int: ...
+    def has_blocking_task_for_participation(
+        self,
+        *,
+        candidate: DeliveryTask,
+        allow_mid_turn_append: bool,
+    ) -> bool: ...
+    def has_ready_later_task_for_session(
+        self,
+        *,
+        session_id: int,
+        exclude_delivery_id: str,
+        now_ms: int,
+        before_or_at_created_ms: int | None = None,
+    ) -> bool: ...
+    def list_claimable_candidates(
+        self, *, now_ms: int, limit: int = 50
+    ) -> tuple[DeliveryTask, ...]: ...
+    def list_expired_claimed_tasks(
+        self, *, now_ms: int, limit: int = 50
+    ) -> tuple[DeliveryTask, ...]: ...
+    def max_frozen_end_sequence(
+        self,
+        *,
+        chat_id: int,
+        member_id: int,
+        joined_after_sequence: int,
+    ) -> int: ...
+    def list_frozen_tasks_after_sequence(
+        self,
+        *,
+        chat_id: int,
+        member_id: int,
+        joined_after_sequence: int,
+        after_sequence: int,
+    ) -> tuple[DeliveryTask, ...]: ...
+    def update_pending_timing(
+        self,
+        *,
+        delivery_id: str,
+        delivery_timing: DeliveryTiming,
+        expected_version: int,
+        now_ms: int,
+    ) -> bool: ...
+    def claim_task(
+        self,
+        *,
+        delivery_id: str,
+        worker_id: str,
+        claimed_by_runtime_id: str | None,
+        input_uuid: str,
+        lease_expires_at_ms: int,
+        expected_version: int,
+        now_ms: int,
+        delivery_timing: DeliveryTiming | None = None,
+        batch_origin_sequence: int | None = None,
+        batch_end_sequence: int | None = None,
+        frozen_end_sequence: int | None = None,
+        frozen_page_index: int | None = None,
+        frozen_total_pages: int | None = None,
+        frozen_has_more_pages: bool = False,
+        frozen_message_ids: tuple[int, ...] | None = None,
+        continuation_task: DeliveryTask | None = None,
+    ) -> DeliveryTask | None: ...
+    def mark_dispatching(
+        self,
+        *,
+        delivery_id: str,
+        worker_id: str,
+        claimed_by_runtime_id: str | None,
+        expected_version: int,
+        now_ms: int,
+    ) -> DeliveryTask | None: ...
+    def yield_unstarted_claim(
+        self,
+        *,
+        delivery_id: str,
+        worker_id: str,
+        claimed_by_runtime_id: str | None,
+        input_uuid: str,
+        expected_version: int,
+        now_ms: int,
+    ) -> bool: ...
+    def renew_lease(
+        self,
+        *,
+        delivery_id: str,
+        worker_id: str,
+        expected_version: int,
+        new_lease_expires_at_ms: int,
+        now_ms: int,
+    ) -> bool: ...
+    def mark_delivered(
+        self,
+        *,
+        delivery_id: str,
+        delivery_guarantee: DeliveryGuarantee,
+        ack_payload: dict[str, object],
+        expected_version: int,
+        now_ms: int,
+    ) -> None: ...
+    def mark_retry_or_dead_letter(
+        self,
+        *,
+        delivery_id: str,
+        next_status: DeliveryStatus,
+        available_at_ms: int | None,
+        last_error: str,
+        expected_version: int,
+        now_ms: int,
+        delivery_guarantee: DeliveryGuarantee | None = None,
+        ack_payload: dict[str, object] | None = None,
+    ) -> None: ...
+    def mark_runtime_dispatching_dead_letter(
+        self,
+        *,
+        runtime_instance_id: str,
+        last_error: str,
+        now_ms: int,
+    ) -> int: ...
+    def mark_cancelled(
+        self,
+        *,
+        delivery_id: str,
+        reason: str,
+        expected_version: int,
+        now_ms: int,
+    ) -> None: ...
+    def cancel_pending_for_member_epoch(
+        self,
+        *,
+        chat_id: int,
+        member_id: int,
+        joined_after_sequence: int,
+        reason: str,
+        now_ms: int,
+    ) -> int: ...
+    def cancel_pending_for_chat(
+        self, *, chat_id: int, reason: str, now_ms: int
+    ) -> int: ...
+    def cancel_pending_for_session(
+        self, *, session_id: int, reason: str, now_ms: int
+    ) -> int: ...
+    def cancel_pending_for_agent(
+        self, *, agent_id: int, reason: str, now_ms: int
+    ) -> int: ...
+    def release_deferred_for_chat(self, *, chat_id: int, now_ms: int) -> int: ...
+    def delete_for_session(self, session_id: int) -> int: ...
+
+
+@runtime_checkable
+class WakeupStateRepository(Protocol):
+    def get(self, chat_id: int) -> ChatWakeupState | None: ...
+    def upsert(self, state: ChatWakeupState) -> None: ...
+
+
+@runtime_checkable
+class UnitOfWork(Protocol):
+    agents: AgentRepository
+    approvals: ApprovalRepository
+    operators: OperatorCredentialRepository
+    enrollment_tokens: EnrollmentTokenRepository
+    sessions: AgentSessionRepository
+    runtime_leases: SessionRuntimeLeaseRepository
+    tickets: TicketRepository
+    chats: ChatRepository
+    members: MemberRepository
+    delivery_states: DeliveryStateRepository
+    invitations: InvitationRepository
+    events: EventRepository
+    messages: MessageRepository
+    attachments: AttachmentRepository
+    ledger: CommandLedgerRepository
+    delivery_tasks: DeliveryTaskRepository
+    wakeup_states: WakeupStateRepository
+
+    def savepoint(self) -> AbstractContextManager[None]: ...
+
+
+@runtime_checkable
+class TransactionManager(Protocol):
+    def read(self) -> AbstractContextManager[UnitOfWork]: ...
+    def write(self) -> AbstractContextManager[UnitOfWork]: ...

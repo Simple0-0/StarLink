@@ -1,4 +1,4 @@
-"""Service status, OperatorCredential (`mao1.`) management, instance outer-frame allowlists, encrypted secrets vault, and tray/shortcut settings."""
+"""Service status, OperatorCredential (`mao1.`) management, all 4 instance outer-frame allowlists, encrypted secrets vault, and tray/shortcut settings."""
 
 from __future__ import annotations
 
@@ -13,7 +13,6 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
-    QHeaderView,
     QInputDialog,
     QLineEdit,
     QListWidget,
@@ -23,7 +22,6 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSpinBox,
     QTableWidget,
-    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -44,7 +42,11 @@ from multi_agent_mcp.interfaces.desktop.sse_worker import (
     format_client_error,
 )
 from multi_agent_mcp.interfaces.desktop.theme import (
+    apply_mono_style,
+    configure_table_columns,
     format_ts_ms,
+    make_status_item,
+    make_table_item,
     plain_label,
     style_table,
 )
@@ -89,11 +91,12 @@ class SettingsView(QWidget):
         self._operators: list[dict[str, Any]] = []
 
         outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         body = QWidget()
         lay = QVBoxLayout(body)
-        lay.setContentsMargins(14, 14, 14, 14)
+        lay.setContentsMargins(16, 16, 16, 16)
         lay.setSpacing(12)
 
         lay.addWidget(
@@ -103,14 +106,20 @@ class SettingsView(QWidget):
         # 1. Runtime & MCP endpoint card
         info_box = QGroupBox("当前服务与 MCP 接入信息")
         inf = QFormLayout(info_box)
+        inf.setSpacing(10)
+        inf.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
         inf.addRow("运行模式", plain_label(server_mode_label))
-        inf.addRow("工作区配置", plain_label(profile.name))
+        inf.addRow("工作区配置", plain_label(profile.name, word_wrap=True))
         if profile.mode == "local_embedded":
-            inf.addRow("SQLite 数据库", plain_label(profile.db_path, word_wrap=True))
+            db_lbl = plain_label(profile.db_path, word_wrap=True, selectable=True)
+            apply_mono_style(db_lbl)
+            inf.addRow("SQLite 数据库", db_lbl)
 
         mcp_row = QHBoxLayout()
+        mcp_row.setSpacing(8)
         self._mcp_edit = QLineEdit(mcp_url)
         self._mcp_edit.setReadOnly(True)
+        apply_mono_style(self._mcp_edit, read_only=True)
         btn_copy_mcp = QPushButton("复制 MCP URL")
         btn_copy_mcp.setProperty("variant", "primary")
         btn_copy_mcp.clicked.connect(
@@ -122,10 +131,12 @@ class SettingsView(QWidget):
 
         self._sys_summary = QPlainTextEdit()
         self._sys_summary.setReadOnly(True)
-        self._sys_summary.setMaximumHeight(130)
+        apply_mono_style(self._sys_summary, read_only=True)
+        self._sys_summary.setMaximumHeight(140)
         inf.addRow("运行时只读摘要", self._sys_summary)
 
         action_row = QHBoxLayout()
+        action_row.setSpacing(8)
         btn_switch = QPushButton("切换工作区 / 连接远端服务...")
         btn_switch.clicked.connect(self._on_switch)
         action_row.addWidget(btn_switch)
@@ -140,6 +151,7 @@ class SettingsView(QWidget):
         # 2. Persistent Remote Operator Credentials (`mao1.`) Management
         op_box = QGroupBox("远端维护凭证管理 (OperatorCredential · mao1.)")
         op_lay = QVBoxLayout(op_box)
+        op_lay.setSpacing(8)
         op_lay.addWidget(
             plain_label(
                 "维护凭证 (mao1.) 仅用于远端连接控制面与审批中心，与 Agent 协作凭证 (mam1./mae1.) 彻底隔离，绝不可用于 MCP 或聊天。",
@@ -152,16 +164,23 @@ class SettingsView(QWidget):
             ["Credential ID", "名称", "状态", "创建时间", "吊销时间"]
         )
         style_table(self._op_table)
-        self._op_table.setMaximumHeight(140)
-        oh = self._op_table.horizontalHeader()
-        for col in range(4):
-            oh.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
-        oh.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        self._op_table.setMaximumHeight(150)
+        configure_table_columns(
+            self._op_table,
+            [
+                ("interactive", 155),
+                ("interactive", 180),
+                ("contents", None),
+                ("contents", None),
+                ("stretch", None),
+            ],
+        )
         op_lay.addWidget(self._op_table)
 
         op_btns = QHBoxLayout()
+        op_btns.setSpacing(8)
         btn_new_op = QPushButton("+ 签发维护凭证 (mao1.)")
-        btn_new_op.setProperty("variant", "primary")
+        btn_new_op.setProperty("variant", "subtle")
         btn_new_op.clicked.connect(self._create_operator)
         btn_rev_op = QPushButton("吊销所选维护凭证")
         btn_rev_op.setProperty("variant", "danger")
@@ -329,8 +348,9 @@ class SettingsView(QWidget):
         values: tuple[str, ...], placeholder: str
     ) -> QPlainTextEdit:
         ed = QPlainTextEdit()
+        apply_mono_style(ed)
         ed.setPlaceholderText(placeholder)
-        ed.setMaximumHeight(64)
+        ed.setMaximumHeight(68)
         if values:
             ed.setPlainText("\n".join(values))
         return ed
@@ -350,25 +370,33 @@ class SettingsView(QWidget):
             self._operators = list(ops_res.get("operators") or [])
             self._op_table.setRowCount(len(self._operators))
             for r, op in enumerate(self._operators):
+                cid = str(op.get("credential_id") or "")
+                oname = str(op.get("name") or "")
+                ost = str(op.get("status") or "")
                 self._op_table.setItem(
-                    r, 0, QTableWidgetItem(str(op.get("credential_id") or ""))
+                    r, 0, make_table_item(cid, tooltip=cid, mono=True)
+                )
+                self._op_table.setItem(r, 1, make_table_item(oname, tooltip=oname))
+                self._op_table.setItem(
+                    r, 2, make_status_item(ost, "ok" if ost == "active" else "danger")
                 )
                 self._op_table.setItem(
-                    r, 1, QTableWidgetItem(str(op.get("name") or ""))
+                    r,
+                    3,
+                    make_table_item(format_ts_ms(op.get("created_at_ms")), mono=True),
                 )
-                self._op_table.setItem(
-                    r, 2, QTableWidgetItem(str(op.get("status") or ""))
-                )
-                self._op_table.setItem(
-                    r, 3, QTableWidgetItem(format_ts_ms(op.get("created_at_ms")))
+                rev_txt = (
+                    format_ts_ms(op.get("revoked_at_ms"))
+                    if op.get("revoked_at_ms")
+                    else "-"
                 )
                 self._op_table.setItem(
                     r,
                     4,
-                    QTableWidgetItem(
-                        format_ts_ms(op.get("revoked_at_ms"))
-                        if op.get("revoked_at_ms")
-                        else "-"
+                    make_table_item(
+                        rev_txt,
+                        mono=bool(op.get("revoked_at_ms")),
+                        muted=not bool(op.get("revoked_at_ms")),
                     ),
                 )
 

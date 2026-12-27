@@ -36,6 +36,25 @@ class DeliveryEnvelopeBuilder:
     """Renders consumer-specific bounded delivery views for chat_messages, group_invitation, and approval_result."""
 
     @staticmethod
+    def render_introduction(context: dict[str, Any]) -> str:
+        if not context:
+            return ""
+        agent = context["identity"]
+        lines = [
+            "[你的协作身份]",
+            f"ID: {agent['id']}",
+            f"名称: {agent['name']}",
+            f"接收方式: {agent['delivery_mode']}",
+            "职责描述:",
+            *_quote_body_lines(agent["role_description"]),
+        ]
+        if "initial_prompt" in context:
+            lines.extend(
+                ["", "[初始化内容]", *_quote_body_lines(context["initial_prompt"])]
+            )
+        return "\n".join(lines) + "\n\n"
+
+    @staticmethod
     def build_chat_messages_webhook_payload(
         *,
         delivery_id: str,
@@ -44,8 +63,6 @@ class DeliveryEnvelopeBuilder:
         page_index: int | None = None,
         total_pages: int | None = None,
         has_more_pages: bool = False,
-        member_prompt_update: str | None = None,
-        member_prompt_cleared: bool = False,
     ) -> dict[str, Any]:
         """Lean machine-to-machine JSON payload for HTTP Push (no Bearer credentials, no sequence, no empty bloat)."""
         payload: dict[str, Any] = {
@@ -64,10 +81,6 @@ class DeliveryEnvelopeBuilder:
                 payload["page"] = {"current": page_index, "has_more": True}
             elif page_index > 1:
                 payload["page"] = {"current": page_index, "total": page_index}
-        if member_prompt_update:
-            payload["advisory_member_prompt"] = member_prompt_update
-        elif member_prompt_cleared:
-            payload["member_prompt_cleared"] = True
         return payload
 
     @staticmethod
@@ -78,8 +91,6 @@ class DeliveryEnvelopeBuilder:
         page_index: int | None = None,
         total_pages: int | None = None,
         has_more_pages: bool = False,
-        member_prompt_update: str | None = None,
-        member_prompt_cleared: bool = False,
     ) -> str:
         """Render concise, human-like Agent inbound message with strict `> ` body isolation."""
         kind_label = "单聊" if chat.chat_kind is ChatKind.DIRECT else "群聊"
@@ -95,12 +106,6 @@ class DeliveryEnvelopeBuilder:
                 header = f"{header} [第 {page_index}/{page_index} 页]"
 
         blocks: list[str] = [header]
-        if member_prompt_update:
-            prompt_lines = ["[群职责参考]", *_quote_body_lines(member_prompt_update)]
-            blocks.append("\n".join(prompt_lines))
-        elif member_prompt_cleared:
-            blocks.append("[群职责已清除]")
-
         for view in views:
             clock = format_clock_time(view.sent_at_ms)
             safe_sender = sanitize_single_line_output(view.sender.name)
@@ -148,13 +153,12 @@ class DeliveryEnvelopeBuilder:
                 invitation.inviter_member_id,
                 entity_kind="member",
             ).to_dict(),
-            "proposed_display_name": invitation.proposed_display_name,
             "suggested_notification_mode": invitation.suggested_notification_mode.value,
         }
         if invitation.invite_message:
             inv_obj["invite_message"] = invitation.invite_message
         if invitation.member_prompt:
-            inv_obj["advisory_member_prompt"] = invitation.member_prompt
+            inv_obj["member_prompt"] = invitation.member_prompt
         chat_obj: dict[str, Any] = {
             **NamedEntityRef.of(chat.title, chat.chat_id, entity_kind="chat").to_dict(),
             "chat_kind": chat.chat_kind.value,
@@ -176,7 +180,6 @@ class DeliveryEnvelopeBuilder:
     ) -> str:
         safe_title = sanitize_single_line_output(chat.title)
         safe_inviter = sanitize_single_line_output(invitation.inviter_name)
-        safe_proposed = sanitize_single_line_output(invitation.proposed_display_name)
         chat_wire_id = format_entity_id(chat.chat_id, entity_kind="chat")
         inviter_wire_id = format_entity_id(
             invitation.inviter_member_id, entity_kind="member"
@@ -187,7 +190,7 @@ class DeliveryEnvelopeBuilder:
         lines = [
             f"[群聊邀请] {safe_title} (chat_id: {chat_wire_id})",
             f"邀请人: {safe_inviter} (id: {inviter_wire_id})",
-            f"invitation_id: {inv_wire_id} | 建议昵称: {safe_proposed} | 建议通知模式: {invitation.suggested_notification_mode.value}",
+            f"invitation_id: {inv_wire_id} | 建议通知模式: {invitation.suggested_notification_mode.value}",
         ]
         if chat.description:
             lines.append("[群简介]")
@@ -228,15 +231,20 @@ class DeliveryEnvelopeBuilder:
             f"[审批结果] {approval.kind.value} (request_id: {approval.request_id}) -> {approval.status.value}",
             f"申请项: {safe_name}",
         ]
-        res_agent = req_dict.get("resulting_agent")
-        if isinstance(res_agent, dict):
+        environment = req_dict.get("resulting_environment")
+        if isinstance(environment, dict):
             lines.append(
-                f"生效执行环境: {sanitize_single_line_output(str(res_agent.get('name', '')))} (id: {res_agent.get('id', '')})"
+                f"生效执行环境: {sanitize_single_line_output(str(environment.get('name', '')))} (id: {environment.get('id', '')})"
             )
-        if approval.resulting_session is not None:
-            session = approval.resulting_session
+        if "resulting_agent" in req_dict:
+            agent = req_dict["resulting_agent"]
+            verb = (
+                "已接入"
+                if approval.kind.value == "import_conversation"
+                else "已自动创建"
+            )
             lines.append(
-                f"已自动创建协作会话 {sanitize_single_line_output(session['name'])} (id: {session['id']})"
+                f"{verb} Agent {sanitize_single_line_output(agent['name'])} (id: {agent['id']})"
             )
         if approval.resulting_workspace_name:
             lines.append(
@@ -251,7 +259,7 @@ class DeliveryEnvelopeBuilder:
                 ]
                 modes = summary.get("allowed_permission_modes") or []
                 lines.append(
-                    f"批准配置摘要: driver={summary.get('driver_kind')} | max_live_sessions={summary.get('max_live_sessions')} | "
+                    f"批准配置摘要: driver={summary.get('driver_kind')} | max_live_agents={summary.get('max_live_agents')} | "
                     f"allowed_permission_modes={modes} | workspaces={ws_names}"
                 )
             else:

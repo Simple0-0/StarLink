@@ -1,10 +1,12 @@
-"""Stateless JSON MCPServer exposing the uniform 8-tool (28-action) collaboration catalog."""
+"""Stateless JSON MCPServer exposing the uniform 8-tool (29-action) collaboration catalog."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
+from functools import partial
 from typing import Annotated, Any, Literal
 
+from anyio import from_thread
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import CallToolResult, TextContent
@@ -21,6 +23,11 @@ from multi_agent_mcp.domain.canonical import (
 )
 from multi_agent_mcp.domain.errors import DomainError, DomainErrorCode, ValidationError
 from multi_agent_mcp.domain.model.chat import ChatKind
+from multi_agent_mcp.domain.model.collaboration import (
+    PROFILE_FIELDS,
+    collaboration_subject,
+    execution_environment,
+)
 from multi_agent_mcp.domain.model.ticket import (
     ALL_MCP_TOOL_NAMES,
     MCP_TOOL_ACTIONS,
@@ -43,9 +50,9 @@ from multi_agent_mcp.interfaces.workspace_selection import WorkspaceSelectionSch
 TOOL_ACTION_ALLOWED_ARGS: dict[str, dict[str | None, frozenset[str]]] = {
     "collab_query": {
         "self": frozenset({"action"}),
-        "peers": frozenset({"action", "keyword", "after_id", "limit"}),
         "agents": frozenset({"action", "keyword", "after_id", "limit"}),
-        "models": frozenset({"action", "agent"}),
+        "environments": frozenset({"action", "keyword", "after_id", "limit"}),
+        "models": frozenset({"action", "environment"}),
         "chats": frozenset({"action", "chat_kind", "keyword", "after_id", "limit"}),
         "chat_detail": frozenset({"action", "chat"}),
         "invitations": frozenset({"action", "chat", "status", "after_id", "limit"}),
@@ -55,9 +62,10 @@ TOOL_ACTION_ALLOWED_ARGS: dict[str, dict[str | None, frozenset[str]]] = {
         None: frozenset(
             {
                 "operation_id",
-                "agent",
+                "environment",
                 "name",
-                "description",
+                "role_description",
+                "initial_prompt",
                 "workspace",
                 "additional_workspaces",
                 "expected_workspaces_version",
@@ -69,6 +77,16 @@ TOOL_ACTION_ALLOWED_ARGS: dict[str, dict[str | None, frozenset[str]]] = {
         ),
     },
     "agent_request": {
+        "import_conversation": frozenset(
+            {
+                "action",
+                "operation_id",
+                "environment",
+                "external_session_id",
+                "name",
+                "reason",
+            }
+        ),
         "register": frozenset(
             {
                 "action",
@@ -89,7 +107,7 @@ TOOL_ACTION_ALLOWED_ARGS: dict[str, dict[str | None, frozenset[str]]] = {
                 "workspaces",
                 "allowed_permission_modes",
                 "default_model",
-                "max_live_sessions",
+                "max_live_agents",
                 "reason",
             }
         ),
@@ -97,7 +115,7 @@ TOOL_ACTION_ALLOWED_ARGS: dict[str, dict[str | None, frozenset[str]]] = {
             {
                 "action",
                 "operation_id",
-                "agent",
+                "environment",
                 "workspace_name",
                 "workspace_path",
                 "workspace_description",
@@ -107,9 +125,7 @@ TOOL_ACTION_ALLOWED_ARGS: dict[str, dict[str | None, frozenset[str]]] = {
         "cancel": frozenset({"action", "operation_id", "request_id"}),
     },
     "self_profile": {
-        None: frozenset(
-            {"operation_id", "name", "description", "workspace_root", "model"}
-        ),
+        None: PROFILE_FIELDS | {"operation_id"},
     },
     "message_read": {
         "history": frozenset(
@@ -154,7 +170,6 @@ TOOL_ACTION_ALLOWED_ARGS: dict[str, dict[str | None, frozenset[str]]] = {
                 "history_visibility",
                 "allow_member_invites",
                 "allow_member_mention_all",
-                "creator_display_name",
                 "creator_notification_mode",
             }
         ),
@@ -173,7 +188,7 @@ TOOL_ACTION_ALLOWED_ARGS: dict[str, dict[str | None, frozenset[str]]] = {
         "delete": frozenset({"action", "operation_id", "chat"}),
         "leave": frozenset({"action", "operation_id", "chat"}),
         "update_my_settings": frozenset(
-            {"action", "operation_id", "chat", "display_name", "notification_mode"}
+            {"action", "operation_id", "chat", "notification_mode"}
         ),
     },
     "group_membership": {
@@ -182,8 +197,7 @@ TOOL_ACTION_ALLOWED_ARGS: dict[str, dict[str | None, frozenset[str]]] = {
                 "action",
                 "operation_id",
                 "chat",
-                "target_session",
-                "display_name",
+                "target_agent",
                 "notification_mode",
                 "member_prompt",
                 "reason",
@@ -198,7 +212,6 @@ TOOL_ACTION_ALLOWED_ARGS: dict[str, dict[str | None, frozenset[str]]] = {
                 "operation_id",
                 "chat",
                 "invitation_id",
-                "display_name",
                 "notification_mode",
             }
         ),
@@ -292,7 +305,7 @@ def _emit_ui_signal_after_mcp(
                 inv_kind = _resolve_chat_kind(container, inv_chat_int, {})
                 broker.publish_invitation_updated(
                     chat_id=inv_chat_int,
-                    target_principal_key=inv.get("target_principal"),
+                    target_agent_id=inv.get("target_agent", {}).get("id"),
                 )
                 broker.publish_chat_updated(inv_chat_int)
                 if (
@@ -311,6 +324,11 @@ def _emit_ui_signal_after_mcp(
                 broker.publish_chat_updated(chat_int)
                 if is_observable:
                     broker.publish_workspace_group_updated(chat_int)
+                    for invitation in data.get("invitations", ()):
+                        broker.publish_invitation_updated(
+                            chat_id=chat_int,
+                            target_agent_id=invitation["target_agent"]["id"],
+                        )
                     if data.get("invitations"):
                         broker.publish_delivery_updated(chat_int)
                 if chat_kind is ChatKind.GROUP:
@@ -365,8 +383,9 @@ def create_multi_agent_mcp_server(
         name=name or container.settings.mcp_server_name,
         instructions=(
             "Multi-Agent Collaboration MCP Service. "
+            "An Agent (agt_) has one name across all chats. Names can repeat. Use IDs for identity. If a new conversation needs a name, call self_profile(operation_id, name) first. A role-based name is helpful. An environment (env_) runs software on a host. Use collab_query(agents) for collaborators (auto_receive gets push delivery; active_fetch reads messages). For an existing native conversation ID, use collab_query(environments) then agent_request(import_conversation); never guess by name or start a fresh conversation. "
             "Only explicit `message_send` calls publish to a chat; normal output stays private. "
-            'Entity IDs use typed prefixes (`cht_`, `mbr_`, `msg_`, `att_`, `inv_`, `ses_`, `agt_`, `apr_`); pass named refs as `{"name", "id"}` and a unique `operation_id` on writes.'
+            'Entity IDs use typed prefixes (`cht_`, `mbr_`, `msg_`, `att_`, `inv_`, `agt_`, `env_`, `apr_`); pass named refs as `{"name", "id"}` and a unique `operation_id` on writes.'
         ),
     )
     governance_mw = McpGovernanceMiddleware(container.authenticator)
@@ -381,8 +400,8 @@ def create_multi_agent_mcp_server(
         action: Annotated[
             Literal[
                 "self",
-                "peers",
                 "agents",
+                "environments",
                 "models",
                 "chats",
                 "chat_detail",
@@ -390,13 +409,13 @@ def create_multi_agent_mcp_server(
                 "requests",
             ],
             Field(
-                description="Query target: self identity, peers, managed agents, agent models, chats, chat_detail, invitations, or your own approval requests."
+                description="agents shows observed activity (idle, running, waiting_approval, waiting_input, waiting_interaction, unknown), independent of delivery or task completion. environments is for creation or import."
             ),
         ],
         ctx: Context,
-        agent: Annotated[
+        environment: Annotated[
             NamedEntityRefSchema | None,
-            Field(description="Target RegisteredAgent `{name, id}` (models only)."),
+            Field(description="Target environment `{name, id}` (models only)."),
         ] = None,
         chat: Annotated[
             NamedEntityRefSchema | None,
@@ -426,12 +445,12 @@ def create_multi_agent_mcp_server(
         ] = None,
         keyword: Annotated[
             str | None,
-            Field(description="Keyword filter (peers, agents, chats)."),
+            Field(description="Keyword filter (agents, environments, chats)."),
         ] = None,
         after_id: Annotated[
             str | None,
             Field(
-                description="Pagination cursor ID (peers, agents, chats, invitations, requests)."
+                description="Pagination cursor ID (agents, environments, chats, invitations, requests)."
             ),
         ] = None,
         limit: Annotated[
@@ -439,7 +458,7 @@ def create_multi_agent_mcp_server(
             Field(description="Page size (1-200)."),
         ] = 50,
     ) -> CallToolResult:
-        """Read-only query of your identity, peers, managed environments, model catalog, chats, invitations, or approval requests."""
+        """Query collaborators and resources. agents shows execution_status. Approved imports return requests[0].resulting_agent for chat_manage."""
         if action == "self":
             return _execute_mcp_tool(
                 container,
@@ -447,21 +466,27 @@ def create_multi_agent_mcp_server(
                 "collab_query:self",
                 lambda caller: container.get_self_session.handle(caller=caller),
             )
-        if action == "peers":
-            return _execute_mcp_tool(
-                container,
-                ctx,
-                "collab_query:peers",
-                lambda caller: container.list_sessions.handle(
-                    caller=caller, keyword=keyword, after_id=after_id, limit=limit
-                ),
-            )
         if action == "agents":
             return _execute_mcp_tool(
                 container,
                 ctx,
                 "collab_query:agents",
-                lambda caller: container.instantiation.list_agents(
+                lambda caller: from_thread.run(
+                    partial(
+                        container.list_sessions.handle,
+                        caller=caller,
+                        keyword=keyword,
+                        after_id=after_id,
+                        limit=limit,
+                    )
+                ),
+            )
+        if action == "environments":
+            return _execute_mcp_tool(
+                container,
+                ctx,
+                "collab_query:environments",
+                lambda caller: container.instantiation.list_environments(
                     caller=caller, keyword=keyword, after_id=after_id, limit=limit
                 ),
             )
@@ -472,9 +497,11 @@ def create_multi_agent_mcp_server(
                 "collab_query:models",
                 lambda caller: container.model_catalog.read_for_caller(
                     caller=caller,
-                    agent_ref=_require_param(
-                        agent, "agent", action="models"
-                    ).to_domain(),
+                    agent_ref=execution_environment(
+                        _require_param(
+                            environment, "environment", action="models"
+                        ).to_domain()
+                    ),
                 ),
             )
         if action == "chats":
@@ -536,32 +563,41 @@ def create_multi_agent_mcp_server(
     def agent_instantiate(
         operation_id: Annotated[
             str,
-            Field(description="Unique idempotency key per new AgentSession."),
+            Field(description="Unique idempotency key per new Agent."),
         ],
-        agent: Annotated[
+        environment: Annotated[
             NamedEntityRefSchema,
             Field(
-                description="Target managed environment `{name, id}` from collab_query(action='agents')."
+                description="Target managed environment `{name, id}` from collab_query(action='environments')."
             ),
         ],
         name: Annotated[
             str,
-            Field(description="Name for the new independent collaborator session."),
-        ],
-        workspace: Annotated[
-            WorkspaceSelectionSchema,
             Field(
-                description="Primary workspace: {kind: name|path, value: ...}. Choose a name or a target-host absolute path."
+                description="Required collaborator name. A name describing their role is helpful. Names may repeat."
             ),
         ],
         model: Annotated[
             str,
-            Field(description="Explicit model ID for the new session."),
+            Field(description="Explicit model ID for the new Agent."),
         ],
         ctx: Context,
-        description: Annotated[
+        workspace: Annotated[
+            WorkspaceSelectionSchema | None,
+            Field(
+                description="Omit for the environment's default or sole directory. To override it, select a registered name or an absolute path on the target host."
+            ),
+        ] = None,
+        initial_prompt: Annotated[
             str,
-            Field(description="Optional visible description for the new session."),
+            Field(
+                max_length=16384,
+                description="Private plain input delivered once with the first incoming message or invitation. Creation alone does not wake the Agent.",
+            ),
+        ] = "",
+        role_description: Annotated[
+            str,
+            Field(description="Optional visible description for the new Agent."),
         ] = "",
         additional_workspaces: Annotated[
             list[WorkspaceSelectionSchema] | None,
@@ -572,7 +608,7 @@ def create_multi_agent_mcp_server(
         expected_workspaces_version: Annotated[
             int | None,
             Field(
-                description="Optional workspaces_version guard from collab_query(action='agents')."
+                description="Optional workspaces_version guard from collab_query(action='environments')."
             ),
         ] = None,
         permission_mode: Annotated[
@@ -594,7 +630,7 @@ def create_multi_agent_mcp_server(
             ),
         ] = None,
     ) -> CallToolResult:
-        """Create a managed session. New paths return pending_approval. Approval creates it automatically. Check collab_query(action='requests')."""
+        """Create a NEW Agent with no prior history. For an existing native ID use agent_request(import_conversation). New paths require approval."""
         return _execute_mcp_tool(
             container,
             ctx,
@@ -602,11 +638,12 @@ def create_multi_agent_mcp_server(
             lambda caller: container.instantiation.instantiate(
                 caller=caller,
                 operation_id=operation_id,
-                agent_ref=agent.to_domain(),
+                agent_ref=execution_environment(environment.to_domain()),
                 name=name,
-                workspace=workspace.to_domain(),
+                workspace=workspace.to_domain() if workspace is not None else None,
                 model=model,
-                description=description,
+                description=role_description,
+                initial_prompt=initial_prompt,
                 additional_workspaces=[
                     w.to_domain() for w in additional_workspaces or ()
                 ],
@@ -624,9 +661,9 @@ def create_multi_agent_mcp_server(
     @mcp.tool(structured_output=False)
     def agent_request(
         action: Annotated[
-            Literal["register", "add_workspace", "cancel"],
+            Literal["register", "add_workspace", "import_conversation", "cancel"],
             Field(
-                description="Submit a managed environment registration request, submit a named workspace addition request, or cancel your pending request."
+                description="Register software, add a workspace, resolve/import an existing native conversation, or cancel a pending request."
             ),
         ],
         operation_id: Annotated[
@@ -636,11 +673,19 @@ def create_multi_agent_mcp_server(
         ctx: Context,
         name: Annotated[
             str | None,
-            Field(description="Proposed RegisteredAgent name (register only)."),
+            Field(
+                description="Required software name for register or collaborator name for import_conversation. A role-based collaborator name is helpful."
+            ),
+        ] = None,
+        external_session_id: Annotated[
+            str | None,
+            Field(
+                description="Exact native conversation/thread ID for import_conversation only. For conversation=<ID> pass just the ID. Never use an MCP Agent or chat ID."
+            ),
         ] = None,
         description: Annotated[
             str | None,
-            Field(description="Proposed RegisteredAgent description (register only)."),
+            Field(description="Proposed environment description (register only)."),
         ] = None,
         driver_kind: Annotated[
             Literal["claude_code", "antigravity_cli", "codex", "opencode"] | None,
@@ -708,16 +753,16 @@ def create_multi_agent_mcp_server(
             str | None,
             Field(description="Optional recommended default model (register only)."),
         ] = None,
-        max_live_sessions: Annotated[
+        max_live_agents: Annotated[
             int | None,
             Field(
-                description="Optional max simultaneous live sessions 1-256 (register only; defaults to 4)."
+                description="Optional max simultaneous live Agents 1-256 (register only; defaults to 4)."
             ),
         ] = None,
-        agent: Annotated[
+        environment: Annotated[
             NamedEntityRefSchema | None,
             Field(
-                description="Target RegisteredAgent `{name, id}` (add_workspace only)."
+                description="Target {name,id} from collab_query(environments). Required for add_workspace and import_conversation."
             ),
         ] = None,
         workspace_name: Annotated[
@@ -737,7 +782,7 @@ def create_multi_agent_mcp_server(
         reason: Annotated[
             str | None,
             Field(
-                description="Explanation shown to the human operator (required for register and add_workspace)."
+                description="Explanation shown to the human operator (required for register, add_workspace and import_conversation)."
             ),
         ] = None,
         request_id: Annotated[
@@ -745,7 +790,7 @@ def create_multi_agent_mcp_server(
             Field(description="Pending approval request ID to cancel (cancel only)."),
         ] = None,
     ) -> CallToolResult:
-        """Submit or cancel a human-reviewed request to register a managed environment or add a named workspace."""
+        """Use import_conversation to find or request an existing native conversation. Also register environments, add workspaces or cancel requests."""
         if action == "register":
             payload: dict[str, Any] = {
                 "command": _require_param(command, "command", action="register"),
@@ -781,8 +826,8 @@ def create_multi_agent_mcp_server(
                 payload["allowed_permission_modes"] = allowed_permission_modes
             if default_model is not None:
                 payload["default_model"] = default_model
-            if max_live_sessions is not None:
-                payload["max_live_sessions"] = max_live_sessions
+            if max_live_agents is not None:
+                payload["max_live_sessions"] = max_live_agents
             return _execute_mcp_tool(
                 container,
                 ctx,
@@ -794,6 +839,28 @@ def create_multi_agent_mcp_server(
                 ),
             )
 
+        if action == "import_conversation":
+            return _execute_mcp_tool(
+                container,
+                ctx,
+                "agent_request:import_conversation",
+                lambda caller: container.submit_approval.submit_import_conversation(
+                    caller=caller,
+                    operation_id=operation_id,
+                    target_agent_ref=execution_environment(
+                        _require_param(
+                            environment, "environment", action=action
+                        ).to_domain()
+                    ),
+                    payload={
+                        "external_session_id": _require_param(
+                            external_session_id, "external_session_id", action=action
+                        ),
+                        "reason": _require_param(reason, "reason", action=action),
+                        "name": _require_param(name, "name", action=action),
+                    },
+                ),
+            )
         if action == "add_workspace":
             ws_payload: dict[str, Any] = {
                 "reason": _require_param(reason, "reason", action="add_workspace"),
@@ -812,9 +879,11 @@ def create_multi_agent_mcp_server(
                 lambda caller: container.submit_approval.submit_add_workspace(
                     caller=caller,
                     operation_id=operation_id,
-                    target_agent_ref=_require_param(
-                        agent, "agent", action="add_workspace"
-                    ).to_domain(),
+                    target_agent_ref=execution_environment(
+                        _require_param(
+                            environment, "environment", action="add_workspace"
+                        ).to_domain()
+                    ),
                     payload=ws_payload,
                 ),
             )
@@ -831,7 +900,7 @@ def create_multi_agent_mcp_server(
         )
 
     # =========================================================================
-    # 4. self_profile (AgentSession global profile self-maintenance)
+    # 4. self_profile (Agent global profile self-maintenance)
     # =========================================================================
 
     @mcp.tool(structured_output=False)
@@ -844,29 +913,29 @@ def create_multi_agent_mcp_server(
         name: Annotated[
             str | None,
             Field(
-                description="New global AgentSession name (omit to keep current; empty string rejected)."
+                description="Required on first registration. A role-based name is helpful. Changes apply to every chat. Omit on later updates to keep your name."
             ),
         ] = None,
-        description: Annotated[
+        role_description: Annotated[
             str | None,
             Field(
-                description="New global AgentSession description (omit to keep current; '' clears)."
+                description="New global Agent description (omit to keep current; '' clears)."
             ),
         ] = None,
         workspace_root: Annotated[
             str | None,
             Field(
-                description="Optional display workspace path (pull_only sessions only; '' clears)."
+                description="Optional display workspace path (active_fetch Agents only; '' clears)."
             ),
         ] = None,
         model: Annotated[
             str | None,
             Field(
-                description="Optional display model name (pull_only sessions only; '' clears)."
+                description="Optional display model name (active_fetch Agents only; '' clears)."
             ),
         ] = None,
     ) -> CallToolResult:
-        """Update your own AgentSession name, description, or (for pull_only sessions) display workspace/model."""
+        """Register with a name or update your global profile. Only active_fetch Agents may set display workspace/model."""
         return _execute_mcp_tool(
             container,
             ctx,
@@ -875,7 +944,9 @@ def create_multi_agent_mcp_server(
                 caller=caller,
                 operation_id=operation_id,
                 name=name if name is not None else _UNSET,
-                description=description if description is not None else _UNSET,
+                description=role_description
+                if role_description is not None
+                else _UNSET,
                 workspace_root=(
                     workspace_root if workspace_root is not None else _UNSET
                 ),
@@ -945,7 +1016,7 @@ def create_multi_agent_mcp_server(
             Field(description="Attachment output encoding (attachment only)."),
         ] = "auto",
     ) -> CallToolResult:
-        """Read paginated chat history/unread messages, a single message, or an attachment."""
+        """Read paginated MCP chat history/unread messages, a single message, or an attachment. Private native transcripts are not chat history."""
         if action == "history":
             return _execute_mcp_tool(
                 container,
@@ -1011,7 +1082,7 @@ def create_multi_agent_mcp_server(
         text: Annotated[
             str | None,
             Field(
-                description="Message text (supports inline `@[Name](mbr_...)`, `@Name`, `@all`/`@所有人`). Required unless attachments is non-empty."
+                description="Message text. Prefer `@[Name](mbr_...)` using chat_detail. Bare `@Name` requires a unique name. `@all`/`@所有人` broadcasts to the group. Required unless attachments is non-empty."
             ),
         ] = None,
         attachments: Annotated[
@@ -1031,7 +1102,7 @@ def create_multi_agent_mcp_server(
             ),
         ] = "next",
     ) -> CallToolResult:
-        """Send a message (with optional inline attachments and reply) to a direct or group chat."""
+        """Send a direct or group message or reply with optional attachments. For long text, you can write a document and send its absolute path."""
         return _execute_mcp_tool(
             container,
             ctx,
@@ -1058,7 +1129,7 @@ def create_multi_agent_mcp_server(
         action: Annotated[
             Literal["create", "update", "delete", "leave", "update_my_settings"],
             Field(
-                description="Operation: create direct/group chat, update group settings, delete group, leave/close chat, or update own display name/notification mode."
+                description="Operation: create direct/group chat, update group settings, delete group, leave/close chat, or update your notification mode."
             ),
         ],
         operation_id: Annotated[
@@ -1108,20 +1179,10 @@ def create_multi_agent_mcp_server(
                 description="Whether non-owner members may use @all (create, update)."
             ),
         ] = None,
-        creator_display_name: Annotated[
-            str | None,
-            Field(description="Creator display name in the new chat (create only)."),
-        ] = None,
         creator_notification_mode: Annotated[
             Literal["all_messages", "mentions_only", "manual_only"] | None,
             Field(
                 description="Creator notification mode in the new chat (create only)."
-            ),
-        ] = None,
-        display_name: Annotated[
-            str | None,
-            Field(
-                description="Caller's new display name in the chat (update_my_settings only)."
             ),
         ] = None,
         notification_mode: Annotated[
@@ -1131,7 +1192,7 @@ def create_multi_agent_mcp_server(
             ),
         ] = None,
     ) -> CallToolResult:
-        """Create, update, delete, or leave a chat, or update your own display name and notification mode."""
+        """Create, update, delete, or leave a chat, or change your own notification mode."""
         if action == "create":
             return _execute_mcp_tool(
                 container,
@@ -1141,7 +1202,6 @@ def create_multi_agent_mcp_server(
                     caller=caller,
                     operation_id=operation_id,
                     chat_kind=_require_param(chat_kind, "chat_kind", action="create"),
-                    creator_display_name=creator_display_name,
                     initial_members=[m.to_input() for m in (initial_members or [])],
                     title=title,
                     description=description if description is not None else "",
@@ -1204,7 +1264,6 @@ def create_multi_agent_mcp_server(
                     chat, "chat", action="update_my_settings"
                 ).to_domain(),
                 notification_mode=notification_mode,
-                display_name=display_name,
             ),
         )
 
@@ -1236,11 +1295,9 @@ def create_multi_agent_mcp_server(
             Field(description="Target group chat `{name, id}`."),
         ],
         ctx: Context,
-        target_session: Annotated[
+        target_agent: Annotated[
             NamedEntityRefSchema | None,
-            Field(
-                description="Peer AgentSession `{name, id}` to invite (invite only)."
-            ),
+            Field(description="Peer Agent `{name, id}` to invite (invite only)."),
         ] = None,
         invitation_id: Annotated[
             str | None,
@@ -1251,12 +1308,6 @@ def create_multi_agent_mcp_server(
         member: Annotated[
             NamedEntityRefSchema | None,
             Field(description="Target member `{name, id}` (update_member, remove)."),
-        ] = None,
-        display_name: Annotated[
-            str | None,
-            Field(
-                description="Proposed or chosen display name in the group (invite, accept_invite)."
-            ),
         ] = None,
         notification_mode: Annotated[
             Literal["all_messages", "mentions_only", "manual_only"] | None,
@@ -1299,10 +1350,11 @@ def create_multi_agent_mcp_server(
                     caller=caller,
                     operation_id=operation_id,
                     chat_ref=chat.to_domain(),
-                    proposed_display_name=display_name,
-                    target_session_ref=_require_param(
-                        target_session, "target_session", action="invite"
-                    ).to_domain(),
+                    target_session_ref=collaboration_subject(
+                        _require_param(
+                            target_agent, "target_agent", action="invite"
+                        ).to_domain()
+                    ),
                     suggested_notification_mode=notification_mode or "mentions_only",
                     member_prompt=member_prompt or "",
                     invite_message=reason or "",
@@ -1336,7 +1388,6 @@ def create_multi_agent_mcp_server(
                         invitation_id, "invitation_id", action="accept_invite"
                     ),
                     decision="accept",
-                    display_name=display_name,
                     notification_mode=notification_mode,
                 ),
             )

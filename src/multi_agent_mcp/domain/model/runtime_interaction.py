@@ -196,7 +196,7 @@ class NativeRequestKey:
 
 @dataclass(frozen=True)
 class BlockingScope:
-    """Explicit evidence-based blocking scope for execution budget clock deduction."""
+    """Native inputs or runtime suspended by a pending human interaction."""
 
     kind: BlockingScopeKind
     input_ids: tuple[str, ...] = ()

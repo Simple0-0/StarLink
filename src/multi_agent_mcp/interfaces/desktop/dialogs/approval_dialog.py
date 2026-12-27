@@ -42,16 +42,24 @@ from multi_agent_mcp.interfaces.desktop.api_client import (
 from multi_agent_mcp.interfaces.desktop.dialogs.agent_dialog import _parse_kv_lines
 from multi_agent_mcp.interfaces.desktop.dialogs.driver_options_widget import (
     PERMISSION_MODE_LABELS,
+    SessionRuntimeConfigEditorWidget,
+)
+from multi_agent_mcp.interfaces.desktop.dialogs.native_workspace import (
+    NativeWorkspacePicker,
 )
 from multi_agent_mcp.interfaces.desktop.sse_worker import (
     AsyncTaskDispatcher,
     format_client_error,
 )
-from multi_agent_mcp.interfaces.desktop.theme import format_ts_ms, plain_label
+from multi_agent_mcp.interfaces.desktop.theme import (
+    apply_mono_style,
+    format_ts_ms,
+    plain_label,
+)
 
 
 class ApprovalReviewDialog(QDialog):
-    """Operator review dialog for `register_agent` and `add_workspace` approval requests.
+    """Operator review for environments, workspaces and existing conversations.
 
     Guarantees:
     - ZERO automatic command execution on open; static PlainText preview only.
@@ -95,11 +103,15 @@ class ApprovalReviewDialog(QDialog):
         self.setMinimumSize(780, 680)
 
         outer = QVBoxLayout(self)
+        outer.setContentsMargins(14, 14, 14, 14)
+        outer.setSpacing(10)
         scroll = QScrollArea()
+        self._review_scroll = scroll
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         body_w = QWidget()
         body = QVBoxLayout(body_w)
+        body.setContentsMargins(0, 0, 6, 0)
         body.setSpacing(10)
 
         # Scope & Drift Notices
@@ -116,17 +128,19 @@ class ApprovalReviewDialog(QDialog):
         if detail.get("target_agent_version_drifted"):
             drift_lbl = plain_label(
                 "警告：目标 RegisteredAgent 的配置版本在申请提交后已发生变更！请仔细核对当前目标环境信息，确认无误后再提交批准。",
-                object_name="WarningBanner",
+                object_name="DangerBanner",
                 word_wrap=True,
             )
-            drift_lbl.setStyleSheet("color: #DC2626; font-weight: 700;")
             body.addWidget(drift_lbl)
 
         # Metadata box
         meta_box = QGroupBox("申请元数据（系统事实）")
         mf = QFormLayout(meta_box)
+        mf.setSpacing(8)
         req_info = self._approval.get("requester") or {}
-        mf.addRow("申请单号", plain_label(self._request_id, selectable=True))
+        rid_lbl = plain_label(self._request_id, selectable=True)
+        apply_mono_style(rid_lbl)
+        mf.addRow("申请单号", rid_lbl)
         mf.addRow("类型 / 状态", plain_label(f"{self._kind} · {self._status}"))
         mf.addRow(
             "申请人快照",
@@ -143,9 +157,9 @@ class ApprovalReviewDialog(QDialog):
                 f"{format_ts_ms(self._approval.get('expires_at_ms'))}"
             ),
         )
-        mf.addRow(
-            "原始申请摘要 (SHA-256)", plain_label(self._orig_sha, selectable=True)
-        )
+        sha_lbl = plain_label(self._orig_sha, selectable=True, word_wrap=True)
+        apply_mono_style(sha_lbl)
+        mf.addRow("原始申请摘要 (SHA-256)", sha_lbl)
         if self._approval.get("decided_by_actor"):
             mf.addRow(
                 "审批结果",
@@ -156,7 +170,6 @@ class ApprovalReviewDialog(QDialog):
                     word_wrap=True,
                 ),
             )
-        body.addWidget(meta_box)
 
         # Uncollapsed Original Untrusted Proposal (PlainText)
         orig_box = QGroupBox("原始申请内容（不可信 Agent 提交，永久不可变，完整展示）")
@@ -169,22 +182,29 @@ class ApprovalReviewDialog(QDialog):
             )
         self._orig_view = QPlainTextEdit()
         self._orig_view.setReadOnly(True)
+        apply_mono_style(self._orig_view, read_only=True)
         self._orig_view.setMaximumHeight(160)
         self._orig_view.setPlainText(
             json.dumps(orig_payload, ensure_ascii=False, indent=2)
         )
         ov.addWidget(self._orig_view)
-        body.addWidget(orig_box)
+        if self._kind != "import_conversation":
+            body.addWidget(meta_box)
+            body.addWidget(orig_box)
 
-        # Editable Final Payload Box
         if self._kind == "register_agent":
             self._build_register_agent_editor(body, orig_payload)
+        elif self._kind == "import_conversation":
+            self._build_import_review(body, orig_payload)
+            body.addWidget(meta_box)
+            body.addWidget(orig_box)
         elif self._session_creation is not None:
             self._build_session_review(body, self._session_creation)
         else:
             self._build_add_workspace_editor(body, orig_payload)
 
-        # Optional Draft Probe Panel (operator-initiated only, invalidated on any edit!)
+        # Import verification is required and stays visible alongside the decision.
+        # Other approval kinds keep their optional, scrollable draft probe.
         self._probe_box = QGroupBox(
             "可选：草稿连通性探测（零自动执行，仅在您点击后执行）"
         )
@@ -199,13 +219,28 @@ class ApprovalReviewDialog(QDialog):
         pv.addLayout(prow)
         self._probe_output = QPlainTextEdit()
         self._probe_output.setReadOnly(True)
+        apply_mono_style(self._probe_output, read_only=True)
         self._probe_output.setMaximumHeight(110)
         pv.addWidget(self._probe_output)
-        body.addWidget(self._probe_box)
+        if self._kind == "import_conversation":
+            self._probe_box.setTitle("核验原生对话（只读，不启动模型）")
+            self._btn_probe.setText("核验原生对话")
+            self._probe_badge.setWordWrap(True)
+            self._probe_output.setFixedHeight(57)
+            self._probe_output.hide()
+            if self._is_pending:
+                pv.addWidget(self._confirm_import)
+            else:
+                self._probe_box.hide()
+        else:
+            body.addWidget(self._probe_box)
 
         body.addStretch(1)
         scroll.setWidget(body_w)
         outer.addWidget(scroll, 1)
+
+        if self._kind == "import_conversation":
+            outer.addWidget(self._probe_box)
 
         # Decision bar
         foot = QHBoxLayout()
@@ -228,6 +263,10 @@ class ApprovalReviewDialog(QDialog):
                 if self._session_creation is not None
                 else "确认并一键批准"
             )
+            if self._kind == "import_conversation":
+                self._btn_approve.setText("批准接入")
+                self._btn_approve.setAutoDefault(False)
+                self._update_import_action()
             self._btn_approve.setProperty("variant", "primary")
             self._btn_approve.clicked.connect(self._on_approve)
             foot.addWidget(self._btn_approve)
@@ -251,6 +290,95 @@ class ApprovalReviewDialog(QDialog):
             self._probe_badge.setObjectName("StatusPillWarn")
             self._probe_badge.setText("草稿已修改，旧探测结果已失效（可重新探测）")
             self._probe_badge.style().polish(self._probe_badge)
+
+    def _build_import_review(self, body: QVBoxLayout, orig: dict[str, Any]) -> None:
+        box = QGroupBox("导入已有原生对话")
+        form = QFormLayout(box)
+        env = self._target_agent or {}
+        source = env.get("agent") or {}
+        requester = self._approval.get("requester") or {}
+        form.addRow(
+            "申请人",
+            plain_label(
+                f"{requester.get('session_name')} · {requester.get('agent_name')} （下方可查看申请原文）",
+                word_wrap=True,
+            ),
+        )
+        form.addRow(
+            "执行环境",
+            plain_label(
+                f"{source.get('name', '已删除')} · {env.get('driver_kind', '')} · {self._approval['target_agent_id']}"
+            ),
+        )
+        form.addRow(
+            "原生对话 ID", plain_label(orig["external_session_id"], selectable=True)
+        )
+        final = self._approval.get("final_payload") or {}
+        self._adopt_ref = orig["binding"]["session"]
+        proposed_name = (self._adopt_ref or {}).get("name") or orig.get("name") or ""
+        self._import_name = QLineEdit(final.get("name", proposed_name))
+        self._import_name.setReadOnly(bool(self._adopt_ref))
+        self._import_name.setMaxLength(128)
+        self._import_name.setPlaceholderText("为新协作者命名，不会修改原生对话标题")
+        form.addRow("协作者名称", self._import_name)
+        self._import_workspace = NativeWorkspacePicker()
+        if final.get("workspace_root"):
+            self._import_workspace.directory.setText(final["workspace_root"])
+        form.addRow("工作目录", self._import_workspace)
+        if self._is_pending:
+            self._import_config = SessionRuntimeConfigEditorWidget()
+            if env:
+                self._import_config.configure_for_agent(env)
+                self._import_config.load_session_values(model=None, runtime_config=None)
+            form.addRow(self._import_config)
+            confirmation = "确认接入并在协作目录公开此协作者"
+            if self._adopt_ref:
+                confirmation = (
+                    f"确认将 {self._adopt_ref['id']} 原地转为托管，保留原身份与聊天记录"
+                )
+            self._confirm_import = QCheckBox(confirmation)
+            self._confirm_import.toggled.connect(self._update_import_action)
+            self._import_workspace.changed.connect(self._import_directory_changed)
+            self._import_name.textChanged.connect(self._update_import_action)
+        else:
+            box.setEnabled(False)
+        body.addWidget(box)
+
+    def _import_directory_changed(self, *_: Any) -> None:
+        self._last_probe_sha = None
+        self._confirm_import.setChecked(False)
+        self._probe_output.hide()
+        self._update_import_action()
+
+    def _update_import_action(self, *_: Any) -> None:
+        self._confirm_import.setEnabled(self.probe_valid)
+        if not self._btn_probe.isEnabled():
+            hint = "正在核验原生对话…"
+        elif (
+            not self.probe_valid
+            and self._import_workspace.choices.count() > 1
+            and not self._import_workspace.path
+        ):
+            hint = "原生记录存在冲突，请选择主工作目录。"
+        elif not self.probe_valid:
+            hint = (
+                "工作目录已填写，请重新核验原生对话。"
+                if self._import_workspace.path
+                else "请先核验原生对话，系统会尝试读取工作目录。"
+            )
+        elif not self._import_name.text().strip():
+            hint = "请填写协作者名称。"
+        elif not self._confirm_import.isChecked():
+            hint = "已核验。请勾选下方确认项后批准接入。"
+        else:
+            hint = ""
+        self._btn_approve.setEnabled(not hint)
+        self._btn_approve.setToolTip(hint)
+        self._probe_badge.setText(hint or "已核验并确认，可以批准接入。")
+        self._probe_badge.setObjectName(
+            "StatusPillOk" if self.probe_valid else "StatusPillWarn"
+        )
+        self._probe_badge.style().polish(self._probe_badge)
 
     def _build_register_agent_editor(
         self, body: QVBoxLayout, orig: dict[str, Any]
@@ -468,7 +596,8 @@ class ApprovalReviewDialog(QDialog):
             f"{env.get('name', '')} ({self._approval.get('target_agent_id')})",
         )
         field("会话名称", intent["session"]["name"])
-        field("会话描述", intent["description"] or "—")
+        field("职责描述", intent["description"] or "—")
+        field("初始化内容（首次输入）", intent["initial_prompt"] or "—")
         field("模型", intent["model"])
         field("运行参数", json.dumps(intent["runtime_config"], ensure_ascii=False))
         for index, entry in enumerate(intent["workspaces"]):
@@ -539,6 +668,19 @@ class ApprovalReviewDialog(QDialog):
 
     def build_final_payload(self) -> dict[str, Any]:
         """Collect operator-confirmed final payload (strictly separated by approval kind)."""
+        if self._kind == "import_conversation":
+            if not self._confirm_import.isChecked() or not self.probe_valid:
+                raise ValueError("请先核验原生对话并确认接入。")
+            model, cfg = self._import_config.build_model_and_runtime_config()
+            return {
+                "name": self._import_name.text().strip(),
+                "workspace_root": self._import_workspace.path,
+                "workspace_revision": self._import_workspace.revision,
+                "adopt_session_id": self._adopt_ref["id"] if self._adopt_ref else None,
+                "discoverable": True,
+                "runtime_config": cfg,
+                "model": model,
+            }
         if self._session_creation is not None:
             return dict(self._approval["original_payload"])
         if self._kind == "add_workspace":
@@ -610,7 +752,10 @@ class ApprovalReviewDialog(QDialog):
         final_payload = self.build_final_payload()
         final_sha = compute_approval_payload_sha256(final_payload)
         target_ver: int | None = None
-        if self._kind == "add_workspace" and self._target_agent is not None:
+        if (
+            self._kind in ("add_workspace", "import_conversation")
+            and self._target_agent is not None
+        ):
             target_ver = int(self._target_agent.get("version", 0))
         return {
             "expected_final_sha256": final_sha,
@@ -626,13 +771,20 @@ class ApprovalReviewDialog(QDialog):
 
     def _run_draft_probe(self) -> None:
         try:
-            draft = self.build_final_payload()
+            if self._kind == "import_conversation":
+                draft = {}
+                requested_path = self._import_workspace.path
+                self._import_directory_changed()
+            else:
+                draft = self.build_final_payload()
         except ValueError as exc:
             QMessageBox.warning(self, "草稿格式错误", str(exc))
             return
         self._btn_probe.setEnabled(False)
         self._probe_badge.setObjectName("StatusPillInfo")
-        self._probe_badge.setText("探测中...")
+        self._probe_badge.setText(
+            "正在核验原生对话…" if self._kind == "import_conversation" else "探测中..."
+        )
         self._probe_badge.style().polish(self._probe_badge)
 
         def _work() -> dict[str, Any]:
@@ -644,6 +796,47 @@ class ApprovalReviewDialog(QDialog):
             self._btn_probe.setEnabled(True)
             probe = res.get("probe") or {}
             reachable = bool(probe.get("reachable"))
+            if self._kind == "import_conversation":
+                if requested_path != self._import_workspace.path:
+                    self._probe_badge.setText("目录已修改，请重新核验")
+                    return
+                item = probe["conversation"]
+                self._import_workspace.present(item)
+                self._probe_output.show()
+                if not self._import_workspace.path:
+                    conflict = item["workspace_root_source"] == "conflict"
+                    self._probe_badge.setText(
+                        "请选择主工作目录，再次核验。"
+                        if conflict
+                        else "已找到对话。请填写工作目录，再次核验。"
+                    )
+                    instruction = (
+                        "原生记录不一致，请从候选目录中选择。"
+                        if conflict
+                        else "原生记录未指定目录。请填写目标主机上的绝对路径。"
+                    )
+                    self._probe_output.setPlainText(
+                        f"原生标题：{item['title']}\n{instruction}"
+                    )
+                    editor = (
+                        self._import_workspace.choices
+                        if conflict
+                        else self._import_workspace.directory
+                    )
+                    self._review_scroll.ensureWidgetVisible(editor)
+                    editor.setFocus()
+                    return
+                source = {
+                    "verified": "原生记录",
+                    "conflict": "人工选择",
+                    "unknown": "人工指定",
+                }[item["workspace_root_source"]]
+                self._probe_output.setPlainText(
+                    f"原生标题：{item['title']}\n目录来源：{source}。批准时将重新检查。"
+                )
+                self._last_probe_sha = item["workspace_revision"]
+                self._update_import_action()
+                return
             self._last_probe_sha = str(res.get("draft_sha256") or "")
             self._probe_badge.setObjectName(
                 "StatusPillOk" if reachable else "StatusPillWarn"
@@ -665,6 +858,9 @@ class ApprovalReviewDialog(QDialog):
             self._probe_badge.setText("探测失败")
             self._probe_badge.style().polish(self._probe_badge)
             self._probe_output.setPlainText(format_client_error(exc))
+            if self._kind == "import_conversation":
+                self._probe_output.show()
+                self._probe_badge.setText("核验失败，请查看下方原因后重试。")
 
         self._dispatcher.submit(_work, on_success=_ok, on_error=_err)
 
@@ -675,6 +871,11 @@ class ApprovalReviewDialog(QDialog):
             QMessageBox.warning(self, "配置校验失败", str(exc))
             return
         self._btn_approve.setEnabled(False)
+        if self._kind == "import_conversation":
+            self._review_scroll.setEnabled(False)
+            self._probe_box.setEnabled(False)
+            self._btn_reject.setEnabled(False)
+            self._btn_approve.setText("正在接入…")
 
         def _ok(_res: dict[str, Any]) -> None:
             self._decided = True
@@ -682,7 +883,9 @@ class ApprovalReviewDialog(QDialog):
                 self,
                 "已批准",
                 (
-                    f"已批准并自动创建会话 {_res['approval']['resulting_session']['id']}"
+                    f"已接入协作者 {_res['approval']['resulting_session']['name']}"
+                    if self._kind == "import_conversation"
+                    else f"已批准并自动创建会话 {_res['approval']['resulting_session']['id']}"
                     if self._session_creation is not None
                     else f"申请 {self._request_id} 已批准并生效（面向全实例共享）。"
                 ),
@@ -690,7 +893,14 @@ class ApprovalReviewDialog(QDialog):
             self.accept()
 
         def _err(exc: BaseException) -> None:
-            self._btn_approve.setEnabled(True)
+            if self._kind == "import_conversation":
+                self._review_scroll.setEnabled(True)
+                self._probe_box.setEnabled(True)
+                self._btn_reject.setEnabled(True)
+                self._btn_approve.setText("批准接入")
+                self._update_import_action()
+            else:
+                self._btn_approve.setEnabled(True)
             QMessageBox.warning(self, "批准失败", format_client_error(exc))
 
         self._dispatcher.submit(

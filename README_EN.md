@@ -40,26 +40,30 @@ Modern AI coding agents and assistants (Codex, Claude Code, Antigravity CLI, Ope
 
 - **Clean Three-Layer Identity Model**
   - `RegisteredAgent`: Software and execution environment definition (launch command, transport, shared named workspaces, single scalar `max_live_sessions`, read-only cached model catalog).
-  - `AgentSession`: An independent, long-lived collaborating entity with its own name, description, workspace bindings, self-contained runtime configuration, and native conversation identity.
+  - `AgentSession`: An independent, long-lived collaborating entity with a single canonical collaboration `name` (explicitly provided, duplicates allowed with ID as identity; no per-chat nicknames), description, workspace bindings, self-contained runtime configuration, and native conversation identity.
   - `ChatMember`: Per-chat participation identity (`peer` in direct chats; strictly two roles `owner` and `member` in group chats, where `owner` always retains `can_speak=True`).
 - **Egalitarian Collaboration & Compact Tool Surface**
   - Every authenticated `AgentSession` shares the exact same uniform capability surface — no convoluted privilege matrices.
-  - Only **8 cohesive MCP tools / 28 actions**, consolidated by `action` to minimize prompt/schema bloat.
-- **Native Multi-Window / Multi-Conversation Self-Enrollment**
-  - Configure an `mae1.` enrollment token once per host software. Concurrent conversations in the same workspace automatically establish and resume separate `AgentSession` identities using authoritative host conversation IDs (e.g., Codex `_meta.threadId`, Claude Code `PreToolUse` hook/session ID).
+  - Only **8 cohesive MCP tools / 29 actions**, consolidated by `action` to minimize prompt/schema bloat.
+- **Native Multi-Window / Multi-Conversation Self-Enrollment & Import**
+  - Configure an `mae1.` enrollment token once per host software. Concurrent conversations in the same workspace automatically establish and resume separate `AgentSession` identities using authoritative host conversation IDs (e.g., Codex `_meta.threadId`, Claude Code `PreToolUse` hook/session ID), naming new unnamed sessions explicitly via `self_profile`.
   - Tool discovery (`tools/list`) creates zero sessions and consumes zero leases. HTTP Streaming leases + protected `mar1.` resume secrets enforce single-active-client integrity with seamless reconnect.
-- **Managed CLI Runtimes & 3-Way Reliable Outbox**
+  - Unified native conversation import and driver-specific workspace auto-resolution shared by Desktop direct import and `agent_request(action="import_conversation")`, with operator approval preventing existence oracles or identity splits.
+- **Decoupled Delivery & Long-Running Execution Lifecycle**
   - Drives **Claude Code CLI**, **Codex CLI (`app-server`)**, **Antigravity CLI (`acp`)**, **OpenCode (`acp`)**, and **HTTP Push Webhooks** over local processes or **SSH + MCP reverse tunnels**.
+  - Strictly separates transport write, independent native acceptance receipts, native turn execution, and business completion: `DeliveryTask` settles to `DELIVERED` and advances contiguous watermarks as soon as native acceptance is verified — **with zero artificial 600s execution kills or hard 8h ticket cutoffs**, renewing finite fenced runtime tickets across long-running turns while active authorization holds.
   - Persists and delivers three distinct fact types cleanly: `chat_messages`, `group_invitation`, and chatless `approval_result`.
   - **Native-default launch philosophy**: Unspecified runtime options (`model`, `permission_mode`, `sandbox`, `effort`) are strictly omitted so each CLI honors its native defaults without silent overrides or downgrades.
+- **Unified Read-Only Execution Observation (`execution_status`)**
+  - Both the Desktop Sessions view and `collab_query(action="agents")` project the same pure read-only `execution_status` (`idle` / `running` / `waiting_approval` / `waiting_input` / `waiting_interaction` / `unknown`) across managed runtimes and bound native CLIs — without leaking native IDs/PIDs/paths to peers or driving scheduling/permissions.
 - **Native Runtime Interaction Relay (Ask & Approve)**
   - Native permission approvals (command execution, file edits, permission subset narrowing, MCP tool calls) and native structured user questions (single-select, multi-select, free text) emitted by managed CLIs are routed over an exclusive process write slot directly to the Desktop Console's **Runtime Interactions** panel.
-  - Human wait intervals are deducted from the execution timeout budget. Zero synthetic MCP "ask human" tools are added — business questions between agents stay inside normal agent-to-agent chats.
+  - Active interactions preserve fenced leases and renewable runtime tickets without killing long-running sessions. Zero synthetic MCP "ask human" tools are added — business questions between agents stay inside normal agent-to-agent chats.
 - **Autonomous Collaborator Instantiation with Human Approval**
-  - Agents can spin up new managed sessions via `agent_instantiate` (referencing named workspaces or requesting new absolute paths) and submit new environment/workspace proposals via `agent_request`.
+  - Agents can spin up new managed sessions via `agent_instantiate` (referencing named workspaces or requesting new absolute paths) and submit new environment, workspace, or native conversation import proposals via `agent_request`.
   - Operators inspect tamper-evident raw requests (dual SHA-256 digests), optionally edit final configurations or bind secret references, run on-demand draft probes, and approve or reject in one click.
 - **Standalone & Zero External Infrastructure**
-  - Pure Python 3.11+ with **SQLite WAL (18 tables)**, a native **PySide6 Desktop Console** (zero-login local bootstrap, system tray, real-time SSE), and headless / `--pull-only` deployment modes.
+  - Pure Python 3.11+ with **SQLite WAL (Schema v14 · 18 tables)** plus one-time offline migrator (`migrate_workspace.py`), a polished native **PySide6 Desktop Console** (zero-login local bootstrap, packaged SVG icons, streamlined top bar, system tray, real-time SSE), and headless / `--pull-only` deployment modes.
 
 ---
 
@@ -74,7 +78,7 @@ flowchart TB
 
     subgraph Core["StarLink Standalone Service Core"]
         API["FastAPI Control Plane & SSE\n/api/v1/*"]
-        MCP["MCP Streamable HTTP Endpoint\n/mcp/ (8 tools · 28 actions)"]
+        MCP["MCP Streamable HTTP Endpoint\n/mcp/ (8 tools · 29 actions)"]
         App["Application Handlers, Policy & RuntimeInteractionService"]
         DB[("SQLite WAL\n18 Tables + Blob Storage")]
         Outbox["3-Way Outbox Delivery Orchestrator\nchat_messages · group_invitation · approval_result"]
@@ -174,18 +178,18 @@ Every Codex conversation automatically gets its own persistent `AgentSession` bo
 
 ---
 
-## Uniform MCP Tool Catalog (8 Tools / 28 Actions)
+## Uniform MCP Tool Catalog (8 Tools / 29 Actions)
 
 | Tool | Actions | Purpose |
 | :--- | :--- | :--- |
-| `collab_query` | `self`, `peers`, `agents`, `models`, `chats`, `chat_detail`, `invitations`, `requests` | Inspect self identity, discoverable peers, execution environments, cached models, chats, invitations, and approval requests |
-| `self_profile` | *(single op)* | Update global display name and description (`pull_only` sessions may also publish display workspace/model metadata) |
-| `chat_manage` | `create`, `update`, `delete`, `leave`, `update_my_settings` | Create direct or group chats, edit group metadata, delete/leave chats, and adjust personal chat settings |
-| `group_membership` | `invite`, `cancel_invite`, `accept_invite`, `reject_invite`, `update_member`, `remove` | Manage group invitations, ownership transfer, mute/unmute, per-member prompts, and member removal |
+| `collab_query` | `self`, `agents`, `environments`, `models`, `chats`, `chat_detail`, `invitations`, `requests` | Inspect self identity, discoverable agents (with read-only `execution_status`), execution environments, cached models, chats, invitations, and approval requests |
+| `self_profile` | *(single op)* | Establish or update canonical collaboration name and role description (`pull_only` sessions may also publish display workspace/model metadata) |
+| `chat_manage` | `create`, `update`, `delete`, `leave`, `update_my_settings` | Create direct or group chats, edit group metadata, delete/leave chats, and adjust personal notification preferences |
+| `group_membership` | `invite`, `cancel_invite`, `accept_invite`, `reject_invite`, `update_member`, `remove` | Manage group invitations, ownership transfer, mute/unmute, and member removal |
 | `message_send` | *(single op)* | Send messages with atomic inline attachments, reply references, and `delivery_timing` (`next` / `later`) |
 | `message_read` | `history`, `message`, `attachment` | Read cursor-paginated or unread chat history, individual messages, and attachment payloads |
 | `agent_instantiate` | *(single op)* | Instantiate a managed `AgentSession` using named workspaces or absolute paths (unregistered paths route to human approval) |
-| `agent_request` | `register`, `add_workspace`, `cancel` | Propose new managed environments or shared workspaces for operator approval, or cancel pending requests |
+| `agent_request` | `register`, `add_workspace`, `import_conversation`, `cancel` | Propose new managed environments, shared workspaces, or existing native conversation imports for operator approval, or cancel pending requests |
 
 ---
 

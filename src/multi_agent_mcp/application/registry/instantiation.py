@@ -1,4 +1,4 @@
-"""Peer discovery of managed environments (`collab_query:agents`) and workspace-aware autonomous `agent_instantiate`."""
+"""Peer discovery of managed environments (`collab_query:environments`) and workspace-aware autonomous `agent_instantiate`."""
 
 from __future__ import annotations
 
@@ -13,8 +13,8 @@ from multi_agent_mcp.application.common.entity_qualifier import EntityQualifier
 from multi_agent_mcp.application.common.idempotency import IdempotencyExecutor
 from multi_agent_mcp.application.common.security_policy import ServerSecurityPolicy
 from multi_agent_mcp.application.registry.handlers import CreateSessionHandler
-from multi_agent_mcp.application.registry.workspace_requests import (
-    insert_workspace_request,
+from multi_agent_mcp.application.registry.targeted_requests import (
+    insert_targeted_request,
 )
 from multi_agent_mcp.domain.canonical import (
     canonical_sha256,
@@ -40,6 +40,7 @@ from multi_agent_mcp.domain.model.agent import (
     RegisteredAgent,
     session_runtime_config_from_dict,
 )
+from multi_agent_mcp.domain.model.approval import ApprovalKind
 from multi_agent_mcp.domain.model.common import NamedEntityRef
 from multi_agent_mcp.domain.model.workspace_selection import (
     SessionCreationIntent,
@@ -85,7 +86,7 @@ class ManagedAgentInstantiation:
             return False, "managed_execution_not_available", supports_models
         return True, None, supports_models
 
-    def list_agents(
+    def list_environments(
         self,
         *,
         caller: CallerContext,
@@ -93,18 +94,18 @@ class ManagedAgentInstantiation:
         after_id: str | None = None,
         limit: int = 50,
     ) -> dict[str, Any]:
-        """`collab_query(action='agents')`: lists ALL active sdk_driver environments (including instantiable=false)."""
-        caller.require_tool("collab_query:agents")
+        """`collab_query(action='environments')`: lists ALL active sdk_driver environments (including instantiable=false)."""
+        caller.require_tool("collab_query:environments")
         if type(limit) is not int or not (1 <= limit <= 200):
             raise ValidationError("limit must be between 1 and 200.")
-        cursor = parse_optional_after_id(after_id, entity_kind="agent")
+        cursor = parse_optional_after_id(after_id, entity_kind="environment")
         collected: list[RegisteredAgent] = []
 
         with self._tx.read() as uow:
             revalidate_live_ticket_and_lease(
                 uow,
                 ticket_id=caller.ticket.ticket_id,
-                required_tool="collab_query:agents",
+                required_tool="collab_query:environments",
                 current_ms=now_ms(),
             )
             while len(collected) < limit:
@@ -129,18 +130,20 @@ class ManagedAgentInstantiation:
         items: list[dict[str, Any]] = []
         for agent in collected:
             instantiable, reason, supports_models = self._instantiability_status(agent)
+            default = agent.default_workspace
             items.append(
                 {
-                    "agent": NamedEntityRef.of(
-                        agent.name, agent.agent_id, entity_kind="agent"
+                    "environment": NamedEntityRef.of(
+                        agent.name, agent.agent_id, entity_kind="environment"
                     ).to_dict(),
                     "allowed_permission_modes": sorted(agent.allowed_permission_modes),
                     "allows_native_default_permission_mode": agent.allows_native_default_permission_mode(),
                     "default_model": agent.default_model,
+                    "default_workspace": default.name if default else None,
                     "description": agent.description,
                     "driver_kind": agent.driver_kind.value,
                     "instantiable": instantiable,
-                    "max_live_sessions": agent.max_live_sessions,
+                    "max_live_agents": agent.max_live_sessions,
                     "model_catalog_status": agent.model_catalog.status,
                     "non_instantiable_reason": reason,
                     "permission_mode_required": agent.permission_mode_required(),
@@ -151,9 +154,9 @@ class ManagedAgentInstantiation:
             )
 
         return {
-            "agents": items,
+            "environments": items,
             "next_after_id": (
-                format_entity_id(collected[-1].agent_id, entity_kind="agent")
+                format_entity_id(collected[-1].agent_id, entity_kind="environment")
                 if len(collected) == limit
                 else None
             ),
@@ -166,9 +169,10 @@ class ManagedAgentInstantiation:
         operation_id: str,
         agent_ref: NamedEntityRef,
         name: str,
-        workspace: WorkspaceSelection,
+        workspace: WorkspaceSelection | None = None,
         model: str,
         description: str = "",
+        initial_prompt: str = "",
         additional_workspaces: list[WorkspaceSelection]
         | tuple[WorkspaceSelection, ...]
         | None = None,
@@ -187,12 +191,14 @@ class ManagedAgentInstantiation:
             additional_workspaces, (list, tuple)
         ):
             raise ValidationError("additional_workspaces must be a list of selections.")
-        choices = (workspace, *(additional_workspaces or ()))
-        if not all(isinstance(w, WorkspaceSelection) for w in choices):
+        extras = tuple(additional_workspaces or ())
+        if (
+            workspace is not None and not isinstance(workspace, WorkspaceSelection)
+        ) or not all(isinstance(w, WorkspaceSelection) for w in extras):
             raise ValidationError("Every workspace requires a kind and value.")
         if not isinstance(model, str) or not model.strip():
             raise ValidationError(
-                "`model` is required when creating a managed AgentSession; default_model is never auto-filled."
+                "`model` is required when creating a managed Agent; default_model is never auto-filled."
             )
         clean_model = require_identity(
             model.strip(), field_name="model", max_length=128
@@ -226,16 +232,17 @@ class ManagedAgentInstantiation:
                 )
 
         fp_payload = {
-            "additional_workspaces": [w.to_dict() for w in choices[1:]],
+            "additional_workspaces": [w.to_dict() for w in extras],
             "agent": agent_ref.to_dict(),
             "description": clean_desc,
+            **({"initial_prompt": initial_prompt} if initial_prompt != "" else {}),
             "effort": clean_effort,
             "expected_workspaces_version": expected_workspaces_version,
             "model": clean_model,
             "name": clean_name,
             "permission_mode": clean_pm,
             "sandbox": sandbox,
-            "workspace": workspace.to_dict(),
+            "workspace": workspace.to_dict() if workspace is not None else None,
         }
 
         def _exec(uow: UnitOfWork, t_now: int) -> dict[str, Any]:
@@ -257,11 +264,13 @@ class ManagedAgentInstantiation:
                 raise ConflictError(
                     f"Agent '{agent.name}' workspaces_version changed "
                     f"(expected {expected_workspaces_version}, actual {agent.workspaces_version}); "
-                    "refresh collab_query(action='agents') before instantiating.",
+                    "refresh collab_query(action='environments') before instantiating.",
                     code=DomainErrorCode.TARGET_AGENT_VERSION_CONFLICT,
                 )
 
-            workspaces = SessionWorkspaces.resolve(agent, choices)
+            workspaces = SessionWorkspaces.resolve(
+                agent, primary=workspace, additional=extras
+            )
             primary_entry, *resolved_extras = workspaces.entries
 
             if sandbox is not None and agent.driver_kind not in DRIVER_SUPPORTS_SANDBOX:
@@ -322,6 +331,7 @@ class ManagedAgentInstantiation:
                 t_now=t_now,
                 name=clean_name,
                 description=clean_desc,
+                initial_prompt=initial_prompt,
                 discoverable=True,
                 workspace_root=primary_entry.path,
                 additional_workspaces=tuple(e.path for e in resolved_extras),
@@ -336,14 +346,16 @@ class ManagedAgentInstantiation:
                         session.name, session.session_id, entity_kind="session"
                     ).to_dict(),
                     "description": session.description,
+                    "initial_prompt": session.initial_prompt,
                     "model": clean_model,
                     "runtime_config": session.runtime_config.to_dict(),
                     "environment": self._environment_digest(agent),
                     "expected_workspaces_version": expected_workspaces_version,
                     "workspaces": workspaces.to_review(),
                 }
-                request = insert_workspace_request(
+                request = insert_targeted_request(
                     uow,
+                    kind=ApprovalKind.ADD_WORKSPACE,
                     caller=caller,
                     target_agent=agent,
                     display_name=session.name,
@@ -358,14 +370,14 @@ class ManagedAgentInstantiation:
             return {
                 "status": "created",
                 "additional_workspaces": [e.name for e in resolved_extras],
-                "agent": NamedEntityRef.of(
-                    agent.name, agent.agent_id, entity_kind="agent"
+                "environment": NamedEntityRef.of(
+                    agent.name, agent.agent_id, entity_kind="environment"
                 ).to_dict(),
                 "model": session.model,
                 "model_catalog_match": session.model_catalog_match.value,
                 "permission_mode": session.runtime_config.permission_mode_value,
-                "session": NamedEntityRef.of(
-                    session.name, session.session_id, entity_kind="session"
+                "agent": NamedEntityRef.of(
+                    session.name, session.session_id, entity_kind="agent"
                 ).to_dict(),
                 "workspace": primary_entry.name,
             }
@@ -406,7 +418,7 @@ class ManagedAgentInstantiation:
             or (expected is not None and expected != agent.workspaces_version)
         ):
             raise ConflictError(
-                "Execution environment changed. Cancel and resubmit the session request.",
+                "Execution environment changed. Cancel and resubmit the creation request.",
                 code=DomainErrorCode.TARGET_AGENT_VERSION_CONFLICT,
             )
         primary, *extras = intent["workspaces"]
@@ -419,6 +431,7 @@ class ManagedAgentInstantiation:
             ),
             name=intent["session"]["name"],
             description=intent["description"],
+            initial_prompt=intent["initial_prompt"],
             workspace_root=primary["path"],
             additional_workspaces=tuple(e["path"] for e in extras),
             model=intent["model"],

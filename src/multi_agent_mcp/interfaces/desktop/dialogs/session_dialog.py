@@ -12,7 +12,6 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
-    QHeaderView,
     QLineEdit,
     QMessageBox,
     QPlainTextEdit,
@@ -30,11 +29,16 @@ from multi_agent_mcp.interfaces.desktop.api_client import (
 from multi_agent_mcp.interfaces.desktop.dialogs.driver_options_widget import (
     SessionRuntimeConfigEditorWidget,
 )
+from multi_agent_mcp.interfaces.desktop.dialogs.native_workspace import (
+    NativeWorkspacePicker,
+)
 from multi_agent_mcp.interfaces.desktop.sse_worker import (
     AsyncTaskDispatcher,
     format_client_error,
 )
 from multi_agent_mcp.interfaces.desktop.theme import (
+    apply_mono_style,
+    configure_table_columns,
     format_ts_ms,
     plain_label,
     style_table,
@@ -49,14 +53,20 @@ class SessionFormDialog(QDialog):
         *,
         agents: list[dict[str, Any]],
         existing: dict[str, Any] | None = None,
+        api: DesktopApiClient | None = None,
+        dispatcher: AsyncTaskDispatcher | None = None,
         preset_agent_id: str | None = None,
         preset_external_id: str | None = None,
+        adopt_session: dict[str, str] | None = None,
         preset_name: str | None = None,
         preset_workspace_root: str | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._existing = existing
+        self._api = api
+        self._dispatcher = dispatcher
+        self._adopt = adopt_session
         self._agents_by_id: dict[str, dict[str, Any]] = {
             str((a.get("agent") or {}).get("id") or ""): a for a in agents
         }
@@ -65,8 +75,13 @@ class SessionFormDialog(QDialog):
         self.setMinimumWidth(620)
 
         root = QVBoxLayout(self)
+        root.setContentsMargins(16, 16, 16, 16)
         root.setSpacing(10)
         self._form = QFormLayout()
+        self._form.setSpacing(8)
+        self._form.setFieldGrowthPolicy(
+            QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow
+        )
         form = self._form
 
         self._agent_combo = QComboBox()
@@ -87,15 +102,26 @@ class SessionFormDialog(QDialog):
                 if self._agent_combo.itemData(idx)["id"] == preset_agent_id:
                     self._agent_combo.setCurrentIndex(idx)
                     break
+        if preset_external_id:
+            self._agent_combo.setEnabled(False)
         self._agent_combo.currentIndexChanged.connect(self._sync_agent_panels)
         form.addRow("所属 RegisteredAgent", self._agent_combo)
 
         self._name_edit = QLineEdit(preset_name or "")
-        self._name_edit.setPlaceholderText("例如：后端架构会话、代码审查")
+        self._name_edit.setPlaceholderText(
+            "建议使用便于辨识职责的名称，例如后端架构师、代码审查员"
+        )
         form.addRow("会话名称 *", self._name_edit)
 
         self._desc_edit = QLineEdit()
         form.addRow("职责描述", self._desc_edit)
+        if existing is None:
+            self._initial_prompt = QPlainTextEdit()
+            self._initial_prompt.setMaximumHeight(92)
+            self._initial_prompt.setPlaceholderText(
+                "可选。与首条消息或入群邀请一起提供一次，创建时不唤醒。"
+            )
+            form.addRow("初始化内容", self._initial_prompt)
 
         self._disc_cb = QCheckBox("在协作目录中公开可被发现与邀请 (discoverable)")
         self._disc_cb.setChecked(True if existing is None else False)
@@ -103,8 +129,19 @@ class SessionFormDialog(QDialog):
 
         self._ext_id_edit = QLineEdit(preset_external_id or "")
         self._ext_id_edit.setPlaceholderText("留空则在首次唤醒时自动懒绑定")
-        if existing is not None:
+        if existing is not None or preset_external_id:
             self._ext_id_edit.setEnabled(False)
+        if adopt_session:
+            self._name_edit.setText(adopt_session["name"])
+            self._name_edit.setEnabled(False)
+            self._desc_edit.setEnabled(False)
+            self._initial_prompt.setEnabled(False)
+            self._disc_cb.setEnabled(False)
+            form.addRow(
+                plain_label(
+                    "启用自动接收，保留原会话的名称、职责、公开设置、聊天与成员关系。"
+                )
+            )
         form.addRow("外部对话 ID（可选）", self._ext_id_edit)
 
         # Named workspace selector (optional convenience on create when parent has workspaces)
@@ -119,9 +156,8 @@ class SessionFormDialog(QDialog):
         ws_row = QHBoxLayout()
         ws_row.setContentsMargins(0, 0, 0, 0)
         self._ws_edit = QLineEdit(preset_workspace_root or "")
-        self._ws_edit.setPlaceholderText(
-            "必填（sdk_driver）/ 可选展示信息（pull_only）"
-        )
+        apply_mono_style(self._ws_edit)
+        self._ws_edit.setPlaceholderText("选择具名工作区或填写路径，主动获取型可留空")
         self._btn_ws = QPushButton("浏览...")
         self._btn_ws.clicked.connect(self._pick_ws)
         ws_row.addWidget(self._ws_edit, 1)
@@ -131,6 +167,13 @@ class SessionFormDialog(QDialog):
         self._ws_lock_hint.setVisible(False)
         ws_outer.addWidget(self._ws_lock_hint)
         form.addRow("主工作目录", self._ws_container)
+        self._native_workspace = NativeWorkspacePicker()
+        self._resolve_btn = QPushButton("核验原生对话并识别目录")
+        self._resolve_btn.clicked.connect(self._resolve_native)
+        form.addRow("原生工作目录", self._native_workspace)
+        form.addRow(self._resolve_btn)
+        form.setRowVisible(self._native_workspace, False)
+        form.setRowVisible(self._resolve_btn, False)
 
         self._pull_model_edit = QLineEdit()
         self._pull_model_edit.setPlaceholderText(
@@ -145,6 +188,7 @@ class SessionFormDialog(QDialog):
         ew_row = QHBoxLayout()
         ew_row.setContentsMargins(0, 0, 0, 0)
         self._extra_ws_edit = QPlainTextEdit()
+        apply_mono_style(self._extra_ws_edit)
         self._extra_ws_edit.setPlaceholderText(
             "可选：附加工作目录（--add-dir，每行一个绝对路径，最多 16 个；已绑定会话也可随时增删）"
         )
@@ -190,7 +234,11 @@ class SessionFormDialog(QDialog):
             self._btn_add_extra_ws.setEnabled(extra_mutable)
 
         self._sync_agent_panels()
-        if existing is not None and self._runtime_box.isVisible():
+        if existing is None:
+            self._ext_id_edit.textChanged.connect(self._native_selection_changed)
+            if preset_external_id:
+                self._resolve_native()
+        if existing is not None and not self._runtime_box.isHidden():
             self.runtime_editor.load_session_values(
                 model=existing.get("model"),
                 runtime_config=existing.get("runtime_config"),
@@ -251,6 +299,10 @@ class SessionFormDialog(QDialog):
 
         workspaces = list(parent_ag.get("workspaces") or [])
         show_named = is_sdk and self._existing is None and len(workspaces) > 0
+        if self._existing is None and self._named_ws_combo.count():
+            # A path chosen for another host is never a default on this one.
+            self._ws_edit.clear()
+            self._ext_id_edit.clear()
         self._form.setRowVisible(self._named_ws_combo, show_named)
         self._named_ws_combo.blockSignals(True)
         self._named_ws_combo.clear()
@@ -258,12 +310,84 @@ class SessionFormDialog(QDialog):
         for ws in workspaces:
             wname = str(ws.get("name") or "")
             wpath = str(ws.get("path") or "")
-            self._named_ws_combo.addItem(f"{wname}  →  {wpath}", ws)
+            is_default = wname == parent_ag.get("default_workspace")
+            label = f"{wname}  →  {wpath}" + ("（默认）" if is_default else "")
+            self._named_ws_combo.addItem(label, ws)
+            if show_named and is_default and not self._ws_edit.text():
+                self._named_ws_combo.setCurrentIndex(self._named_ws_combo.count() - 1)
         self._named_ws_combo.blockSignals(False)
+        if self._existing is None:
+            self._on_named_ws_selected()
 
         self._runtime_box.setVisible(is_sdk)
         if is_sdk:
             self.runtime_editor.configure_for_agent(parent_ag)
+        if self._existing is None:
+            self._native_selection_changed()
+
+    def _native_selection_changed(self) -> None:
+        self._native_workspace.reset()
+        env = self._selected_parent_agent()
+        if not env or self._existing is not None:
+            return
+        sdk = env.get("wakeup_mode") == "sdk_driver"
+        native = bool(sdk and self._ext_id_edit.text().strip())
+        self._form.setRowVisible(self._native_workspace, native)
+        self._form.setRowVisible(self._resolve_btn, native)
+        self._form.setRowVisible(
+            self._named_ws_combo, sdk and not native and bool(env.get("workspaces"))
+        )
+        self._form.setRowVisible(
+            self._ws_container,
+            not native and (sdk or env.get("wakeup_mode") == "pull_only"),
+        )
+
+    def _resolve_native(self) -> None:
+        agent_id = self._agent_combo.currentData()["id"]
+        sid = self._ext_id_edit.text().strip()
+        self._native_workspace.reset()
+        self._resolve_btn.setEnabled(False)
+        self._resolve_btn.setText("正在核验…")
+
+        def current() -> bool:
+            self._resolve_btn.setEnabled(True)
+            self._resolve_btn.setText("核验原生对话并识别目录")
+            return (
+                self._agent_combo.currentData()["id"] == agent_id
+                and self._ext_id_edit.text().strip() == sid
+            )
+
+        def resolved(result: dict[str, Any]) -> None:
+            if not current():
+                return
+            rows = result["conversations"]
+            if len(rows) != 1:
+                QMessageBox.warning(
+                    self, "未找到原生对话", "请核对执行环境、原生 ID 和工作目录授权。"
+                )
+                return
+            item = rows[0]
+            if (
+                item["binding"] not in ("new", "enrolled")
+                or item["session"] != self._adopt
+            ):
+                QMessageBox.warning(
+                    self, "身份已变化", "请通过扫描并导入对话重新确认身份。"
+                )
+                return
+            self._native_workspace.present(item)
+
+        def failed(error: BaseException) -> None:
+            if current():
+                QMessageBox.warning(self, "核验失败", format_client_error(error))
+
+        self._dispatcher.submit(
+            lambda: self._api.list_agent_conversations(
+                agent_id=agent_id, external_session_id=sid
+            ),
+            on_success=resolved,
+            on_error=failed,
+        )
 
     def _on_named_ws_selected(self) -> None:
         ws = self._named_ws_combo.currentData()
@@ -330,15 +454,21 @@ class SessionFormDialog(QDialog):
                     self, "缺少执行环境", "请先登记至少一个 RegisteredAgent。"
                 )
                 return
-            chosen_named = (
-                self._named_ws_combo.currentData()
-                if self._named_ws_combo.isVisible()
-                else None
-            )
+            chosen_named = self._named_ws_combo.currentData()
             ws_name: str | None = None
             ws_root: str | None = None
             if is_sdk:
-                if isinstance(chosen_named, dict) and chosen_named.get("name"):
+                if self._ext_id_edit.text().strip():
+                    if (
+                        not self._native_workspace.revision
+                        or not self._native_workspace.path
+                    ):
+                        QMessageBox.warning(
+                            self, "缺少原生目录", "请先核验原生对话，确认主工作目录。"
+                        )
+                        return
+                    ws_root = self._native_workspace.path
+                elif isinstance(chosen_named, dict) and chosen_named.get("name"):
                     ws_name = str(chosen_named["name"])
                 else:
                     if not ws_text:
@@ -356,10 +486,17 @@ class SessionFormDialog(QDialog):
                 "agent": agent_ref,
                 "name": name,
                 "description": self._desc_edit.text().strip(),
+                "initial_prompt": self._initial_prompt.toPlainText(),
                 "discoverable": self._disc_cb.isChecked(),
-                "external_session_id": (
-                    self._ext_id_edit.text().strip() or None if is_sdk else None
+                **(
+                    {
+                        "external_session_id": self._ext_id_edit.text().strip(),
+                        "workspace_revision": self._native_workspace.revision,
+                    }
+                    if is_sdk and self._ext_id_edit.text().strip()
+                    else {}
                 ),
+                **({"adopt_session_id": self._adopt["id"]} if self._adopt else {}),
                 "workspace_name": ws_name,
                 "workspace_root": ws_root,
                 "additional_workspaces": (extra_list if supports_extra else None),
@@ -413,7 +550,8 @@ class QuickSwitchModelModeDialog(QDialog):
         self.setMinimumWidth(520)
 
         root = QVBoxLayout(self)
-        root.setSpacing(10)
+        root.setContentsMargins(18, 18, 18, 18)
+        root.setSpacing(12)
         root.addWidget(
             plain_label(
                 f"为会话「{self._session_name}」设置运行模型、推理强度与模式（下一轮自动热恢复生效）",
@@ -471,12 +609,16 @@ class ImportConversationsDialog(QDialog):
         self._api = api
         self._dispatcher = dispatcher
         self._selected: tuple[str, str, str, str | None] | None = None
+        self.adopt_session: dict[str, str] | None = None
         self._convs: list[dict[str, Any]] = []
         self.setWindowTitle("扫描托管 Agent 已有对话")
         self.setMinimumSize(760, 480)
 
         root = QVBoxLayout(self)
+        root.setContentsMargins(16, 16, 16, 16)
+        root.setSpacing(10)
         top = QHBoxLayout()
+        top.setSpacing(8)
         self._agent_combo = QComboBox()
         for item in agents:
             if item.get("wakeup_mode") == "sdk_driver":
@@ -493,10 +635,12 @@ class ImportConversationsDialog(QDialog):
         root.addLayout(top)
 
         flt_row = QHBoxLayout()
+        flt_row.setSpacing(8)
         flt_row.addWidget(plain_label("工作目录筛选（可选）:"))
         self._ws_filter_edit = QLineEdit()
+        apply_mono_style(self._ws_filter_edit)
         self._ws_filter_edit.setPlaceholderText(
-            "Claude Code 可按目录筛选，留空则扫描全部项目；Antigravity 扫描全局对话"
+            "留空查看全部记录。筛选仅用于查找，选中后将按原生 ID 核验工作目录。"
         )
         flt_row.addWidget(self._ws_filter_edit, 1)
         root.addLayout(flt_row)
@@ -506,24 +650,23 @@ class ImportConversationsDialog(QDialog):
         )
         root.addWidget(self._status)
 
-        self._table = QTableWidget(0, 4)
+        self._table = QTableWidget(0, 5)
         self._table.setHorizontalHeaderLabels(
-            ["外部对话 ID", "标题摘要", "工作目录（来源）", "最近更新"]
+            ["外部对话 ID", "标题摘要", "工作目录（来源）", "最近更新", "接入状态"]
         )
         style_table(self._table)
-        self._table.horizontalHeader().setSectionResizeMode(
-            0, QHeaderView.ResizeMode.ResizeToContents
+        configure_table_columns(
+            self._table,
+            [
+                ("interactive", 150),
+                ("interactive", 170),
+                ("stretch", None),
+                ("contents", None),
+                ("contents", None),
+            ],
         )
-        self._table.horizontalHeader().setSectionResizeMode(
-            1, QHeaderView.ResizeMode.Interactive
-        )
-        self._table.setColumnWidth(1, 180)
-        self._table.horizontalHeader().setSectionResizeMode(
-            2, QHeaderView.ResizeMode.Stretch
-        )
-        self._table.horizontalHeader().setSectionResizeMode(
-            3, QHeaderView.ResizeMode.ResizeToContents
-        )
+        self._agent_combo.currentIndexChanged.connect(self._invalidate_scan)
+        self._ws_filter_edit.textChanged.connect(self._invalidate_scan)
         root.addWidget(self._table, 1)
 
         btns = QHBoxLayout()
@@ -541,6 +684,10 @@ class ImportConversationsDialog(QDialog):
     def selected_conversation(self) -> tuple[str, str, str, str | None] | None:
         return self._selected
 
+    def _invalidate_scan(self) -> None:
+        self._convs = []
+        self._table.setRowCount(0)
+
     def _scan(self) -> None:
         aid = self._agent_combo.currentData()
         if not aid:
@@ -548,6 +695,9 @@ class ImportConversationsDialog(QDialog):
             return
         ws_filter = self._ws_filter_edit.text().strip() or None
         self._btn_scan.setEnabled(False)
+        self._agent_combo.setEnabled(False)
+        self._convs.clear()
+        self._table.setRowCount(0)
         self._status.setText("正在扫描对话目录...")
 
         def _work() -> dict[str, Any]:
@@ -557,10 +707,12 @@ class ImportConversationsDialog(QDialog):
 
         def _ok(res: dict[str, Any]) -> None:
             self._btn_scan.setEnabled(True)
+            self._agent_combo.setEnabled(True)
             self._apply_scan_result(res)
 
         def _err(exc: BaseException) -> None:
             self._btn_scan.setEnabled(True)
+            self._agent_combo.setEnabled(True)
             self._status.setText(format_client_error(exc))
 
         self._dispatcher.submit(_work, on_success=_ok, on_error=_err)
@@ -578,10 +730,22 @@ class ImportConversationsDialog(QDialog):
         self._table.setRowCount(len(convs))
         _src_labels = {
             "verified": "已验证",
-            "query_filter": "按筛选目录",
-            "unknown": "未知 · 导入时手选",
+            "conflict": "多个候选 · 选中后核验",
+            "unknown": "未知 · 选中后核验",
         }
         for r, c in enumerate(convs):
+            state = {
+                "managed": "已托管",
+                "new": "可导入",
+                "closing": "正在关闭",
+                "enrolled": "可启用托管",
+                "conflict": "归属冲突",
+            }[c["binding"]]
+            self._table.setItem(
+                r,
+                4,
+                QTableWidgetItem(state + " " + (c["session"] or {}).get("name", "")),
+            )
             self._table.setItem(
                 r, 0, QTableWidgetItem(str(c.get("external_session_id") or ""))
             )
@@ -603,6 +767,23 @@ class ImportConversationsDialog(QDialog):
             return
         aid = str(self._agent_combo.currentData() or "")
         conv = self._convs[row]
+        if conv["binding"] == "enrolled":
+            target = conv["session"]
+            if (
+                QMessageBox.question(
+                    self,
+                    "确认启用托管",
+                    f"对已有会话 {target['name']} ({target['id']}) 启用自动接收？请确认原生对话及接入身份一致。",
+                )
+                != QMessageBox.StandardButton.Yes
+            ):
+                return
+            self.adopt_session = target
+        elif conv["binding"] != "new":
+            QMessageBox.information(
+                self, "请检查已有会话", "该对话已有绑定或存在冲突，不能重复导入。"
+            )
+            return
         ext_id = str(conv.get("external_session_id") or "")
         title = str(conv.get("title") or "")
         ws_root = conv.get("workspace_root")
@@ -627,6 +808,8 @@ class PrivateHistoryDialog(QDialog):
         self.setMinimumSize(720, 520)
 
         root = QVBoxLayout(self)
+        root.setContentsMargins(16, 16, 16, 16)
+        root.setSpacing(10)
         banner = plain_label(
             "私有轨迹隔离视图：以下内容按需从 Agent 原生存储读取，仅供控制面审计，不会进入任何群聊记录。",
             object_name="WarningBanner",
@@ -636,6 +819,7 @@ class PrivateHistoryDialog(QDialog):
 
         self._viewer = QPlainTextEdit()
         self._viewer.setReadOnly(True)
+        apply_mono_style(self._viewer, read_only=True)
         self._viewer.setPlainText("正在加载私有执行轨迹...")
         root.addWidget(self._viewer, 1)
 

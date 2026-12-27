@@ -28,6 +28,11 @@ from multi_agent_mcp.application.registry.handlers import (
 from multi_agent_mcp.application.registry.lease_stream_registry import (
     LeaseStreamRegistry,
 )
+from multi_agent_mcp.application.registry.native_identity import (
+    NativeConversationIndex,
+    enrollment_namespace,
+    host_for_namespace,
+)
 from multi_agent_mcp.domain.canonical import (
     compute_enrollment_identity_key_sha256,
     compute_pending_enroll_claim_sha256,
@@ -45,6 +50,7 @@ from multi_agent_mcp.domain.canonical import (
 from multi_agent_mcp.domain.errors import (
     AuthenticationError,
     ConflictError,
+    DomainError,
     DomainErrorCode,
     NotFoundError,
     PermissionDeniedError,
@@ -760,6 +766,21 @@ class ReclaimOrphanedEnrollmentLeasesHandler:
         }
 
 
+def _enrolled_environment(
+    uow: UnitOfWork, session: AgentSession, t_now: int
+) -> RegisteredAgent:
+    agent = uow.agents.get_by_id(session.agent_id)
+    if agent is None or agent.status is not AgentStatus.ACTIVE:
+        raise PermissionDeniedError("The session environment is not active.")
+    lease = uow.runtime_leases.get_by_session(session.session_id)
+    if lease and lease.lease_expires_at_ms > t_now:
+        raise ConflictError(
+            "Managed runtime owns this conversation.",
+            code=DomainErrorCode.SESSION_LEASE_ACTIVE,
+        )
+    return agent
+
+
 class EnrollAgentSessionHandler:
     """Authoritative enrollment transaction backing `POST /api/v1/agent-auth/lease-stream`."""
 
@@ -778,6 +799,7 @@ class EnrollAgentSessionHandler:
         client_identity_key: str | None = None,
         session_name: str | None = None,
         description: str = "",
+        initial_prompt: str = "",
         workspace_root: str | None = None,
         model: str | None = None,
         resume_session_id: str | None = None,
@@ -883,12 +905,12 @@ class EnrollAgentSessionHandler:
                 if (
                     existing is None
                     or existing.enrollment_id != enr.enrollment_id
-                    or existing.agent_id != agent.agent_id
                     or existing.resume_secret_sha256 is None
                 ):
                     raise PermissionDeniedError(
                         "Target AgentSession does not belong to this enrollment token or cannot be resumed."
                     )
+                agent = _enrolled_environment(uow, existing, t_now)
                 presented_hash = sha256_text(extract_resume_secret_body(resume_secret))
                 if not hmac.compare_digest(
                     presented_hash, existing.resume_secret_sha256
@@ -1056,6 +1078,7 @@ class EnrollAgentSessionHandler:
                         },
                     )
 
+                agent = _enrolled_environment(uow, existing_by_req, t_now)
                 _check_agent_live_capacity(
                     uow,
                     agent=agent,
@@ -1130,21 +1153,25 @@ class EnrollAgentSessionHandler:
                         },
                     )
 
-            # Branch 3: Agent-level live capacity check & mint brand-new AgentSession
+            if identity_kind is EnrollmentIdentityKind.CONVERSATION:
+                namespace = enrollment_namespace(uow, norm_ns)
+                if namespace and NativeConversationIndex(
+                    uow, namespace, external_id=norm_key
+                ).owner(norm_key):
+                    raise ConflictError(
+                        "Native conversation already registered. Use its authorized resume credential.",
+                        code=DomainErrorCode.RESUME_CREDENTIAL_REQUIRED,
+                    )
+            # Check recovery claims before asking an unregistered conversation to declare its identity.
+            if session_name is None or not session_name.strip():
+                raise DomainError(
+                    DomainErrorCode.SESSION_NAME_REQUIRED,
+                    "First registration needs a name. Call self_profile with operation_id and name, then retry. A role-based name is helpful.",
+                )
+            resolved_name = require_single_line_name(
+                session_name, field_name="session_name", max_length=128
+            )
             _check_agent_live_capacity(uow, agent=agent, now_ms_val=t_now)
-
-            if session_name is not None and session_name.strip():
-                resolved_name = require_single_line_name(
-                    session_name, field_name="session_name", max_length=128
-                )
-            else:
-                suffix = uuid.uuid4().hex[:6]
-                base = agent.name.strip()[:96]
-                resolved_name = require_single_line_name(
-                    f"{base}-{session_mode}-{suffix}",
-                    field_name="session_name",
-                    max_length=128,
-                )
             resolved_discoverable = enr.default_discoverable
             resume_secret_raw, resume_hash = mint_resume_secret()
             pending_claim_exp = (
@@ -1156,8 +1183,8 @@ class EnrollAgentSessionHandler:
                 session_id=self._ids.next_id(),
                 agent_id=agent.agent_id,
                 name=resolved_name,
-                description=cleaned_desc
-                or f"Auto-enrolled via {enr.label} ({session_mode})",
+                description=cleaned_desc,
+                initial_prompt=initial_prompt,
                 discoverable=resolved_discoverable,
                 status=AgentSessionStatus.ACTIVE,
                 binding_status=SessionBindingStatus.UNBOUND,
@@ -1636,6 +1663,7 @@ class ResetSessionResumeSecretHandler:
         caller: ControlActor,
         operation_id: str,
         session_id: str,
+        link_enrollment_id: str | None = None,
         verify_host_namespace: str | None = None,
         verify_client_identity_key: str | None = None,
     ) -> dict[str, Any]:
@@ -1658,6 +1686,8 @@ class ResetSessionResumeSecretHandler:
             norm_verify_key = require_client_identity_key(verify_client_identity_key)
 
         fp_payload: dict[str, Any] = {"session_id": session_id}
+        if link_enrollment_id is not None:
+            fp_payload["link_enrollment_id"] = link_enrollment_id
         if all_verify:
             fp_payload["verify_host_namespace"] = norm_verify_ns
             fp_payload["verify_client_identity_key"] = norm_verify_key
@@ -1673,19 +1703,66 @@ class ResetSessionResumeSecretHandler:
                 raise ConflictError(
                     "Cannot reset resume secret for a closed AgentSession."
                 )
+            agent = uow.agents.get_by_id(existing.agent_id)
+            if agent is None or agent.status is not AgentStatus.ACTIVE:
+                raise ConflictError("Execution environment unavailable.")
+            if link_enrollment_id is not None:
+                if (
+                    existing.enrollment_id
+                    or agent.wakeup_mode is not AgentWakeupMode.SDK_DRIVER
+                    or not existing.external_session_id
+                ):
+                    raise ConflictError(
+                        "Only an unpaired managed native conversation can be linked."
+                    )
+                ns = agent.native_conversation_namespace()
+                if (
+                    norm_verify_ns != host_for_namespace(ns)
+                    or norm_verify_key != existing.external_session_id
+                ):
+                    raise ConflictError(
+                        "Confirm the exact native host and conversation before linking."
+                    )
+                owner = NativeConversationIndex(
+                    uow, ns, external_id=norm_verify_key
+                ).owner(norm_verify_key)
+                if owner is None or owner.session_id != existing.session_id:
+                    raise ConflictError("Native owner changed.")
+                digest = compute_enrollment_identity_key_sha256(
+                    enrollment_id=link_enrollment_id,
+                    session_mode="conversation",
+                    host_namespace=norm_verify_ns,
+                    client_identity_key=norm_verify_key,
+                )
+                existing = dataclasses.replace(
+                    existing,
+                    enrollment_id=link_enrollment_id,
+                    enrollment_identity_kind=EnrollmentIdentityKind.CONVERSATION,
+                    enrollment_conversation_key_sha256=digest,
+                )
             if existing.enrollment_id is None:
                 raise ValidationError(
-                    "Only enrollment-owned AgentSessions have a resume secret."
+                    "Select the authorized enrollment ID to link first."
                 )
             enr = uow.enrollment_tokens.get_by_id(existing.enrollment_id)
             if enr is None or enr.status is not EnrollmentTokenStatus.ACTIVE:
                 raise ConflictError(
                     "Parent AgentEnrollmentToken is revoked or missing; rotate or issue a new enrollment token first."
                 )
-            agent = uow.agents.get_by_id(existing.agent_id)
-            if agent is None:
-                raise NotFoundError("Parent RegisteredAgent was not found.")
-
+            origin = uow.agents.get_by_id(enr.agent_id)
+            if (
+                origin is None
+                or origin.status is not AgentStatus.ACTIVE
+                or (enr.expires_at_ms and enr.expires_at_ms <= t_now)
+            ):
+                raise ConflictError("Enrollment is inactive.")
+            if (
+                link_enrollment_id
+                and origin.wakeup_mode is not AgentWakeupMode.PULL_ONLY
+            ):
+                raise ValidationError(
+                    "Only a pull-only credential can access a managed native conversation."
+                )
             if existing.enrollment_identity_kind is EnrollmentIdentityKind.EPHEMERAL:
                 raise ValidationError(
                     "Ephemeral sessions cannot be recovered via reset-resume-secret."

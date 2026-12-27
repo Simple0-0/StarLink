@@ -32,7 +32,7 @@ from multi_agent_mcp.interfaces.desktop.config_store import default_desktop_data
 from multi_agent_mcp.interfaces.desktop.dialogs.ticket_dialog import (
     resolve_stdio_python_executable,
 )
-from multi_agent_mcp.interfaces.desktop.theme import plain_label
+from multi_agent_mcp.interfaces.desktop.theme import apply_mono_style, plain_label
 
 
 class IssueEnrollmentTokenDialog(QDialog):
@@ -53,6 +53,7 @@ class IssueEnrollmentTokenDialog(QDialog):
         self._target_agent_name: str = ""
 
         root = QVBoxLayout(self)
+        root.setContentsMargins(18, 18, 18, 18)
         root.setSpacing(10)
         root.addWidget(
             plain_label(
@@ -233,6 +234,7 @@ class EnrollmentRevealDialog(QDialog):
         self.setMinimumSize(720, 560)
 
         root = QVBoxLayout(self)
+        root.setContentsMargins(18, 18, 18, 18)
         root.setSpacing(10)
         root.addWidget(
             plain_label(
@@ -243,9 +245,18 @@ class EnrollmentRevealDialog(QDialog):
             )
         )
 
+        root.addWidget(
+            plain_label(
+                "新对话首次接入时，请让协作者调用 self_profile 并填写 name，建议使用能体现职责的名称。已接入的对话自动恢复，允许重名。",
+                word_wrap=True,
+            )
+        )
+
         tok_row = QHBoxLayout()
+        tok_row.setSpacing(8)
         self._tok_edit = QLineEdit(enrollment_token)
         self._tok_edit.setReadOnly(True)
+        apply_mono_style(self._tok_edit, read_only=True)
         self._tok_edit.setCursorPosition(0)
         btn_copy_tok = QPushButton("复制 mae1. 凭证")
         btn_copy_tok.clicked.connect(
@@ -292,6 +303,7 @@ class EnrollmentRevealDialog(QDialog):
     def _make_readonly_box() -> QPlainTextEdit:
         ed = QPlainTextEdit()
         ed.setReadOnly(True)
+        apply_mono_style(ed, read_only=True)
         return ed
 
     def _effective_token_path_str(self) -> str:
@@ -433,7 +445,7 @@ class EnrollmentRevealDialog(QDialog):
             f'token = Path(r"{tok_path}").read_text(encoding="utf-8").strip()\n'
             f'client = AgentEnrollmentClient(api_base_url="{api_base}", enrollment_token=token)\n'
             "catalog = client.discover_tools()\n"
-            'handle_a = client.open_conversation("conv-arch-001", host_namespace="native_sdk")\n'
+            'handle_a = client.open_conversation("conv-arch-001", host_namespace="native_sdk", session_name="Architect")\n'
             "headers_a = handle_a.get_auth_headers()\n"
             "client.close_all()\n"
         )

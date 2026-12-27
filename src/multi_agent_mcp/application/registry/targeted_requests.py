@@ -1,4 +1,4 @@
-"""Persist one workspace approval in the caller's command transaction."""
+"""Persist a targeted environment approval in the caller's command transaction."""
 
 import uuid
 from typing import Any
@@ -15,10 +15,11 @@ from multi_agent_mcp.domain.model.approval import (
 from multi_agent_mcp.domain.ports.repositories import UnitOfWork
 
 
-def insert_workspace_request(
+def insert_targeted_request(
     uow: UnitOfWork,
     *,
     caller: CallerContext,
+    kind: ApprovalKind,
     target_agent: RegisteredAgent,
     display_name: str,
     dedup_key: str,
@@ -36,7 +37,7 @@ def insert_workspace_request(
     req_id = f"apr_{uuid.uuid4().hex[:20]}"
     req = ApprovalRequest(
         request_id=req_id,
-        kind=ApprovalKind.ADD_WORKSPACE,
+        kind=kind,
         requester_session_id=live_sess.session_id,
         requester_session_name_snapshot=live_sess.name,
         requester_agent_id=live_ag.agent_id,

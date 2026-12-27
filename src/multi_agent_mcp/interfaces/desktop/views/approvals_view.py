@@ -7,11 +7,9 @@ from typing import Any
 
 from PySide6.QtWidgets import (
     QHBoxLayout,
-    QHeaderView,
     QMessageBox,
     QPushButton,
     QTableWidget,
-    QTableWidgetItem,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -26,14 +24,17 @@ from multi_agent_mcp.interfaces.desktop.sse_worker import (
     format_client_error,
 )
 from multi_agent_mcp.interfaces.desktop.theme import (
+    configure_table_columns,
     format_ts_ms,
+    make_status_item,
+    make_table_item,
     plain_label,
     style_table,
 )
 
 
 class ApprovalsView(QWidget):
-    """Displays pending and historical autonomous Agent requests (`register_agent` / `add_workspace`)."""
+    """Displays pending and historical autonomous Agent requests (environment, workspace, native import)."""
 
     def __init__(
         self,
@@ -51,10 +52,11 @@ class ApprovalsView(QWidget):
         self._history_items: list[dict[str, Any]] = []
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(14, 14, 14, 14)
+        root.setContentsMargins(16, 16, 16, 16)
         root.setSpacing(10)
 
         top = QHBoxLayout()
+        top.setSpacing(8)
         top.addWidget(plain_label("自主申请与一键审批中心", object_name="PageTitle"))
         top.addStretch(1)
         btn_open = QPushButton("查看 / 审阅选中项")
@@ -68,7 +70,7 @@ class ApprovalsView(QWidget):
 
         root.addWidget(
             plain_label(
-                "Agent 提交的执行环境登记或工作区新增申请在此等候人工确认。点击条目时实时拉取最新详情与双摘要，未批准前零命令执行。",
+                "Agent 提交的执行环境登记、工作区新增或已有对话接入申请在此等候人工确认。点击条目时实时拉取最新详情与双摘要，未批准前零命令执行。",
                 object_name="Muted",
                 word_wrap=True,
             )
@@ -98,10 +100,18 @@ class ApprovalsView(QWidget):
             ]
         )
         style_table(tbl)
-        hdr = tbl.horizontalHeader()
-        for col in range(6):
-            hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
+        configure_table_columns(
+            tbl,
+            [
+                ("interactive", 155),
+                ("interactive", 128),
+                ("stretch", None),
+                ("interactive", 190),
+                ("contents", None),
+                ("contents", None),
+                ("interactive", 165),
+            ],
+        )
         return tbl
 
     def refresh(self) -> None:
@@ -132,6 +142,13 @@ class ApprovalsView(QWidget):
 
     @staticmethod
     def _render_table(table: QTableWidget, items: list[dict[str, Any]]) -> None:
+        _status_tones = {
+            "pending": "warn",
+            "approved": "ok",
+            "rejected": "danger",
+            "expired": "muted",
+            "cancelled": "muted",
+        }
         table.setRowCount(len(items))
         for r, item in enumerate(items):
             req = item.get("requester") or {}
@@ -143,20 +160,29 @@ class ApprovalsView(QWidget):
                 if item.get("decided_at_ms")
                 else f"过期: {format_ts_ms(item.get('expires_at_ms'))}"
             )
-            table.setItem(r, 0, QTableWidgetItem(str(item.get("request_id") or "")))
+            rid = str(item.get("request_id") or "")
+            table.setItem(r, 0, make_table_item(rid, tooltip=rid, mono=True))
             label = (
                 "新增目录并创建会话"
                 if (item.get("original_payload") or {}).get("session_creation")
+                else "导入已有原生对话"
+                if item.get("kind") == "import_conversation"
                 else str(item.get("kind") or "")
             )
-            table.setItem(r, 1, QTableWidgetItem(label))
-            table.setItem(r, 2, QTableWidgetItem(str(item.get("display_name") or "")))
-            table.setItem(r, 3, QTableWidgetItem(req_str))
-            table.setItem(r, 4, QTableWidgetItem(str(item.get("status") or "")))
+            table.setItem(r, 1, make_table_item(label, tooltip=label))
+            disp = str(item.get("display_name") or "")
+            table.setItem(r, 2, make_table_item(disp, tooltip=disp))
+            table.setItem(r, 3, make_table_item(req_str, tooltip=req_str))
+            st_val = str(item.get("status") or "")
             table.setItem(
-                r, 5, QTableWidgetItem(format_ts_ms(item.get("created_at_ms")))
+                r, 4, make_status_item(st_val, _status_tones.get(st_val, "muted"))
             )
-            table.setItem(r, 6, QTableWidgetItem(ts2))
+            table.setItem(
+                r,
+                5,
+                make_table_item(format_ts_ms(item.get("created_at_ms")), mono=True),
+            )
+            table.setItem(r, 6, make_table_item(ts2, tooltip=ts2, mono=True))
 
     def _selected_request_id(self) -> str | None:
         if self.tabs.currentIndex() == 0:

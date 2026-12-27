@@ -5,15 +5,14 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QDialog,
     QHBoxLayout,
-    QHeaderView,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QTableWidget,
-    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -32,7 +31,15 @@ from multi_agent_mcp.interfaces.desktop.sse_worker import (
     AsyncTaskDispatcher,
     format_client_error,
 )
-from multi_agent_mcp.interfaces.desktop.theme import plain_label, style_table
+from multi_agent_mcp.interfaces.desktop.theme import (
+    FlowLayout,
+    apply_mono_style,
+    configure_table_columns,
+    make_status_item,
+    make_table_item,
+    plain_label,
+    style_table,
+)
 
 
 class AgentsView(QWidget):
@@ -57,9 +64,11 @@ class AgentsView(QWidget):
         self._driver_caps: dict[str, dict[str, Any]] = {}
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(14, 14, 14, 14)
+        root.setContentsMargins(16, 16, 16, 16)
+        root.setSpacing(10)
 
         top = QHBoxLayout()
+        top.setSpacing(8)
         top.addWidget(
             plain_label("执行环境与托管运行时 (Agents)", object_name="PageTitle")
         )
@@ -77,13 +86,11 @@ class AgentsView(QWidget):
         root.addLayout(top)
 
         self._actions_bar = QWidget()
-        actions = QHBoxLayout(self._actions_bar)
-        actions.setContentsMargins(0, 0, 0, 0)
-        actions.setSpacing(8)
+        actions = FlowLayout(self._actions_bar, margin=0, h_spacing=8, v_spacing=6)
         actions.addWidget(plain_label("选中项操作：", object_name="Muted"))
 
         self._btn_enroll = QPushButton("签发接入凭证 (mae1.)")
-        self._btn_enroll.setProperty("variant", "primary")
+        self._btn_enroll.setProperty("variant", "subtle")
         self._btn_enroll.setVisible(bool(capabilities.get("can_manage_tickets")))
         self._btn_enroll.clicked.connect(self._issue_enrollment_for_selected)
         actions.addWidget(self._btn_enroll)
@@ -115,7 +122,6 @@ class AgentsView(QWidget):
         self._btn_delete.setVisible(bool(capabilities.get("can_manage_agents")))
         self._btn_delete.clicked.connect(self._delete_selected)
         actions.addWidget(self._btn_delete)
-        actions.addStretch(1)
         root.addWidget(self._actions_bar)
 
         self._table = QTableWidget(0, 9)
@@ -133,12 +139,19 @@ class AgentsView(QWidget):
             ]
         )
         style_table(self._table)
-        for col in range(8):
-            self._table.horizontalHeader().setSectionResizeMode(
-                col, QHeaderView.ResizeMode.ResizeToContents
-            )
-        self._table.horizontalHeader().setSectionResizeMode(
-            8, QHeaderView.ResizeMode.Stretch
+        configure_table_columns(
+            self._table,
+            [
+                ("interactive", 210),
+                ("interactive", 136),
+                ("contents", None),
+                ("contents", None),
+                ("interactive", 165),
+                ("contents", None),
+                ("contents", None),
+                ("contents", None),
+                ("stretch", None),
+            ],
         )
         self._table.currentCellChanged.connect(self._on_row_changed)
         root.addWidget(self._table, 2)
@@ -151,6 +164,7 @@ class AgentsView(QWidget):
         )
         self._detail = QPlainTextEdit()
         self._detail.setReadOnly(True)
+        apply_mono_style(self._detail, read_only=True)
         self._detail.setMaximumHeight(200)
         root.addWidget(self._detail, 1)
 
@@ -166,19 +180,35 @@ class AgentsView(QWidget):
 
         def _ok(pair: tuple[dict[str, Any], dict[str, Any]]) -> None:
             agents_res, sys_res = pair
+            prev_id = str(
+                ((self._selected_agent() or {}).get("agent") or {}).get("id") or ""
+            )
             self._agents = list(agents_res.get("agents") or [])
             self._secret_names = list(sys_res.get("secret_reference_names") or [])
             self._driver_caps = dict(sys_res.get("driver_capabilities") or {})
             self._table.setRowCount(len(self._agents))
+            restore_row = -1
             for r, ag in enumerate(self._agents):
                 ref = ag.get("agent") or {}
+                aid = str(ref.get("id") or "")
+                aname = str(ref.get("name") or "")
+                if prev_id and aid == prev_id:
+                    restore_row = r
                 wmode = str(ag.get("wakeup_mode") or "")
                 dk = str(ag.get("driver_kind") or "-")
-                self._table.setItem(r, 0, QTableWidgetItem(str(ref.get("name") or "")))
-                self._table.setItem(r, 1, QTableWidgetItem(str(ref.get("id") or "")))
-                self._table.setItem(r, 2, QTableWidgetItem(wmode))
+                self._table.setItem(r, 0, make_table_item(aname, tooltip=aname))
+                self._table.setItem(r, 1, make_table_item(aid, tooltip=aid, mono=True))
                 self._table.setItem(
-                    r, 3, QTableWidgetItem(str(ag.get("transport_kind") or "-"))
+                    r,
+                    2,
+                    make_status_item(
+                        wmode, "info" if wmode == "sdk_driver" else "muted"
+                    ),
+                )
+                self._table.setItem(
+                    r,
+                    3,
+                    make_table_item(str(ag.get("transport_kind") or "-"), mono=True),
                 )
                 caps = self._driver_caps.get(dk) or {}
                 cap_tags: list[str] = []
@@ -195,11 +225,17 @@ class AgentsView(QWidget):
                     if "user_input" in ik:
                         cap_tags.append("提问")
                 drv_label = f"{dk} ({'/'.join(cap_tags)})" if cap_tags else dk
-                self._table.setItem(r, 4, QTableWidgetItem(drv_label))
+                self._table.setItem(r, 4, make_table_item(drv_label, tooltip=drv_label))
                 max_live = ag.get("max_live_sessions")
                 live_now = ag.get("live_sessions", 0)
                 cap_str = f"{live_now} / {max_live}" if max_live is not None else "-"
-                self._table.setItem(r, 5, QTableWidgetItem(cap_str))
+                self._table.setItem(
+                    r,
+                    5,
+                    make_table_item(
+                        cap_str, mono=True, align=Qt.AlignmentFlag.AlignCenter
+                    ),
+                )
 
                 ws_list = ag.get("workspaces") or []
                 ws_str = (
@@ -207,7 +243,9 @@ class AgentsView(QWidget):
                     if wmode == "sdk_driver"
                     else "-"
                 )
-                self._table.setItem(r, 6, QTableWidgetItem(ws_str))
+                self._table.setItem(
+                    r, 6, make_table_item(ws_str, align=Qt.AlignmentFlag.AlignCenter)
+                )
 
                 cat = ag.get("model_catalog") or {}
                 cat_st = str(cat.get("status") or "unknown")
@@ -217,7 +255,12 @@ class AgentsView(QWidget):
                     if cat_st == "ok"
                     else (cat_st if wmode == "sdk_driver" else "-")
                 )
-                self._table.setItem(r, 7, QTableWidgetItem(cat_str))
+                cat_item = (
+                    make_status_item(cat_str, "ok")
+                    if cat_st == "ok" and wmode == "sdk_driver"
+                    else make_table_item(cat_str, align=Qt.AlignmentFlag.AlignCenter)
+                )
+                self._table.setItem(r, 7, cat_item)
 
                 st = str(ag.get("status") or "")
                 if wmode == "sdk_driver":
@@ -230,7 +273,14 @@ class AgentsView(QWidget):
                     summary = f"{st} · {(ag.get('transport') or {}).get('callback_url') or '-'}"
                 else:
                     summary = f"{st} · 外部主动接入"
-                self._table.setItem(r, 8, QTableWidgetItem(summary))
+                self._table.setItem(
+                    r,
+                    8,
+                    make_table_item(summary, tooltip=summary, muted=(st != "active")),
+                )
+            if self._agents:
+                target_row = restore_row if restore_row >= 0 else 0
+                self._table.setCurrentCell(target_row, 0)
             self._on_row_changed(self._table.currentRow(), 0, -1, 0)
 
         def _err(exc: BaseException) -> None:

@@ -82,6 +82,20 @@ def normalize_client_identity_key(
     return normalized
 
 
+def normalize_native_conversation_id(host: str, value: str) -> str:
+    """UUIDs use their canonical spelling. Opaque IDs retain byte case."""
+    import uuid
+
+    if host in {"codex", "claude_code", "antigravity_cli"} or host.startswith(
+        "remote_"
+    ):
+        try:
+            return str(uuid.UUID(value))
+        except ValueError:
+            return value
+    return value
+
+
 def compute_enrollment_identity_key_sha256_canonical(
     *,
     enrollment_id: str,
@@ -98,6 +112,8 @@ def compute_enrollment_identity_key_sha256_canonical(
     )
     ns_clean = normalize_host_namespace(host_namespace)
     key_clean = normalize_client_identity_key(client_identity_key)
+    if mode_clean == "conversation":
+        key_clean = normalize_native_conversation_id(ns_clean, key_clean)
     material = f"mam_id_v1\x00{enr_clean}\x00{mode_clean}\x00{ns_clean}\x00{key_clean}"
     return _sha256_utf8(material)
 

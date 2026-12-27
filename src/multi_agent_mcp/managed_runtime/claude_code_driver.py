@@ -11,7 +11,7 @@ import time
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 from multi_agent_mcp.domain.canonical import (
     canonical_json_str,
@@ -45,7 +45,12 @@ from multi_agent_mcp.domain.model.delivery import (
     AgentStreamEvent,
     DeliveryGuarantee,
     DriverCapabilities,
+    ExecutionStatus,
+    InputEvidence,
+    NativeExecutionTarget,
+    NativeWorkspaceResolution,
     RuntimeExecutionOutcome,
+    RuntimeInputReceipt,
     RuntimeInputSubmission,
     RuntimeSubmitAck,
 )
@@ -84,6 +89,7 @@ from multi_agent_mcp.domain.ports.driver import (
     ManagedTunnelHandle,
     RuntimeEventCallbacks,
 )
+from multi_agent_mcp.managed_runtime.connected_input import require_native_idle
 from multi_agent_mcp.managed_runtime.interaction_write import write_interaction_frame
 
 logger = logging.getLogger("multi_agent_mcp.managed_runtime.claude_code")
@@ -105,14 +111,6 @@ _CLAUDE_CAPABILITIES = DriverCapabilities(
 
 def encode_claude_project_dirname(workspace_root: str) -> str:
     return _CLAUDE_CWD_ENCODE_RE.sub("-", workspace_root)
-
-
-@dataclass
-class _InFlightEntry:
-    input_id: str
-    delivery_id: str
-    chat_id: int | None
-    dispatch_started_at_ms: int
 
 
 @dataclass
@@ -139,7 +137,7 @@ class _ClaudeSessionRuntime:
     bootstrap_delivery_id: str
     callbacks: RuntimeEventCallbacks
     secret_values_for_redaction: list[str]
-    in_flight: dict[str, _InFlightEntry] = field(default_factory=dict)
+    in_flight: dict[str, InputEvidence] = field(default_factory=dict)
     pending_controls: dict[NativeRequestKey, _PendingClaudeControl] = field(
         default_factory=dict
     )
@@ -148,6 +146,18 @@ class _ClaudeSessionRuntime:
     last_activity_monotonic: float = field(default_factory=time.monotonic)
     reader_task: asyncio.Task[None] | None = None
     closed: bool = False
+
+    @property
+    def active_input_ids(self) -> tuple[str, ...]:
+        return tuple(
+            uid
+            for uid, evidence in self.in_flight.items()
+            if evidence is not InputEvidence.AWAITING_CONFIRMATION
+        )
+
+    @property
+    def turn_active(self) -> bool:
+        return bool(self.active_input_ids)
 
 
 class ClaudeCodeDriver:
@@ -250,6 +260,34 @@ class ClaudeCodeDriver:
             }
         )
 
+    async def observe_execution(
+        self, *, agent: RegisteredAgent, targets: tuple[NativeExecutionTarget, ...]
+    ) -> dict[str, ExecutionStatus]:
+        transport, projects = await self._resolve_projects_root(agent=agent)
+        root = (
+            posixpath.dirname(projects)
+            if agent.transport_kind is TransportKind.SSH_PROCESS
+            else str(Path(projects).parent)
+        )
+        ids = tuple(t.external_session_id for t in targets)
+        rows = await transport.native_execution_records(agent=agent, root=root, ids=ids)
+        return {sid: self._execution_status(rows.get(sid, {})) for sid in ids}
+
+    @staticmethod
+    def _execution_status(row: dict[str, object]) -> ExecutionStatus:
+        state = row.get("status")
+        if row.get("absent") is True or state == "idle":
+            return ExecutionStatus.IDLE
+        if state == "busy":
+            return ExecutionStatus.RUNNING
+        if state == "waiting":
+            reason = row.get("waitingFor")
+            return ExecutionStatus.waiting(
+                approval=reason == "permission prompt",
+                user_input=reason == "input needed",
+            )
+        return ExecutionStatus.UNKNOWN
+
     def get_active_runtime_state(
         self, *, session_id: int
     ) -> ActiveRuntimeSnapshot | None:
@@ -264,7 +302,7 @@ class ClaudeCodeDriver:
         supports_mid_turn = (
             not rt.is_starting
             and rt.external_session_id is not None
-            and (len(in_flight_ids) + rt.reserved_count)
+            and (len(rt.active_input_ids) + rt.reserved_count)
             < self.capabilities.max_in_flight_inputs
         )
         return ActiveRuntimeSnapshot(
@@ -273,7 +311,8 @@ class ClaudeCodeDriver:
             runtime_instance_id=rt.runtime_instance_id,
             runtime_fingerprint=rt.runtime_fingerprint,
             external_session_id=rt.external_session_id,
-            in_flight_input_ids=in_flight_ids,
+            turn_active=rt.turn_active,
+            tracked_input_ids=in_flight_ids,
             supports_mid_turn_now=supports_mid_turn,
             last_activity_monotonic=rt.last_activity_monotonic,
             is_starting=rt.is_starting,
@@ -539,8 +578,6 @@ class ClaudeCodeDriver:
             argv.extend(["--model", model])
         if config.effort:
             argv.extend(["--effort", config.effort])
-        if config.append_system_prompt:
-            argv.extend(["--append-system-prompt", config.append_system_prompt])
         if mcp_config_path is not None:
             argv.extend(["--mcp-config", mcp_config_path, "--strict-mcp-config"])
         argv.extend(launch_spec.extra_args)
@@ -619,7 +656,7 @@ class ClaudeCodeDriver:
                 assert existing is not None
                 rt = existing
                 rt.callbacks = callbacks
-                if rt.in_flight:
+                if rt.turn_active:
                     if submission.delivery_timing is DeliveryTiming.LATER:
                         raise DriverExecutionError(
                             "Cannot mid-turn append a 'later' submission into a busy runtime.",
@@ -634,18 +671,21 @@ class ClaudeCodeDriver:
                             stage="runtime_unbound",
                             retryable=True,
                         )
-                    if len(rt.in_flight) >= self.capabilities.max_in_flight_inputs:
+                    if (
+                        len(rt.active_input_ids)
+                        >= self.capabilities.max_in_flight_inputs
+                    ):
                         raise DriverExecutionError(
                             "Runtime in-flight input capacity reached.",
                             code=DomainErrorCode.RUNTIME_BUSY,
                             stage="runtime_capacity",
                             retryable=True,
                         )
-                accepted_mid_turn = bool(rt.in_flight)
+                accepted_mid_turn = rt.turn_active
                 rt.reserved_count += 1
             else:
                 if existing is not None and not existing.closed:
-                    if existing.in_flight:
+                    if existing.turn_active:
                         raise DriverExecutionError(
                             "Active runtime has in-flight inputs with stale fingerprint; waiting for drain before rotation.",
                             code=DomainErrorCode.RUNTIME_BUSY,
@@ -658,6 +698,21 @@ class ClaudeCodeDriver:
                         callbacks=existing.callbacks,
                     )
 
+                if submission.session.external_session_id:
+                    _, projects = await self._resolve_projects_root(
+                        agent=submission.agent
+                    )
+                    root = (
+                        posixpath.dirname(projects)
+                        if submission.agent.transport_kind is TransportKind.SSH_PROCESS
+                        else str(Path(projects).parent)
+                    )
+                    await require_native_idle(
+                        transport,
+                        submission.agent,
+                        root,
+                        submission.session.external_session_id,
+                    )
                 rt_id = submission.runtime_instance_id or f"rt_{uuid.uuid4().hex[:20]}"
                 eph_dir: EphemeralWorkspaceDir | None = None
                 tunnel_handle: ManagedTunnelHandle | None = None
@@ -783,12 +838,7 @@ class ClaudeCodeDriver:
                 raise
 
             # Register in-flight BEFORE write_line so ultra-fast stdout responses NEVER race ahead of registration.
-            rt.in_flight[submission.input_id] = _InFlightEntry(
-                input_id=submission.input_id,
-                delivery_id=submission.delivery_id,
-                chat_id=submission.chat_id,
-                dispatch_started_at_ms=dispatch_started_ms,
-            )
+            rt.in_flight[submission.input_id] = InputEvidence.WRITTEN
             rt.is_starting = False
             rt.last_activity_monotonic = time.monotonic()
 
@@ -829,6 +879,14 @@ class ClaudeCodeDriver:
             finally:
                 rt.reserved_count = max(0, rt.reserved_count - 1)
 
+            await callbacks.on_input_receipt(
+                RuntimeInputReceipt(
+                    session_id,
+                    rt.runtime_instance_id,
+                    submission.input_id,
+                    InputEvidence.WRITTEN,
+                )
+            )
             return RuntimeSubmitAck(
                 runtime_instance_id=rt.runtime_instance_id,
                 accepted_mid_turn=accepted_mid_turn,
@@ -836,6 +894,44 @@ class ClaudeCodeDriver:
                 delivery_guarantee=self.capabilities.delivery_guarantee,
                 immediate_outcome=None,
             )
+
+    async def _record_evidence(
+        self, rt: _ClaudeSessionRuntime, uid: str, evidence: InputEvidence
+    ) -> None:
+        entry = rt.in_flight.get(uid)
+        if entry is None or entry == evidence or entry.confirms_delivery:
+            return
+        if await rt.callbacks.on_input_receipt(
+            RuntimeInputReceipt(rt.session_id, rt.runtime_instance_id, uid, evidence)
+        ):
+            rt.in_flight[uid] = evidence
+
+    async def _note_result_gaps(
+        self, rt: _ClaudeSessionRuntime, uuids: list[str], zero_turn: bool
+    ) -> None:
+        # Results can be out of order. Only the omitted prefix is in question,
+        # never later inputs which may still be queued. A started command stays
+        # protected until its own end signal. No cancellation or retry here.
+        ids = tuple(rt.in_flight)
+        reported = set(uuids)
+        last = max((i for i, uid in enumerate(ids) if uid in reported), default=-1)
+        if (reported and last < 0) or (not reported and len(ids) != 1):
+            # An unaddressed frame cannot identify which parallel input it concerns.
+            return
+        for index, uid in enumerate(ids):
+            entry = rt.in_flight.get(uid)
+            if entry is None or entry.confirms_delivery:
+                continue
+            if zero_turn and uid in reported:
+                await self._record_evidence(
+                    rt, uid, InputEvidence.AWAITING_CONFIRMATION
+                )
+            elif (
+                not reported or (index < last and uid not in reported)
+            ) and entry is InputEvidence.WRITTEN:
+                await self._record_evidence(
+                    rt, uid, InputEvidence.AWAITING_CONFIRMATION
+                )
 
     async def _reader_loop(self, rt: _ClaudeSessionRuntime) -> None:
         assistant_chunks: list[str] = []
@@ -919,6 +1015,19 @@ class ClaudeCodeDriver:
                             ),
                         )
 
+                if frame_sid and frame_sid != rt.external_session_id:
+                    continue
+                if frame_type == "command_lifecycle":
+                    uid = frame.get("command_uuid")
+                    if isinstance(uid, str) and uid in rt.in_flight:
+                        if frame.get("state") in ("queued", "started"):
+                            await self._record_evidence(rt, uid, InputEvidence.ACCEPTED)
+                        elif frame.get("state") == "completed":
+                            # A zero-turn hook may finish without a consumption receipt.
+                            await self._record_evidence(
+                                rt, uid, InputEvidence.AWAITING_CONFIRMATION
+                            )
+                    continue
                 if frame_type == "control_request":
                     self._handle_control_request(rt, frame)
                     continue
@@ -927,6 +1036,17 @@ class ClaudeCodeDriver:
                     continue
 
                 if frame_type == "assistant":
+                    source_ids = frame.get("user_message_uuids")
+                    if (
+                        frame_sid
+                        and isinstance(source_ids, list)
+                        and not frame.get("error")
+                    ):
+                        for source_id in source_ids:
+                            if isinstance(source_id, str):
+                                await self._record_evidence(
+                                    rt, source_id, InputEvidence.CLAUDE_ASSISTANT
+                                )
                     msg_obj = frame.get("message") or {}
                     for block in msg_obj.get("content") or []:
                         if not isinstance(block, dict):
@@ -986,29 +1106,11 @@ class ClaudeCodeDriver:
                                 )
                         return
 
-                    if is_err:
-                        err_msg = sanitize_diagnostic_text(
-                            str(
-                                frame.get("result")
-                                or "Claude CLI returned error result."
-                            ),
-                            secret_values=rt.secret_values_for_redaction,
-                        )
-                        err = DeliveryOutcomeUnknownError(
-                            err_msg, stage="cli_result_error"
-                        )
-                        async with self._get_session_lock(rt.session_id):
-                            if (
-                                self._runtimes.get(rt.session_id) is rt
-                                and not rt.closed
-                            ):
-                                await self._close_runtime_locked(
-                                    rt.session_id,
-                                    reason="cli_result_error",
-                                    callbacks=rt.callbacks,
-                                    fail_in_flight_error=err if rt.in_flight else None,
-                                )
-                        return
+                    zero_turn = frame.get("num_turns") == 0
+                    if not is_err:
+                        await self._note_result_gaps(rt, raw_uuids, zero_turn)
+                        if zero_turn:
+                            continue
 
                     # Match ONLY genuine currently in-flight UUIDs (empty list or duplicates settle nothing)
                     matched_ids: list[str] = []
@@ -1025,9 +1127,11 @@ class ClaudeCodeDriver:
                         session_id=rt.session_id,
                         runtime_instance_id=rt.runtime_instance_id,
                         event=AgentStreamEvent(
-                            kind=AgentDriverEventKind.TURN_COMPLETED,
+                            kind=AgentDriverEventKind.ERROR
+                            if is_err
+                            else AgentDriverEventKind.TURN_COMPLETED,
                             external_session_id=rt.external_session_id,
-                            text=final_txt,
+                            text="" if is_err else final_txt,
                         ),
                     )
                     outcome = RuntimeExecutionOutcome(
@@ -1041,7 +1145,19 @@ class ClaudeCodeDriver:
                             "subtype": frame.get("subtype"),
                             "user_message_uuids": list(raw_uuids),
                         },
-                        assistant_text=final_txt,
+                        assistant_text=final_txt if not is_err else "",
+                        error=DeliveryOutcomeUnknownError(
+                            sanitize_diagnostic_text(
+                                str(
+                                    frame.get("result")
+                                    or "Claude CLI returned error result."
+                                ),
+                                secret_values=rt.secret_values_for_redaction,
+                            ),
+                            stage="cli_result_error",
+                        )
+                        if is_err
+                        else None,
                     )
                     # Persist-First: only evict from rt.in_flight the exact IDs confirmed persisted.
                     persisted = await rt.callbacks.on_execution_outcome(outcome)
@@ -1162,7 +1278,7 @@ class ClaudeCodeDriver:
             )
             return
 
-        if rt.is_starting or not rt.in_flight:
+        if rt.is_starting or not rt.turn_active:
             asyncio.create_task(
                 self._send_claude_control_deny(
                     rt,
@@ -1311,9 +1427,9 @@ class ClaudeCodeDriver:
                     native_item_id=tool_use_id,
                     blocking_scope=BlockingScope(
                         kind=BlockingScopeKind.BLOCKED_INPUTS,
-                        input_ids=tuple(rt.in_flight.keys()),
+                        input_ids=rt.active_input_ids,
                     )
-                    if rt.in_flight
+                    if rt.turn_active
                     else BlockingScope(BlockingScopeKind.BLOCKED_RUNTIME),
                     user_input=UserInputRequest(
                         title="Claude Code 请求用户输入",
@@ -1422,9 +1538,9 @@ class ClaudeCodeDriver:
                     native_item_id=tool_use_id,
                     blocking_scope=BlockingScope(
                         kind=BlockingScopeKind.BLOCKED_INPUTS,
-                        input_ids=tuple(rt.in_flight.keys()),
+                        input_ids=rt.active_input_ids,
                     )
-                    if rt.in_flight
+                    if rt.turn_active
                     else BlockingScope(BlockingScopeKind.BLOCKED_RUNTIME),
                     permission=PermissionRequest(
                         action=tool_name or "tool_execution",
@@ -1651,6 +1767,11 @@ class ClaudeCodeDriver:
                 pass
 
         effective_cb = callbacks or rt.callbacks
+        if rt.in_flight and fail_in_flight_error is None:
+            fail_in_flight_error = DeliveryOutcomeUnknownError(
+                "Claude runtime closed without final input evidence.",
+                stage="claude_input_unconfirmed",
+            )
         if fail_in_flight_error is not None and rt.in_flight:
             remaining_ids = tuple(rt.in_flight.keys())
             outcome = RuntimeExecutionOutcome(
@@ -1704,7 +1825,7 @@ class ClaudeCodeDriver:
                     or rt.closed
                     or rt.is_starting
                     or rt.reserved_count > 0
-                    or rt.in_flight
+                    or rt.turn_active
                     or rt.pending_controls
                 ):
                     continue
@@ -1725,6 +1846,17 @@ class ClaudeCodeDriver:
         ):
             return transport, str(self._local_projects_dir_override)
         home_dir = await transport.resolve_home_dir(agent=agent)
+        config_dir = (
+            agent.launch_spec.env.get("CLAUDE_CONFIG_DIR")
+            if agent.launch_spec
+            else None
+        )
+        if config_dir:
+            return transport, (
+                posixpath.join(config_dir, "projects")
+                if agent.transport_kind is TransportKind.SSH_PROCESS
+                else str(Path(config_dir) / "projects")
+            )
         if agent.transport_kind is TransportKind.SSH_PROCESS:
             return transport, posixpath.join(home_dir, ".claude", "projects")
         return transport, str(Path(home_dir) / ".claude" / "projects")
@@ -1738,73 +1870,41 @@ class ClaudeCodeDriver:
             return transport, posixpath.join(projects_root, encoded)
         return transport, str(Path(projects_root) / encoded)
 
-    @staticmethod
-    def _extract_cwd_from_jsonl_head(head_text: str) -> str | None:
-        for raw_line in head_text.splitlines():
-            line = raw_line.strip()
-            if not line or '"cwd"' not in line:
-                continue
-            try:
-                rec = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(rec, dict):
-                cwd_val = rec.get("cwd")
-                if isinstance(cwd_val, str) and cwd_val.strip():
-                    return cwd_val.strip()
-        return None
-
-    async def list_conversations(
-        self,
-        *,
-        agent: RegisteredAgent,
-        workspace_root: str | None = None,
+    async def _native_records(
+        self, agent: RegisteredAgent, external_session_id: str | None
     ) -> tuple[AgentConversationSummary, ...]:
-        is_posix = agent.transport_kind is TransportKind.SSH_PROCESS
-        if workspace_root:
-            transport, project_dir = await self._resolve_project_dir(
-                agent=agent, cwd=workspace_root
-            )
-            files = await transport.list_files(
-                agent=agent, directory=project_dir, suffix=".jsonl"
-            )
-            summaries: list[AgentConversationSummary] = []
-            for path_str, mtime_ms in files:
-                sid = PurePosixPath(path_str).stem if is_posix else Path(path_str).stem
-                summaries.append(
-                    AgentConversationSummary(
-                        external_session_id=sid,
-                        title=sid,
-                        updated_at_ms=mtime_ms,
-                        workspace_root=workspace_root,
-                        workspace_root_source="query_filter",
-                    )
-                )
-            return tuple(summaries)
-
-        transport, projects_root = await self._resolve_projects_root(agent=agent)
-        entries = await transport.scan_files(
-            agent=agent,
-            directory=projects_root,
-            suffix=".jsonl",
-            max_depth=2,
-            max_files=100,
-            read_head_bytes=8192,
+        transport, root = await self._resolve_projects_root(agent=agent)
+        records = await transport.native_workspace_records(
+            agent=agent, root=root, external_session_id=external_session_id
         )
         summaries = []
-        for entry in entries:
-            sid = PurePosixPath(entry.path).stem if is_posix else Path(entry.path).stem
-            extracted_cwd = self._extract_cwd_from_jsonl_head(entry.head_text)
+        for row in records:
+            paths = list(row["declared"])
             summaries.append(
                 AgentConversationSummary(
-                    external_session_id=sid,
-                    title=sid,
-                    updated_at_ms=entry.mtime_ms,
-                    workspace_root=extracted_cwd,
-                    workspace_root_source=("verified" if extracted_cwd else "unknown"),
+                    external_session_id=row["id"],
+                    title=(row["title"] or row["id"])[:128],
+                    updated_at_ms=row["updated_at_ms"],
+                    workspace=NativeWorkspaceResolution.from_paths(agent, paths),
                 )
             )
-        return tuple(summaries)
+        return tuple(sorted(summaries, key=lambda r: r.updated_at_ms, reverse=True))
+
+    async def list_conversations(
+        self, *, agent: RegisteredAgent, workspace_root: str | None = None
+    ) -> tuple[AgentConversationSummary, ...]:
+        items = await self._native_records(agent, None)
+        return tuple(
+            item
+            for item in items
+            if item.workspace.matches_filter(agent, workspace_root)
+        )
+
+    async def resolve_conversation_workspace(
+        self, *, agent: RegisteredAgent, external_session_id: str
+    ) -> AgentConversationSummary:
+        records = await self._native_records(agent, external_session_id)
+        return AgentConversationSummary.exact(agent, external_session_id, records)
 
     async def read_private_history(
         self,

@@ -23,6 +23,10 @@ from multi_agent_mcp.application.common.security_policy import ServerSecurityPol
 from multi_agent_mcp.application.registry.model_catalog import (
     validate_session_model_and_effort,
 )
+from multi_agent_mcp.application.registry.native_identity import (
+    NativeConversationIndex,
+    host_for_namespace,
+)
 from multi_agent_mcp.domain.canonical import (
     format_entity_id,
     normalize_workspace_path,
@@ -55,6 +59,7 @@ from multi_agent_mcp.domain.model.agent import (
     SessionRuntimeConfig,
     TransportKind,
     WorkspaceEntry,
+    canonical_native_id,
     default_driver_env_config,
     driver_env_config_from_dict,
     launch_spec_from_dict,
@@ -62,12 +67,12 @@ from multi_agent_mcp.domain.model.agent import (
     session_runtime_config_from_dict,
     transport_from_dict,
 )
-from multi_agent_mcp.domain.model.approval import ApprovalKind, ApprovalStatus
+from multi_agent_mcp.domain.model.approval import ApprovalStatus
+from multi_agent_mcp.domain.model.collaboration import AgentIdentity, validated_profile
 from multi_agent_mcp.domain.model.common import (
     DeliveryTiming,
     IdGeneratorPort,
     NamedEntityRef,
-    PrincipalKind,
 )
 from multi_agent_mcp.domain.model.delivery import (
     DeliveryKind,
@@ -146,9 +151,17 @@ def serialize_agent(
         "allows_native_default_permission_mode": agent.allows_native_default_permission_mode(),
         "created_at_ms": agent.created_at_ms,
         "default_model": agent.default_model,
+        "default_workspace": default.name
+        if (default := agent.default_workspace)
+        else None,
         "description": agent.description,
         "driver_config": agent.driver_config.to_dict(),
         "driver_kind": agent.driver_kind.value,
+        "native_host_namespace": host_for_namespace(
+            agent.native_conversation_namespace()
+        )
+        if agent.wakeup_mode is AgentWakeupMode.SDK_DRIVER
+        else None,
         "launch_spec": (
             agent.launch_spec.to_dict() if agent.launch_spec is not None else None
         ),
@@ -229,6 +242,11 @@ def serialize_session(
                     else None
                 ),
                 "external_session_id": session.external_session_id,
+                "native_host_namespace": host_for_namespace(
+                    agent.native_conversation_namespace()
+                )
+                if agent.wakeup_mode is AgentWakeupMode.SDK_DRIVER
+                else None,
                 "has_conversation_key": (
                     session.enrollment_conversation_key_sha256 is not None
                 ),
@@ -870,7 +888,7 @@ class ListAgentsHandler:
 
 
 class CreateSessionHandler:
-    """Control Plane manual creation / native conversation import of a first-class AgentSession."""
+    """Create an unbound AgentSession. Native import has its own admission command."""
 
     def __init__(
         self,
@@ -893,8 +911,8 @@ class CreateSessionHandler:
         agent_ref: NamedEntityRef,
         name: str,
         description: str = "",
+        initial_prompt: str = "",
         discoverable: bool = False,
-        external_session_id: str | None = None,
         workspace_name: str | None = None,
         workspace_root: str | None = None,
         additional_workspaces: list[str] | tuple[str, ...] | None = None,
@@ -902,11 +920,6 @@ class CreateSessionHandler:
         runtime_config: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         _require_control_actor(caller)
-        cleaned_ext = (
-            require_identity(external_session_id, field_name="external_session_id")
-            if external_session_id is not None
-            else None
-        )
         if workspace_name is not None and workspace_root is not None:
             raise ValidationError(
                 "Specify at most one of `workspace_name` or `workspace_root`."
@@ -917,8 +930,8 @@ class CreateSessionHandler:
             ),
             "agent": agent_ref.to_dict(),
             "description": description,
+            **({"initial_prompt": initial_prompt} if initial_prompt != "" else {}),
             "discoverable": discoverable,
-            "external_session_id": cleaned_ext,
             "model": model,
             "name": name.strip(),
             "runtime_config": runtime_config,
@@ -936,6 +949,10 @@ class CreateSessionHandler:
                         f"Workspace '{workspace_name}' is not registered on agent '{agent.name}'."
                     )
                 resolved_ws = entry.path
+            elif (
+                resolved_ws is None and agent.wakeup_mode is AgentWakeupMode.SDK_DRIVER
+            ):
+                resolved_ws = agent.require_default_workspace().path
             rt_cfg = (
                 session_runtime_config_from_dict(
                     driver_kind=agent.driver_kind, data=runtime_config
@@ -948,10 +965,10 @@ class CreateSessionHandler:
                 t_now=t_now,
                 name=name,
                 description=description,
+                initial_prompt=initial_prompt,
                 discoverable=discoverable,
                 workspace_root=resolved_ws,
                 additional_workspaces=additional_workspaces,
-                external_session_id=cleaned_ext,
                 model=model,
                 runtime_config=rt_cfg,
                 require_model_for_managed=False,
@@ -980,6 +997,7 @@ class CreateSessionHandler:
         t_now: int,
         name: str,
         description: str,
+        initial_prompt: str = "",
         discoverable: bool,
         workspace_root: str | None,
         additional_workspaces: list[str] | tuple[str, ...] | None = None,
@@ -1019,6 +1037,7 @@ class CreateSessionHandler:
             name=require_single_line_name(
                 name, field_name="session.name", max_length=128
             ),
+            initial_prompt=initial_prompt,
             description=require_session_description(
                 description, field_name="session.description", max_length=512
             ),
@@ -1294,6 +1313,17 @@ class UpdateSessionHandler:
         return receipt
 
 
+def own_agent_profile(
+    session: AgentSession, environment: RegisteredAgent
+) -> dict[str, Any]:
+    return {
+        **AgentIdentity.of(session, environment).to_dict(),
+        "discoverable": session.discoverable,
+        "workspace_root": session.workspace_root,
+        "model": session.model,
+    }
+
+
 class GetSelfSessionHandler:
     """`collab_query(action='self')`: returns authenticated AgentSession's own collaboration identity."""
 
@@ -1302,33 +1332,14 @@ class GetSelfSessionHandler:
 
     def handle(self, *, caller: CallerContext) -> dict[str, Any]:
         caller.require_tool("collab_query:self")
-        t_now = now_ms()
         with self._tx.read() as uow:
             session = uow.sessions.get_by_id(caller.session.session_id)
             if session is None or session.status is not AgentSessionStatus.ACTIVE:
-                raise NotFoundError("Authenticated AgentSession is no longer active.")
+                raise NotFoundError("Authenticated Agent is no longer active.")
             agent = uow.agents.get_by_id(session.agent_id)
             if agent is None:
                 raise NotFoundError("Parent RegisteredAgent was not found.")
-            rt_lease = uow.runtime_leases.get_by_session(session.session_id)
-            return {
-                "agent": NamedEntityRef.of(
-                    agent.name, agent.agent_id, entity_kind="agent"
-                ).to_dict(),
-                "description": session.description,
-                "discoverable": session.discoverable,
-                "model": session.model,
-                "principal_kind": PrincipalKind.AGENT_SESSION.value,
-                "reachability": compute_session_reachability(
-                    session, agent, now_ms_val=t_now, runtime_lease=rt_lease
-                ),
-                "session": NamedEntityRef.of(
-                    session.name, session.session_id, entity_kind="session"
-                ).to_dict(),
-                "status": session.status.value,
-                "wakeup_mode": agent.wakeup_mode.value,
-                "workspace_root": session.workspace_root,
-            }
+            return own_agent_profile(session, agent)
 
 
 _UNSET: Any = object()
@@ -1351,72 +1362,26 @@ class UpdateSelfProfileHandler:
         model: Any = _UNSET,
     ) -> dict[str, Any]:
         caller.require_tool("self_profile")
-        if (
-            name is _UNSET
-            and description is _UNSET
-            and workspace_root is _UNSET
-            and model is _UNSET
-        ):
-            raise ValidationError(
-                "Provide at least one of `name`, `description`, `workspace_root`, or `model` to update."
-            )
-
-        cleaned_name: str | None = None
-        if name is not _UNSET:
-            if name is None:
-                raise ValidationError("`name` must be a non-empty string (not null).")
-            cleaned_name = require_single_line_name(
-                name, field_name="name", max_length=128
-            )
-
-        cleaned_desc: str | None = None
-        if description is not _UNSET:
-            if description is None:
-                raise ValidationError(
-                    "`description` must be a string (use empty string '' to clear, not null)."
+        changes = validated_profile(
+            {
+                field: value
+                for field, value in (
+                    ("name", name),
+                    ("role_description", description),
+                    ("workspace_root", workspace_root),
+                    ("model", model),
                 )
-            cleaned_desc = require_session_description(
-                description, field_name="description", max_length=512
-            )
-
-        cleaned_ws: str | None = None
-        if workspace_root is not _UNSET:
-            if workspace_root is None or (
-                isinstance(workspace_root, str) and not workspace_root.strip()
-            ):
-                cleaned_ws = None
-            else:
-                cleaned_ws = normalize_workspace_path(
-                    str(workspace_root),
-                    field_name="workspace_root",
-                    require_posix=False,
-                )
-
-        cleaned_model: str | None = None
-        if model is not _UNSET:
-            if model is None or (isinstance(model, str) and not model.strip()):
-                cleaned_model = None
-            else:
-                cleaned_model = require_identity(
-                    str(model).strip(), field_name="model", max_length=128
-                )
-
-        fp_payload: dict[str, Any] = {}
-        if name is not _UNSET:
-            fp_payload["name"] = cleaned_name
-        if description is not _UNSET:
-            fp_payload["description"] = cleaned_desc
-        if workspace_root is not _UNSET:
-            fp_payload["workspace_root"] = cleaned_ws
-        if model is not _UNSET:
-            fp_payload["model"] = cleaned_model
-
+                if value is not _UNSET
+            }
+        )
+        if "role_description" in changes:
+            changes["description"] = changes.pop("role_description")
         target_session_id = caller.session.session_id
 
         def _exec(uow: UnitOfWork, t_now: int) -> dict[str, Any]:
             existing = uow.sessions.get_by_id(target_session_id)
             if existing is None or existing.status is not AgentSessionStatus.ACTIVE:
-                raise NotFoundError("Authenticated AgentSession is no longer active.")
+                raise NotFoundError("Authenticated Agent is no longer active.")
             agent = uow.agents.get_by_id(existing.agent_id)
             if agent is None or agent.status is not AgentStatus.ACTIVE:
                 raise NotFoundError(
@@ -1426,49 +1391,22 @@ class UpdateSelfProfileHandler:
                 workspace_root is not _UNSET or model is not _UNSET
             ) and agent.wakeup_mode is not AgentWakeupMode.PULL_ONLY:
                 raise PermissionDeniedError(
-                    "Only pull_only sessions may self-report display workspace_root or model via self_profile."
+                    "Only active_fetch Agents may self-report display workspace_root or model via self_profile."
                 )
+            updated = dataclasses.replace(existing, **changes)
+            if updated == existing:
+                return own_agent_profile(existing, agent)
             updated = dataclasses.replace(
-                existing,
-                name=cleaned_name if name is not _UNSET else existing.name,
-                description=(
-                    cleaned_desc if description is not _UNSET else existing.description
-                ),
-                workspace_root=(
-                    cleaned_ws
-                    if workspace_root is not _UNSET
-                    else existing.workspace_root
-                ),
-                model=cleaned_model if model is not _UNSET else existing.model,
-                version=existing.version + 1,
-                updated_at_ms=t_now,
+                updated, version=existing.version + 1, updated_at_ms=t_now
             )
             uow.sessions.update(updated, expected_version=existing.version)
-            rt_lease = uow.runtime_leases.get_by_session(updated.session_id)
-            return {
-                "agent": NamedEntityRef.of(
-                    agent.name, agent.agent_id, entity_kind="agent"
-                ).to_dict(),
-                "description": updated.description,
-                "discoverable": updated.discoverable,
-                "model": updated.model,
-                "principal_kind": PrincipalKind.AGENT_SESSION.value,
-                "reachability": compute_session_reachability(
-                    updated, agent, now_ms_val=t_now, runtime_lease=rt_lease
-                ),
-                "session": NamedEntityRef.of(
-                    updated.name, updated.session_id, entity_kind="session"
-                ).to_dict(),
-                "status": updated.status.value,
-                "wakeup_mode": agent.wakeup_mode.value,
-                "workspace_root": updated.workspace_root,
-            }
+            return own_agent_profile(updated, agent)
 
         receipt, _ = self._idempotency.execute(
             caller=caller,
             command_name="self_profile",
             operation_id=operation_id,
-            fingerprint_payload=fp_payload,
+            fingerprint_payload=changes,
             action=_exec,
             required_tool="self_profile",
         )
@@ -1550,6 +1488,14 @@ class BindExternalSessionHandler:
                         "http_push AgentSession must not carry a workspace_root during external binding."
                     )
 
+            if agent.wakeup_mode is AgentWakeupMode.SDK_DRIVER:
+                ns = agent.native_conversation_namespace()
+                cleaned = canonical_native_id(ns, cleaned)
+                owner = NativeConversationIndex(uow, ns, external_id=cleaned).owner(
+                    cleaned
+                )
+                if owner and owner.session_id != existing.session_id:
+                    raise ConflictError("Native conversation already has an owner.")
             if existing.external_session_id == cleaned:
                 return existing
             require_session_binding_transition(
@@ -1777,7 +1723,7 @@ def _list_all_sessions_for_agent(
 
 
 class DeleteAgentHandler:
-    """Control-Plane permanent deletion of a RegisteredAgent, its inactive child sessions, and pending add_workspace requests."""
+    """Control-Plane permanent deletion of a RegisteredAgent, its inactive child sessions, and pending environment-specific requests."""
 
     def __init__(
         self,
@@ -1843,12 +1789,11 @@ class DeleteAgentHandler:
                     + "）。请先将这些会话移出活跃聊天或关闭/删除对应聊天。"
                 )
 
-            # Reject pending add_workspace approvals targeting this agent in the SAME tx.
+            # Reject pending environment-specific approvals targeting this agent in the SAME tx.
             after_req_id = ""
             while True:
                 pending_approvals = uow.approvals.list_requests(
                     status=ApprovalStatus.PENDING,
-                    kind=ApprovalKind.ADD_WORKSPACE,
                     target_agent_id=existing.agent_id,
                     after_id=after_req_id,
                     limit=100,
@@ -1935,6 +1880,11 @@ class DeleteAgentHandler:
                 deleted_ticket_ids.extend(
                     uow.tickets.delete_for_session(sess.session_id)
                 )
+                lease = uow.runtime_leases.get_by_session(sess.session_id)
+                if lease and lease.lease_expires_at_ms > t_now:
+                    raise ConflictError(
+                        "Close the active runtime before removing its environment."
+                    )
                 uow.sessions.delete(sess.session_id)
                 deleted_session_ids.append(sess.session_id)
 
@@ -2032,6 +1982,11 @@ class DeleteSessionHandler:
             deleted_ticket_ids = list(
                 uow.tickets.delete_for_session(existing.session_id)
             )
+            lease = uow.runtime_leases.get_by_session(existing.session_id)
+            if lease and lease.lease_expires_at_ms > t_now:
+                raise ConflictError(
+                    "Close the active runtime before removing its conversation binding."
+                )
             uow.sessions.delete(existing.session_id)
             deleted_session_ids.append(existing.session_id)
             return {
@@ -2114,6 +2069,7 @@ class InspectAgentRuntimeHandler:
         *,
         caller: ControlActor,
         agent_id: int,
+        external_session_id: str | None = None,
         workspace_root: str | None = None,
     ) -> dict[str, Any]:
         _require_control_actor(caller)
@@ -2141,36 +2097,72 @@ class InspectAgentRuntimeHandler:
             raise ValidationError(
                 f"Driver '{agent.driver_kind.value}' does not currently support managed conversation inspection."
             )
-        summaries = await driver.list_conversations(
-            agent=agent, workspace_root=norm_filter_ws
-        )
+        if external_session_id is not None:
+            if norm_filter_ws is not None:
+                raise ValidationError(
+                    "Exact native lookup must not be scoped by a caller-supplied directory."
+                )
+            key = canonical_native_id(
+                agent.native_conversation_namespace(), external_session_id
+            )
+            exact = await driver.resolve_conversation_workspace(
+                agent=agent, external_session_id=key
+            )
+            if (
+                canonical_native_id(
+                    agent.native_conversation_namespace(), exact.external_session_id
+                )
+                != key
+            ):
+                raise ConflictError(
+                    "The driver returned a different native conversation."
+                )
+            summaries = (exact,)
+        else:
+            summaries = await driver.list_conversations(
+                agent=agent, workspace_root=norm_filter_ws
+            )
+        with self._tx.read() as uow:
+            current = uow.agents.get_by_id(agent_id)
+            if current is None or current.version != agent.version:
+                raise ConflictError(
+                    "The execution environment changed during native lookup."
+                )
+            index = NativeConversationIndex(
+                uow,
+                agent.native_conversation_namespace(),
+                external_id=key if external_session_id is not None else None,
+            )
         filtered_items: list[dict[str, Any]] = []
         filtered_unverified_count = 0
         for s in summaries:
+            workspace = s.workspace
             if self._policy.allowed_workspace_roots:
-                if s.workspace_root_source == "unknown" or s.workspace_root is None:
+                if not workspace.candidates:
                     filtered_unverified_count += 1
                     continue
-                try:
-                    s_norm = normalize_workspace_path(
-                        s.workspace_root,
-                        field_name="conversation.workspace_root",
-                        require_posix=is_posix,
-                    )
-                except ValidationError:
-                    filtered_unverified_count += 1
-                    continue
-                if not self._policy.is_workspace_path_allowed(
-                    s_norm, is_posix=is_posix
+                if not all(
+                    self._policy.is_workspace_path_allowed(path, is_posix=is_posix)
+                    for path in workspace.candidates
                 ):
                     continue
             filtered_items.append(
                 {
+                    **index.review(s.external_session_id),
                     "external_session_id": s.external_session_id,
                     "title": s.title,
                     "updated_at_ms": s.updated_at_ms,
-                    "workspace_root": s.workspace_root,
-                    "workspace_root_source": s.workspace_root_source,
+                    "workspace_root": workspace.root,
+                    "workspace_root_source": workspace.status,
+                    "workspace_candidates": list(workspace.candidates)
+                    if workspace.status == "conflict"
+                    else [],
+                    "workspace_revision": workspace.revision(
+                        agent,
+                        canonical_native_id(
+                            agent.native_conversation_namespace(), s.external_session_id
+                        ),
+                    ),
                 }
             )
         return {

@@ -345,6 +345,13 @@ def _validate_live_ticket_and_lease(
                 "Parent AgentEnrollmentToken has expired.",
                 code=DomainErrorCode.TICKET_EXPIRED,
             )
+        parent = uow.agents.get_by_id(enr.agent_id)
+        if (
+            parent is None
+            or parent.status is not AgentStatus.ACTIVE
+            or session.enrollment_id != enr.enrollment_id
+        ):
+            raise PermissionDeniedError("Enrollment authorization is inactive.")
         if (
             session.active_lease_id != ticket.issued_by_lease_id
             or session.active_lease_expires_at_ms is None

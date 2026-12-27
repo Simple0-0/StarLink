@@ -29,6 +29,8 @@ class DomainErrorCode(str, Enum):
     RESUME_CREDENTIAL_REQUIRED = "resume_credential_required"
     CONVERSATION_BINDING_MISMATCH = "conversation_binding_mismatch"
     DIRECT_CHAT_PRIVACY_PROTECTED = "direct_chat_privacy_protected"
+    SESSION_NAME_REQUIRED = "session_name_required"
+    AMBIGUOUS_MENTION = "ambiguous_mention"
     NAME_ID_MISMATCH = "name_id_mismatch"
     CONFLICT = "conflict"
     COMMAND_CONFLICT = "command_conflict"

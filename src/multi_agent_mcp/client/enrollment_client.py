@@ -815,7 +815,8 @@ class EnrolledSessionHandle:
         http_client: httpx.Client,
         identity_key: CanonicalIdentityKey,
         session_name: str | None = None,
-        description: str = "",
+        role_description: str = "",
+        initial_prompt: str = "",
         workspace_root: str | None = None,
         model: str | None = None,
         state_dir: Path | None = None,
@@ -834,7 +835,8 @@ class EnrolledSessionHandle:
         self._client = http_client
         self._identity_key = identity_key
         self._session_name = session_name
-        self._description = description
+        self._role_description = role_description
+        self._initial_prompt = initial_prompt
         self._workspace_root = workspace_root
         self._model = model
         self._bridge_instance_id = f"brg_{uuid.uuid4().hex[:20]}"
@@ -1036,7 +1038,8 @@ class EnrolledSessionHandle:
         key = self._identity_key.client_identity_key
         body: dict[str, Any] = {
             "bridge_instance_id": self._bridge_instance_id,
-            "description": self._description,
+            "role_description": self._role_description,
+            "initial_prompt": self._initial_prompt,
             "request_id": f"enr_{uuid.uuid4().hex[:20]}",
             "session_mode": mode,
             "session_name": self._session_name,
@@ -1066,6 +1069,9 @@ class EnrolledSessionHandle:
                 body["enroll_claim_secret"] = stored.enroll_claim_secret
                 return body, False
 
+            # A nameless request can only resume or receive a diagnostic. Do not reserve a new local identity.
+            if not self._session_name or not self._session_name.strip():
+                return body, False
             assert ns is not None
             claim_secret = _mint_client_enroll_claim_secret()
             self._resume_store.write_pending_enroll_atomic(
@@ -1616,7 +1622,8 @@ class AgentEnrollmentClient:
         identity_key: CanonicalIdentityKey,
         *,
         session_name: str | None = None,
-        description: str = "",
+        role_description: str = "",
+        initial_prompt: str = "",
         workspace_root: str | None = None,
         model: str | None = None,
         lease_wait_ms: int | None = None,
@@ -1663,7 +1670,8 @@ class AgentEnrollmentClient:
                 http_client=self._client,
                 identity_key=identity_key,
                 session_name=session_name,
-                description=description,
+                role_description=role_description,
+                initial_prompt=initial_prompt,
                 workspace_root=workspace_root,
                 model=model,
                 state_dir=self._state_dir,
@@ -1713,7 +1721,8 @@ class AgentEnrollmentClient:
         identity_key: CanonicalIdentityKey,
         *,
         session_name: str | None = None,
-        description: str = "",
+        role_description: str = "",
+        initial_prompt: str = "",
         workspace_root: str | None = None,
         model: str | None = None,
         lease_wait_ms: int | None = None,
@@ -1724,7 +1733,8 @@ class AgentEnrollmentClient:
             handle = self.get_or_open_handle(
                 identity_key,
                 session_name=session_name,
-                description=description,
+                role_description=role_description,
+                initial_prompt=initial_prompt,
                 workspace_root=workspace_root,
                 model=model,
                 lease_wait_ms=lease_wait_ms,
@@ -1747,7 +1757,8 @@ class AgentEnrollmentClient:
         *,
         host_namespace: str = "native_sdk",
         session_name: str | None = None,
-        description: str = "",
+        role_description: str = "",
+        initial_prompt: str = "",
         lease_wait_ms: int | None = None,
         cancel_event: threading.Event | None = None,
     ) -> EnrolledSessionHandle:
@@ -1758,7 +1769,8 @@ class AgentEnrollmentClient:
                 client_identity_key=conversation_id,
             ),
             session_name=session_name,
-            description=description,
+            role_description=role_description,
+            initial_prompt=initial_prompt,
             lease_wait_ms=lease_wait_ms,
             cancel_event=cancel_event,
         )
@@ -1769,7 +1781,8 @@ class AgentEnrollmentClient:
         *,
         host_namespace: str = "client",
         session_name: str | None = None,
-        description: str = "",
+        role_description: str = "",
+        initial_prompt: str = "",
         lease_wait_ms: int | None = None,
         cancel_event: threading.Event | None = None,
     ) -> EnrolledSessionHandle:
@@ -1780,7 +1793,8 @@ class AgentEnrollmentClient:
                 client_identity_key=identity_key,
             ),
             session_name=session_name,
-            description=description,
+            role_description=role_description,
+            initial_prompt=initial_prompt,
             lease_wait_ms=lease_wait_ms,
             cancel_event=cancel_event,
         )
@@ -1791,7 +1805,8 @@ class AgentEnrollmentClient:
         cwd: Path | str | None = None,
         host_namespace: str = "workspace",
         session_name: str | None = None,
-        description: str = "",
+        role_description: str = "",
+        initial_prompt: str = "",
         lease_wait_ms: int | None = None,
         cancel_event: threading.Event | None = None,
     ) -> EnrolledSessionHandle:
@@ -1803,7 +1818,8 @@ class AgentEnrollmentClient:
                 client_identity_key=resolved,
             ),
             session_name=session_name,
-            description=description,
+            role_description=role_description,
+            initial_prompt=initial_prompt,
             lease_wait_ms=lease_wait_ms,
             cancel_event=cancel_event,
         )
@@ -1812,7 +1828,8 @@ class AgentEnrollmentClient:
         self,
         *,
         session_name: str | None = None,
-        description: str = "",
+        role_description: str = "",
+        initial_prompt: str = "",
     ) -> EnrolledSessionHandle:
         return self.get_or_open_handle(
             CanonicalIdentityKey(
@@ -1821,7 +1838,8 @@ class AgentEnrollmentClient:
                 client_identity_key=None,
             ),
             session_name=session_name,
-            description=description,
+            role_description=role_description,
+            initial_prompt=initial_prompt,
         )
 
     def active_handles_snapshot(

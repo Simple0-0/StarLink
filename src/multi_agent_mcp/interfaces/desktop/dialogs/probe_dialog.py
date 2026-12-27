@@ -8,10 +8,8 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QDialog,
     QHBoxLayout,
-    QHeaderView,
     QPushButton,
     QTableWidget,
-    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -21,7 +19,13 @@ from multi_agent_mcp.interfaces.desktop.sse_worker import (
     AsyncTaskDispatcher,
     format_client_error,
 )
-from multi_agent_mcp.interfaces.desktop.theme import plain_label, style_table
+from multi_agent_mcp.interfaces.desktop.theme import (
+    configure_table_columns,
+    make_status_item,
+    make_table_item,
+    plain_label,
+    style_table,
+)
 
 
 class ProbeAgentDialog(QDialog):
@@ -44,13 +48,16 @@ class ProbeAgentDialog(QDialog):
         self.setMinimumSize(680, 420)
 
         root = QVBoxLayout(self)
+        root.setContentsMargins(18, 18, 18, 18)
+        root.setSpacing(10)
         header_row = QHBoxLayout()
-        header_row.addWidget(
-            plain_label(f"{agent_name} ({agent_id})", object_name="PageTitle")
+        header_row.setSpacing(10)
+        title_lbl = plain_label(
+            f"{agent_name} ({agent_id})", object_name="PageTitle", word_wrap=True
         )
-        header_row.addStretch(1)
+        header_row.addWidget(title_lbl, 1)
         self._status_pill = plain_label("正在探测...", object_name="StatusPillInfo")
-        header_row.addWidget(self._status_pill)
+        header_row.addWidget(self._status_pill, 0, Qt.AlignmentFlag.AlignTop)
         root.addLayout(header_row)
 
         self._summary_lbl = plain_label(
@@ -63,14 +70,13 @@ class ProbeAgentDialog(QDialog):
         self._table = QTableWidget(0, 3)
         self._table.setHorizontalHeaderLabels(["诊断步骤", "结果", "详细信息"])
         style_table(self._table)
-        self._table.horizontalHeader().setSectionResizeMode(
-            0, QHeaderView.ResizeMode.ResizeToContents
-        )
-        self._table.horizontalHeader().setSectionResizeMode(
-            1, QHeaderView.ResizeMode.ResizeToContents
-        )
-        self._table.horizontalHeader().setSectionResizeMode(
-            2, QHeaderView.ResizeMode.Stretch
+        configure_table_columns(
+            self._table,
+            [
+                ("contents", None),
+                ("contents", None),
+                ("stretch", None),
+            ],
         )
         self._table.setWordWrap(True)
         root.addWidget(self._table, 1)
@@ -114,13 +120,20 @@ class ProbeAgentDialog(QDialog):
             checks = res.get("checks") or []
             self._table.setRowCount(len(checks))
             for row, chk in enumerate(checks):
-                step_item = QTableWidgetItem(str(chk.get("step") or ""))
-                ok_item = QTableWidgetItem("通过" if chk.get("ok") else "失败")
-                ok_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                detail_item = QTableWidgetItem(str(chk.get("detail") or ""))
-                self._table.setItem(row, 0, step_item)
-                self._table.setItem(row, 1, ok_item)
-                self._table.setItem(row, 2, detail_item)
+                step_txt = str(chk.get("step") or "")
+                passed = bool(chk.get("ok"))
+                detail_txt = str(chk.get("detail") or "")
+                self._table.setItem(row, 0, make_table_item(step_txt, mono=True))
+                self._table.setItem(
+                    row,
+                    1,
+                    make_status_item(
+                        "通过" if passed else "失败", "ok" if passed else "danger"
+                    ),
+                )
+                self._table.setItem(
+                    row, 2, make_table_item(detail_txt, tooltip=detail_txt)
+                )
             self._table.resizeRowsToContents()
 
         def _err(exc: BaseException) -> None:

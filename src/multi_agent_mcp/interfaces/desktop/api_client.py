@@ -386,6 +386,7 @@ class DesktopApiClient:
             "POST",
             f"/api/v1/control/approvals/{request_id}/approve",
             json_body=payload,
+            timeout=90.0,
         )
 
     def reject_control_request(
@@ -450,12 +451,19 @@ class DesktopApiClient:
         )
 
     def list_agent_conversations(
-        self, *, agent_id: str, workspace_root: str | None = None
+        self,
+        *,
+        agent_id: str,
+        workspace_root: str | None = None,
+        external_session_id: str | None = None,
     ) -> dict[str, Any]:
         return self._request(
             "GET",
             f"/api/v1/agents/{agent_id}/conversations",
-            params={"workspace_root": workspace_root},
+            params={
+                "workspace_root": workspace_root,
+                "external_session_id": external_session_id,
+            },
             timeout=60.0,
         )
 
@@ -477,6 +485,17 @@ class DesktopApiClient:
                 "limit": limit,
             },
         )
+
+    def native_connection(
+        self, session_id: str, *, port: int, secret: str
+    ) -> dict[str, Any]:
+        path = f"/api/v1/sessions/{session_id}/native-connection"
+        if port == 0:
+            return self._request("DELETE", path)
+        return self._request("PUT", path, json_body={"port": port, "secret": secret})
+
+    def import_conversation(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._request("POST", "/api/v1/sessions/import", json_body=payload)
 
     def create_session(self, payload: dict[str, Any]) -> dict[str, Any]:
         return self._request("POST", "/api/v1/sessions", json_body=payload)
@@ -507,10 +526,13 @@ class DesktopApiClient:
         *,
         session_id: str,
         operation_id: str,
+        link_enrollment_id: str | None = None,
         verify_host_namespace: str | None = None,
         verify_client_identity_key: str | None = None,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {"operation_id": operation_id}
+        if link_enrollment_id is not None:
+            body["link_enrollment_id"] = link_enrollment_id
         if verify_host_namespace is not None:
             body["verify_host_namespace"] = verify_host_namespace
         if verify_client_identity_key is not None:

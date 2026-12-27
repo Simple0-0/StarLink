@@ -41,6 +41,7 @@ from multi_agent_mcp.domain.model.agent import (
     ProcessLaunchSpec,
     RegisteredAgent,
     TransportKind,
+    canonical_native_id,
 )
 from multi_agent_mcp.domain.model.common import DeliveryTiming
 from multi_agent_mcp.domain.model.delivery import (
@@ -52,7 +53,12 @@ from multi_agent_mcp.domain.model.delivery import (
     AgentStreamEvent,
     DeliveryGuarantee,
     DriverCapabilities,
+    ExecutionStatus,
+    InputEvidence,
+    NativeExecutionTarget,
+    NativeWorkspaceResolution,
     RuntimeExecutionOutcome,
+    RuntimeInputReceipt,
     RuntimeInputSubmission,
     RuntimeSubmitAck,
 )
@@ -97,6 +103,12 @@ from multi_agent_mcp.domain.ports.driver import (
 from multi_agent_mcp.managed_runtime.acp_protocol import (
     _ParsedElicitationForm,
     parse_acp_elicitation_form,
+)
+from multi_agent_mcp.managed_runtime.connected_input import (
+    codex_input,
+    codex_status,
+    require_native_idle,
+    submit_connected_input,
 )
 from multi_agent_mcp.managed_runtime.interaction_write import write_interaction_frame
 
@@ -229,14 +241,6 @@ def _toml_key_segment(name: str) -> str:
 
 
 @dataclass
-class _CodexInFlightInput:
-    input_id: str
-    delivery_id: str
-    chat_id: int | None
-    dispatch_started_at_ms: int
-
-
-@dataclass
 class _PendingCodexServerRequest:
     key: NativeRequestKey
     raw_rpc_id: int | str
@@ -264,8 +268,8 @@ class _CodexSessionRuntime:
     managed_mcp_server_name: str | None
     disabled_mcp_names: tuple[str, ...]
     active_interaction_kinds: frozenset[InteractionKind]
-    in_flight: dict[str, _CodexInFlightInput] = field(default_factory=dict)
-    consumed_input_ids: set[str] = field(default_factory=set)
+    # Keep input order and the native consumption fact together, through turn/completed.
+    in_flight: dict[str, bool] = field(default_factory=dict)
     active_turn_id: str | None = None
     pending_rpcs: dict[tuple[str, str], asyncio.Future[dict[str, Any]]] = field(
         default_factory=dict
@@ -404,6 +408,46 @@ class CodexAppServerDriver:
             < self.capabilities.max_in_flight_inputs
         )
 
+    async def observe_execution(
+        self, *, agent: RegisteredAgent, targets: tuple[NativeExecutionTarget, ...]
+    ) -> dict[str, ExecutionStatus]:
+        if len(targets) == 1 and targets[0].connection is not None:
+            return {targets[0].external_session_id: await codex_status(targets[0])}
+        transport = self._require_transport(agent)
+        root = await self._codex_home(agent, transport)
+        ids = tuple(t.external_session_id for t in targets)
+        rows = await transport.native_execution_records(agent=agent, root=root, ids=ids)
+        return {sid: self._execution_status(rows.get(sid, {})) for sid in ids}
+
+    @staticmethod
+    def _execution_status(row: dict[str, object]) -> ExecutionStatus:
+        if (
+            row.get("status") == "inProgress"
+            and row.get("occupied") is True
+            and row.get("ended") is False
+        ):
+            return ExecutionStatus.RUNNING
+        if (
+            row.get("status") in ("completed", "interrupted")
+            and row.get("ended") is True
+        ):
+            return ExecutionStatus.IDLE
+        return ExecutionStatus.UNKNOWN
+
+    @staticmethod
+    async def _codex_home(
+        agent: RegisteredAgent, transport: ExecutionTransportPort
+    ) -> str:
+        assert agent.launch_spec is not None
+        local = agent.transport_kind is TransportKind.LOCAL_PROCESS
+        root = agent.launch_spec.env.get("CODEX_HOME") or (
+            os.environ.get("CODEX_HOME") if local else None
+        )
+        if root:
+            return root
+        home = await transport.resolve_home_dir(agent=agent)
+        return str(Path(home) / ".codex") if local else posixpath.join(home, ".codex")
+
     def get_active_runtime_state(
         self, *, session_id: int
     ) -> ActiveRuntimeSnapshot | None:
@@ -420,7 +464,8 @@ class CodexAppServerDriver:
             runtime_instance_id=rt.runtime_instance_id,
             runtime_fingerprint=rt.runtime_fingerprint,
             external_session_id=rt.external_session_id or None,
-            in_flight_input_ids=tuple(rt.in_flight.keys()),
+            turn_active=rt.active_turn_id is not None or rt.turn_start_rpc is not None,
+            tracked_input_ids=tuple(rt.in_flight.keys()),
             supports_mid_turn_now=self._can_steer_now(rt),
             last_activity_monotonic=rt.last_activity_monotonic,
             is_starting=rt.is_starting,
@@ -889,6 +934,8 @@ class CodexAppServerDriver:
         *,
         callbacks: RuntimeEventCallbacks,
     ) -> RuntimeSubmitAck:
+        if submission.native_connection is not None:
+            return await submit_connected_input(submission, callbacks, codex_input)
         env_cfg = submission.agent.driver_config
         if not isinstance(env_cfg, CodexEnvConfig):
             raise DriverExecutionError(
@@ -987,6 +1034,14 @@ class CodexAppServerDriver:
                         callbacks=existing.callbacks,
                     )
 
+                if submission.session.external_session_id:
+                    root = await self._codex_home(submission.agent, transport)
+                    await require_native_idle(
+                        transport,
+                        submission.agent,
+                        root,
+                        submission.session.external_session_id,
+                    )
                 rt_id = submission.runtime_instance_id or f"rt_{uuid.uuid4().hex[:20]}"
                 eph_dir: EphemeralWorkspaceDir | None = None
                 tunnel_handle: ManagedTunnelHandle | None = None
@@ -1150,6 +1205,11 @@ class CodexAppServerDriver:
                                 stage="codex_thread_resume",
                             )
                         except _CodexRpcError as exc:
+                            if "already has an active writer" in exc.message.lower():
+                                raise RuntimeDispatchYieldedError(
+                                    "Native thread has an active writer.",
+                                    stage="external_owner",
+                                ) from exc
                             raise DriverExecutionError(
                                 f"Codex thread/resume failed: {exc.message}",
                                 stage="codex_thread_resume",
@@ -1260,12 +1320,7 @@ class CodexAppServerDriver:
                             delivery_id=submission.delivery_id,
                             input_id=submission.input_id,
                         )
-                        rt.in_flight[submission.input_id] = _CodexInFlightInput(
-                            input_id=submission.input_id,
-                            delivery_id=submission.delivery_id,
-                            chat_id=submission.chat_id,
-                            dispatch_started_at_ms=dispatch_started_ms,
-                        )
+                        rt.in_flight[submission.input_id] = False
                         rt.last_activity_monotonic = time.monotonic()
                         req_id = rt.next_rpc_id()
                         key = ("int", str(req_id))
@@ -1312,6 +1367,14 @@ class CodexAppServerDriver:
                             stage="codex_steer_rpc_failed",
                         ) from exc
 
+                    await callbacks.on_input_receipt(
+                        RuntimeInputReceipt(
+                            session_id,
+                            rt.runtime_instance_id,
+                            submission.input_id,
+                            InputEvidence.ACCEPTED,
+                        )
+                    )
                     return RuntimeSubmitAck(
                         runtime_instance_id=rt.runtime_instance_id,
                         accepted_mid_turn=True,
@@ -1327,13 +1390,7 @@ class CodexAppServerDriver:
                     delivery_id=submission.delivery_id,
                     input_id=submission.input_id,
                 )
-                rt.in_flight[submission.input_id] = _CodexInFlightInput(
-                    input_id=submission.input_id,
-                    delivery_id=submission.delivery_id,
-                    chat_id=submission.chat_id,
-                    dispatch_started_at_ms=dispatch_started_ms,
-                )
-                rt.consumed_input_ids.clear()
+                rt.in_flight[submission.input_id] = False
                 rt.turn_assistant_chunks.clear()
                 rt.is_starting = False
                 rt.last_activity_monotonic = time.monotonic()
@@ -1387,6 +1444,14 @@ class CodexAppServerDriver:
                         stage="codex_turn_start_failed",
                     ) from exc
 
+                await callbacks.on_input_receipt(
+                    RuntimeInputReceipt(
+                        session_id,
+                        rt.runtime_instance_id,
+                        submission.input_id,
+                        InputEvidence.ACCEPTED,
+                    )
+                )
                 return RuntimeSubmitAck(
                     runtime_instance_id=rt.runtime_instance_id,
                     accepted_mid_turn=False,
@@ -1601,7 +1666,15 @@ class CodexAppServerDriver:
             if itype == "userMessage":
                 cid = item.get("clientId")
                 if isinstance(cid, str) and cid in rt.in_flight:
-                    rt.consumed_input_ids.add(cid)
+                    rt.in_flight[cid] = True
+                    await rt.callbacks.on_input_receipt(
+                        RuntimeInputReceipt(
+                            rt.session_id,
+                            rt.runtime_instance_id,
+                            cid,
+                            InputEvidence.CODEX_USER_MESSAGE,
+                        )
+                    )
             elif itype == "agentMessage":
                 txt = str(item.get("text") or "")
                 if txt and not rt.turn_assistant_chunks:
@@ -1650,8 +1723,8 @@ class CodexAppServerDriver:
             return
 
         # A turn outcome only classifies inputs whose consumption was independently observed.
-        confirmed = [iid for iid in rt.in_flight if iid in rt.consumed_input_ids]
-        unconfirmed = [iid for iid in rt.in_flight if iid not in rt.consumed_input_ids]
+        confirmed = [iid for iid in rt.in_flight if rt.in_flight[iid]]
+        unconfirmed = [iid for iid in rt.in_flight if not rt.in_flight[iid]]
 
         base_ack: dict[str, Any] = {
             "external_session_id": rt.external_session_id,
@@ -1701,7 +1774,6 @@ class CodexAppServerDriver:
             )
             for iid in persisted1:
                 rt.in_flight.pop(iid, None)
-                rt.consumed_input_ids.discard(iid)
 
         # Batch 2: unconfirmed inputs (MUST NOT be marked delivered or TURN_CANCELLED!)
         if unconfirmed:
@@ -1724,7 +1796,6 @@ class CodexAppServerDriver:
             )
             for iid in persisted2:
                 rt.in_flight.pop(iid, None)
-                rt.consumed_input_ids.discard(iid)
 
         rt.last_activity_monotonic = time.monotonic()
 
@@ -1976,10 +2047,10 @@ class CodexAppServerDriver:
             targets = (
                 [cmd_text] if cmd_text.strip() else [canonical_json_str(dict(params))]
             )
-            for extra_field in ("additionalPermissions", "networkApprovalContext"):
-                if params.get(extra_field) is not None:
+            for field_name in ("additionalPermissions", "networkApprovalContext"):
+                if params.get(field_name) is not None:
                     targets.append(
-                        f"{extra_field}={canonical_json_str(params[extra_field])}"
+                        f"{field_name}={canonical_json_str(params[field_name])}"
                     )
             target = PermissionTarget.project("\n".join(targets), secret_values=secrets)
             visible_cwd = redact_secrets(cwd_text, secret_values=secrets)
@@ -2112,7 +2183,7 @@ class CodexAppServerDriver:
                                 )
                             )
             else:
-                # Missing/null/empty availableDecisions must never fabricate allow/decline options.
+                # Missing/null/empty availableDecisions MUST NOT fabricate allow/decline!
                 can_allow = False
                 wire_decision_map["cancel"] = "cancel"
                 options.append(
@@ -2840,15 +2911,33 @@ class CodexAppServerDriver:
         params: dict[str, Any] = {"limit": 50}
         if workspace_root:
             params["cwd"] = workspace_root
-        res = await self._run_ephemeral_rpc(
-            agent=agent,
-            method="thread/list",
-            params=params,
-            stage="codex_thread_list",
-        )
-        raw_data = res.get("data")
-        if not isinstance(raw_data, list):
-            return ()
+        raw_data = []
+        cursors = set()
+        while True:
+            res = await self._run_ephemeral_rpc(
+                agent=agent,
+                method="thread/list",
+                params=params,
+                stage="codex_thread_list",
+            )
+            if not isinstance(res.get("data"), list):
+                raise DriverExecutionError(
+                    "Invalid Codex thread list.",
+                    stage="codex_thread_list",
+                    retryable=False,
+                )
+            raw_data.extend(res["data"])
+            cursor = res.get("nextCursor")
+            if cursor is None:
+                break
+            if not isinstance(cursor, str) or not cursor or cursor in cursors:
+                raise DriverExecutionError(
+                    "Invalid Codex thread cursor.",
+                    stage="codex_thread_list",
+                    retryable=False,
+                )
+            cursors.add(cursor)
+            params = {**params, "cursor": cursor}
         summaries: list[AgentConversationSummary] = []
         for item in raw_data:
             if not isinstance(item, Mapping):
@@ -2869,15 +2958,55 @@ class CodexAppServerDriver:
                     external_session_id=tid,
                     title=title[:128],
                     updated_at_ms=upd_ms or now_ms(),
-                    workspace_root=str(cwd_val)
-                    if isinstance(cwd_val, str) and cwd_val
-                    else workspace_root,
-                    workspace_root_source="verified"
-                    if isinstance(cwd_val, str) and cwd_val
-                    else ("query_filter" if workspace_root else "unknown"),
+                    workspace=NativeWorkspaceResolution.from_paths(agent, [cwd_val]),
                 )
             )
         return tuple(summaries)
+
+    async def resolve_conversation_workspace(
+        self, *, agent: RegisteredAgent, external_session_id: str
+    ) -> AgentConversationSummary:
+        result = await self._run_ephemeral_rpc(
+            agent=agent,
+            method="thread/read",
+            params={"includeTurns": False, "threadId": external_session_id},
+            stage="codex_workspace",
+        )
+        thread = result.get("thread")
+        if not isinstance(thread, Mapping) or not isinstance(thread.get("id"), str):
+            raise DriverExecutionError(
+                "Invalid native thread metadata.",
+                stage="codex_workspace",
+                retryable=False,
+            )
+        row = AgentConversationSummary(
+            external_session_id=thread["id"],
+            title=str(thread.get("title") or thread.get("preview") or thread["id"])[
+                :128
+            ],
+            updated_at_ms=int(thread.get("updatedAt") or 0) * 1000,
+            workspace=NativeWorkspaceResolution.from_paths(agent, [thread.get("cwd")]),
+        )
+        found = AgentConversationSummary.exact(agent, external_session_id, [row])
+        if found.workspace.root:
+            return found
+        # Consult the unfiltered directory only when the exact read did not supply a cwd.
+        listed = await self.list_conversations(agent=agent)
+        matches = [
+            r
+            for r in listed
+            if canonical_native_id(
+                agent.native_conversation_namespace(), r.external_session_id
+            )
+            == canonical_native_id(
+                agent.native_conversation_namespace(), external_session_id
+            )
+        ]
+        return (
+            AgentConversationSummary.exact(agent, external_session_id, matches)
+            if matches
+            else found
+        )
 
     async def read_private_history(
         self,

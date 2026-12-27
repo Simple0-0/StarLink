@@ -1,4 +1,4 @@
--- StarLink (Multi-Agent MCP) SQLite Schema (18 tables)
+-- Standalone Multi-Agent MCP Service SQLite Schema v14 (18 tables)
 
 PRAGMA foreign_keys = ON;
 
@@ -51,6 +51,8 @@ CREATE INDEX IF NOT EXISTS idx_agent_enrollment_agent ON agent_enrollment_token(
 
 CREATE TABLE IF NOT EXISTS agent_session (
     session_id INTEGER PRIMARY KEY,
+    initial_prompt TEXT NOT NULL DEFAULT '' CHECK (length(initial_prompt) <= 16384),
+    presented_identity_sha256 TEXT NULL CHECK (presented_identity_sha256 IS NULL OR length(presented_identity_sha256) = 64),
     agent_id INTEGER NOT NULL REFERENCES registered_agent(agent_id),
     name TEXT NOT NULL,
     description TEXT NOT NULL,
@@ -175,7 +177,7 @@ CREATE INDEX IF NOT EXISTS idx_access_ticket_runtime ON access_ticket(ticket_ori
 CREATE TABLE IF NOT EXISTS chat (
     chat_id INTEGER PRIMARY KEY,
     chat_kind TEXT NOT NULL CHECK (chat_kind IN ('direct', 'group')),
-    title TEXT NOT NULL,
+    title TEXT CHECK (title IS NOT NULL OR chat_kind = 'direct'),
     description TEXT NOT NULL,
     status TEXT NOT NULL CHECK (status IN ('active', 'closed', 'deleting', 'deleted')),
     history_visibility TEXT NOT NULL CHECK (history_visibility IN ('all', 'since_join')),
@@ -198,8 +200,6 @@ CREATE TABLE IF NOT EXISTS chat_member (
     member_id INTEGER PRIMARY KEY,
     chat_id INTEGER NOT NULL REFERENCES chat(chat_id),
     session_id INTEGER NOT NULL,
-    display_name TEXT NOT NULL,
-    active_display_name TEXT NULL,
     role TEXT NOT NULL CHECK (role IN ('owner', 'member', 'peer')),
     can_speak INTEGER NOT NULL DEFAULT 1 CHECK (can_speak IN (0, 1)),
     status TEXT NOT NULL CHECK (status IN ('active', 'left', 'removed')),
@@ -209,11 +209,10 @@ CREATE TABLE IF NOT EXISTS chat_member (
     left_at_ms INTEGER NULL,
     version INTEGER NOT NULL DEFAULT 0 CHECK (version >= 0),
     UNIQUE (chat_id, session_id),
-    UNIQUE (chat_id, active_display_name),
     CHECK (role <> 'owner' OR can_speak = 1),
     CHECK (
-        (status = 'active' AND active_display_name IS NOT NULL AND active_display_name = display_name AND left_at_ms IS NULL) OR
-        (status IN ('left', 'removed') AND active_display_name IS NULL AND left_at_ms IS NOT NULL)
+        (status = 'active' AND left_at_ms IS NULL) OR
+        (status IN ('left', 'removed') AND left_at_ms IS NOT NULL)
     )
 );
 CREATE INDEX IF NOT EXISTS idx_chat_member_session ON chat_member(session_id, status, chat_id);
@@ -226,8 +225,6 @@ CREATE TABLE IF NOT EXISTS member_delivery_state (
     session_id INTEGER NULL REFERENCES agent_session(session_id),
     binding_status TEXT NOT NULL CHECK (binding_status IN ('active', 'released')),
     notification_mode TEXT NOT NULL CHECK (notification_mode IN ('all_messages', 'mentions_only', 'manual_only')),
-    member_prompt TEXT NOT NULL DEFAULT '',
-    last_delivered_prompt_sha256 TEXT NULL,
     delivered_through_sequence INTEGER NOT NULL CHECK (delivered_through_sequence >= joined_after_sequence),
     notified_scan_sequence INTEGER NOT NULL CHECK (notified_scan_sequence >= joined_after_sequence),
     version INTEGER NOT NULL DEFAULT 0 CHECK (version >= 0),
@@ -249,7 +246,6 @@ CREATE TABLE IF NOT EXISTS chat_invitation (
     inviter_member_id INTEGER NOT NULL REFERENCES chat_member(member_id),
     inviter_name TEXT NOT NULL,
     target_session_id INTEGER NOT NULL,
-    proposed_display_name TEXT NOT NULL,
     suggested_notification_mode TEXT NOT NULL CHECK (suggested_notification_mode IN ('all_messages', 'mentions_only', 'manual_only')),
     member_prompt TEXT NOT NULL DEFAULT '',
     invite_message TEXT NOT NULL DEFAULT '',
@@ -346,7 +342,7 @@ CREATE INDEX IF NOT EXISTS idx_command_ledger_actor_op ON command_ledger(actor_p
 
 CREATE TABLE IF NOT EXISTS approval_request (
     request_id TEXT PRIMARY KEY,
-    kind TEXT NOT NULL CHECK (kind IN ('register_agent', 'add_workspace')),
+    kind TEXT NOT NULL CHECK (kind IN ('register_agent', 'add_workspace', 'import_conversation')),
     requester_session_id INTEGER NOT NULL,
     requester_session_name_snapshot TEXT NOT NULL,
     requester_agent_id INTEGER NOT NULL,
@@ -365,14 +361,22 @@ CREATE TABLE IF NOT EXISTS approval_request (
     resulting_agent_id INTEGER NULL REFERENCES registered_agent(agent_id) ON DELETE SET NULL,
     resulting_agent_name_snapshot TEXT NULL,
     resulting_workspace_name TEXT NULL,
+    resulting_session_id INTEGER NULL,
+    resulting_session_name_snapshot TEXT NULL,
     version INTEGER NOT NULL DEFAULT 0 CHECK (version >= 0),
     created_at_ms INTEGER NOT NULL CHECK (created_at_ms > 0),
     expires_at_ms INTEGER NOT NULL CHECK (expires_at_ms > created_at_ms),
     decided_at_ms INTEGER NULL CHECK (decided_at_ms IS NULL OR decided_at_ms >= created_at_ms),
     updated_at_ms INTEGER NOT NULL CHECK (updated_at_ms >= created_at_ms),
     CHECK (
+        CASE WHEN status = 'approved' AND (kind = 'import_conversation' OR
+                (kind = 'add_workspace' AND json_type(original_payload_json, '$.session_creation') = 'object'))
+            THEN resulting_session_id IS NOT NULL AND resulting_session_id > 0 AND resulting_session_name_snapshot IS NOT NULL
+            ELSE resulting_session_id IS NULL AND resulting_session_name_snapshot IS NULL END
+    ),
+    CHECK (
         (kind = 'register_agent' AND target_agent_id IS NULL AND target_agent_version_at_submit IS NULL) OR
-        (kind = 'add_workspace' AND (status <> 'pending' OR (target_agent_id IS NOT NULL AND target_agent_version_at_submit IS NOT NULL)))
+        (kind IN ('add_workspace','import_conversation') AND (status <> 'pending' OR (target_agent_id IS NOT NULL AND target_agent_version_at_submit IS NOT NULL)))
     ),
     CHECK (
         (status = 'pending' AND decided_at_ms IS NULL AND final_payload_json IS NULL AND final_payload_sha256 IS NULL AND decided_by_actor IS NULL AND resulting_agent_id IS NULL) OR
@@ -386,6 +390,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_approval_pending_register
 CREATE UNIQUE INDEX IF NOT EXISTS uq_approval_pending_add_ws
     ON approval_request(requester_session_id, target_agent_id, dedup_key)
     WHERE status = 'pending' AND kind = 'add_workspace';
+CREATE UNIQUE INDEX IF NOT EXISTS uq_approval_pending_import
+    ON approval_request(requester_session_id, target_agent_id, dedup_key)
+    WHERE status = 'pending' AND kind = 'import_conversation';
 CREATE INDEX IF NOT EXISTS idx_approval_status_expires ON approval_request(status, expires_at_ms, created_at_ms);
 CREATE INDEX IF NOT EXISTS idx_approval_requester ON approval_request(requester_session_id, status, created_at_ms DESC);
 
@@ -406,6 +413,7 @@ CREATE INDEX IF NOT EXISTS idx_operator_credential_status ON operator_credential
 
 CREATE TABLE IF NOT EXISTS delivery_task (
     delivery_id TEXT PRIMARY KEY,
+    introduction_json TEXT NULL,
     delivery_kind TEXT NOT NULL CHECK (delivery_kind IN ('chat_messages', 'group_invitation', 'approval_result')),
     delivery_timing TEXT NOT NULL DEFAULT 'next' CHECK (delivery_timing IN ('next', 'later')),
     chat_id INTEGER NULL REFERENCES chat(chat_id),

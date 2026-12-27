@@ -29,7 +29,7 @@ from PySide6.QtWidgets import (
 
 from multi_agent_mcp.interfaces.desktop.api_client import generate_operation_id
 from multi_agent_mcp.interfaces.desktop.config_store import default_desktop_data_dir
-from multi_agent_mcp.interfaces.desktop.theme import plain_label
+from multi_agent_mcp.interfaces.desktop.theme import apply_mono_style, plain_label
 
 
 def resolve_stdio_python_executable() -> str:
@@ -58,6 +58,7 @@ class IssueTicketDialog(QDialog):
         self._payload: dict[str, Any] | None = None
 
         root = QVBoxLayout(self)
+        root.setContentsMargins(18, 18, 18, 18)
         root.setSpacing(10)
         root.addWidget(
             plain_label(
@@ -160,6 +161,7 @@ class TicketRevealDialog(QDialog):
         self.setMinimumSize(680, 540)
 
         root = QVBoxLayout(self)
+        root.setContentsMargins(16, 16, 16, 16)
         root.setSpacing(10)
         root.addWidget(
             plain_label(
@@ -170,8 +172,10 @@ class TicketRevealDialog(QDialog):
         )
 
         tok_row = QHBoxLayout()
+        tok_row.setSpacing(8)
         self._tok_edit = QLineEdit(access_token)
         self._tok_edit.setReadOnly(True)
+        apply_mono_style(self._tok_edit, read_only=True)
         btn_copy_tok = QPushButton("复制 Token")
         btn_copy_tok.clicked.connect(
             lambda: QApplication.clipboard().setText(self._tok_edit.text())
@@ -217,6 +221,7 @@ class TicketRevealDialog(QDialog):
     def _make_readonly_box() -> QPlainTextEdit:
         ed = QPlainTextEdit()
         ed.setReadOnly(True)
+        apply_mono_style(ed, read_only=True)
         return ed
 
     def _effective_token_path_str(self) -> str:

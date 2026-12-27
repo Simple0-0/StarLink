@@ -163,7 +163,7 @@ class McpGovernanceMiddleware:
             if tool_name == "agent_instantiate":
                 extras = args.get("additional_workspaces", [])
                 if (
-                    not isinstance(args.get("workspace"), dict)
+                    ("workspace" in args and not isinstance(args["workspace"], dict))
                     or not isinstance(extras, list)
                     or any(not isinstance(w, dict) for w in extras)
                 ):
@@ -179,7 +179,7 @@ class McpGovernanceMiddleware:
                         DomainErrorCode.INVALID_ARGUMENT.value,
                         "`name` must be a non-empty string (explicit null is not allowed).",
                     )
-                for clearable_field in ("description", "workspace_root", "model"):
+                for clearable_field in ("role_description", "workspace_root", "model"):
                     if clearable_field in args and args[clearable_field] is None:
                         return _error_call_result(
                             DomainErrorCode.INVALID_ARGUMENT.value,

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ntpath
 import posixpath
 from dataclasses import dataclass
 from urllib.parse import urlparse
@@ -39,12 +38,10 @@ class ServerSecurityPolicy:
     delivery_page_limit: int = 20
     delivery_page_max_chars: int = 200_000
     delivery_lease_ms: int = 60_000
-    delivery_execution_timeout_seconds: int = 600
     delivery_max_attempts: int = 5
     max_in_flight_inputs_per_session: int = 16
     runtime_ticket_ttl_seconds: int = 3600
     runtime_ticket_refresh_margin_seconds: int = 600
-    runtime_ticket_max_lifetime_seconds: int = 28800
     runtime_idle_ttl_seconds: int = 1800
     allow_remote_operator_runtime_interactions: bool = False
     runtime_interaction_wait_timeout_seconds: int = 900
@@ -112,25 +109,12 @@ class ServerSecurityPolicy:
             raise ValidationError(
                 "runtime_ticket_refresh_margin_seconds must be >= 1 and < runtime_ticket_ttl_seconds."
             )
-        if (
-            type(self.runtime_ticket_max_lifetime_seconds) is not int
-            or self.runtime_ticket_max_lifetime_seconds
-            < self.runtime_ticket_ttl_seconds
-            or self.runtime_ticket_max_lifetime_seconds > 86400 * 7
-        ):
-            raise ValidationError(
-                "runtime_ticket_max_lifetime_seconds must be >= runtime_ticket_ttl_seconds and <= 604800."
-            )
         if type(self.runtime_idle_ttl_seconds) is not int or not (
             1 <= self.runtime_idle_ttl_seconds <= 86400
         ):
             raise ValidationError(
                 "runtime_idle_ttl_seconds must be between 1 and 86400."
             )
-        if type(self.delivery_execution_timeout_seconds) is not int or (
-            self.delivery_execution_timeout_seconds < 1
-        ):
-            raise ValidationError("delivery_execution_timeout_seconds must be >= 1.")
         if type(self.allow_remote_operator_runtime_interactions) is not bool:
             raise ValidationError(
                 "allow_remote_operator_runtime_interactions must be a bool."
@@ -163,17 +147,6 @@ class ServerSecurityPolicy:
     @property
     def approval_request_ttl_ms(self) -> int:
         return self.approval_request_ttl_hours * 3600 * 1000
-
-    @property
-    def stop_accept_buffer_seconds(self) -> int:
-        """Drain window before hard ticket expiry where no new mid-turn inputs are accepted."""
-        return max(
-            1,
-            min(
-                self.runtime_ticket_max_lifetime_seconds // 4,
-                self.delivery_execution_timeout_seconds + 60,
-            ),
-        )
 
     @property
     def runtime_monitor_interval_seconds(self) -> float:
@@ -342,9 +315,3 @@ class ServerSecurityPolicy:
             raise ValidationError(
                 f"Attachment size {byte_size} bytes exceeds limit {self.max_attachment_bytes} bytes."
             )
-
-    @staticmethod
-    def normalize_path_prefix_safe(path: str) -> str:
-        return (
-            posixpath.normpath(path) if posixpath.isabs(path) else ntpath.normpath(path)
-        )

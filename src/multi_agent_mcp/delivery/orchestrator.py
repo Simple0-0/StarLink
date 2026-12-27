@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import dataclasses
 import logging
 import time
 import uuid
@@ -12,6 +11,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from multi_agent_mcp.application.common.caller import mint_bearer_token
+from multi_agent_mcp.application.common.introduction import AgentIntroduction
 from multi_agent_mcp.application.common.security_policy import ServerSecurityPolicy
 from multi_agent_mcp.application.messaging.projector import (
     VisibleMessageProjector,
@@ -23,7 +23,8 @@ from multi_agent_mcp.application.runtime_interaction import (
     RuntimeInteractionService,
 )
 from multi_agent_mcp.delivery.envelope_builder import DeliveryEnvelopeBuilder
-from multi_agent_mcp.domain.canonical import canonical_json_str, now_ms, sha256_text
+from multi_agent_mcp.delivery.settlement import record_input, record_outcome
+from multi_agent_mcp.domain.canonical import canonical_json_str, now_ms
 from multi_agent_mcp.domain.diagnostics import sanitize_diagnostic_error
 from multi_agent_mcp.domain.errors import (
     ConflictError,
@@ -46,10 +47,7 @@ from multi_agent_mcp.domain.model.agent import (
 from multi_agent_mcp.domain.model.approval import ApprovalStatus
 from multi_agent_mcp.domain.model.chat import (
     Chat,
-    ChatMember,
     ChatStatus,
-    GroupChat,
-    MemberDeliveryState,
     MemberStatus,
 )
 from multi_agent_mcp.domain.model.common import DeliveryTiming
@@ -62,7 +60,9 @@ from multi_agent_mcp.domain.model.delivery import (
     DeliveryTask,
     DispatchPhase,
     McpHttpEndpointSpec,
+    NativeConnection,
     RuntimeExecutionOutcome,
+    RuntimeInputReceipt,
     RuntimeInputSubmission,
     RuntimeLeaseState,
 )
@@ -90,17 +90,13 @@ _TERMINAL_NOTIFY_APPROVAL_STATUSES = frozenset(
 )
 
 
-@dataclass
+@dataclass(frozen=True)
 class _ManagedRuntimeTicket:
     runtime_instance_id: str
     ticket_id: str
     bearer_token: str
     session_id: int
     agent_id: int
-    created_at_ms: int
-    expires_at_ms: int
-    hard_expires_at_ms: int
-    ticket_version: int
 
 
 @dataclass(frozen=True)
@@ -112,13 +108,19 @@ class _RuntimeLaunchContext:
     expected_agent_env_fingerprint: str
     expected_workspace_root: str | None
     owner_worker_id: str
+    native_connection: NativeConnection | None = None
 
 
 class _OrchestratorCallbacks:
     """Implements RuntimeEventCallbacks delegating back into DeliveryOrchestrator."""
 
-    def __init__(self, orchestrator: DeliveryOrchestrator) -> None:
+    def __init__(
+        self,
+        orchestrator: DeliveryOrchestrator,
+        introduction: AgentIntroduction | None = None,
+    ) -> None:
         self._orch = orchestrator
+        self._introduction = introduction
 
     @property
     def interactions(self) -> RuntimeInteractionPort:
@@ -133,6 +135,7 @@ class _OrchestratorCallbacks:
         input_id: str,
     ) -> int:
         return await self._orch._on_before_external_dispatch(
+            introduction=self._introduction,
             session_id=session_id,
             runtime_instance_id=runtime_instance_id,
             delivery_id=delivery_id,
@@ -162,6 +165,9 @@ class _OrchestratorCallbacks:
         event: AgentStreamEvent,
     ) -> None:
         _ = session_id, runtime_instance_id, event
+
+    async def on_input_receipt(self, receipt: RuntimeInputReceipt) -> bool:
+        return self._orch._on_input_receipt(receipt)
 
     async def on_execution_outcome(
         self,
@@ -235,9 +241,9 @@ class DeliveryOrchestrator:
 
         # Authoritative in-memory runtime metadata (plaintext Bearer NEVER persisted to SQLite!)
         self._runtime_tickets: dict[str, _ManagedRuntimeTicket] = {}
+        self._connections: dict[int, NativeConnection] = {}
         self._launch_contexts: dict[str, _RuntimeLaunchContext] = {}
         self._http_launch_contexts: dict[str, _RuntimeLaunchContext] = {}
-        self._pending_prompt_hashes: dict[str, tuple[str | None, bool]] = {}
         self._draining_runtimes: set[str] = set()
         self._session_dispatch_locks: dict[int, asyncio.Lock] = {}
         self._delivery_signal_listener: Callable[[int | None], None] | None = None
@@ -275,11 +281,47 @@ class DeliveryOrchestrator:
         if not self._loop.is_closed():
             self._loop.call_soon_threadsafe(self._wakeup_event.set)
 
+    def connect_native(self, session_id: int, *, port: int, secret: str) -> None:
+        """Control plane only. The client owns the server and all its approvals."""
+        from multi_agent_mcp.domain.model.agent import AgentDriverKind, TransportKind
+
+        with self._tx.read() as uow:
+            row = uow.sessions.get_by_id(session_id)
+            if not row or row.status is not AgentSessionStatus.ACTIVE:
+                raise ConflictError("Select an active conversation.")
+            agent = uow.agents.get_by_id(row.agent_id)
+            if (
+                not agent
+                or agent.status is not AgentStatus.ACTIVE
+                or agent.transport_kind is not TransportKind.LOCAL_PROCESS
+                or agent.driver_kind
+                not in (AgentDriverKind.CODEX, AgentDriverKind.OPENCODE)
+                or not row.external_session_id
+                or not row.active_lease_id
+                or (row.active_lease_expires_at_ms or 0) <= now_ms()
+            ):
+                raise ConflictError(
+                    "An enrolled, online local Codex or OpenCode conversation is required."
+                )
+            if uow.runtime_leases.get_by_session(session_id):
+                raise ConflictError("Cannot replace an in-flight connection.")
+            self._connections[session_id] = NativeConnection(
+                row.active_lease_id, row.external_session_id, port, secret
+            )
+        self.notify_new_work()
+
+    def native_connection_for(self, session_id: int) -> NativeConnection | None:
+        return self._connections.get(session_id)
+
+    def disconnect_native(self, session_id: int) -> None:
+        self._connections.pop(session_id, None)
+
     def notify_session_closed(self, session_id: int) -> None:
         """Close runtime & revoke managed runtime tickets for a closed/deleted AgentSession."""
         if self._loop is not None and not self._loop.is_closed():
 
             def _schedule() -> None:
+                self.disconnect_native(session_id)
                 t = asyncio.create_task(
                     self._drivers.close_session_runtime(
                         session_id=session_id,
@@ -320,6 +362,7 @@ class DeliveryOrchestrator:
         self._monitor_task = asyncio.create_task(self._monitor_loop())
 
     async def aclose(self) -> None:
+        self._connections.clear()
         self._closed = True
         if self._wakeup_event is not None:
             self._wakeup_event.set()
@@ -373,14 +416,121 @@ class DeliveryOrchestrator:
             except Exception:
                 logger.exception("DeliveryOrchestrator monitor tick failed")
 
+    def _authorized_runtime_ticket(
+        self, uow: UnitOfWork, runtime: _ManagedRuntimeTicket, now: int
+    ) -> AccessTicket | None:
+        ticket = uow.tickets.get_by_id(runtime.ticket_id)
+        if (
+            ticket is None
+            or ticket.status is not TicketStatus.ACTIVE
+            or ticket.ticket_origin is not TicketOrigin.MANAGED_RUNTIME
+            or ticket.session_id != runtime.session_id
+            or ticket.issued_by_runtime_id != runtime.runtime_instance_id
+            or ticket.issued_by_actor != self.worker_id
+            or ticket.expires_at_ms is None
+            or ticket.expires_at_ms <= now
+        ):
+            return None
+        return ticket
+
+    def _extend_active_ticket(
+        self, uow: UnitOfWork, ticket: AccessTicket, now: int
+    ) -> bool:
+        """The caller owns the validated, live runtime lease in this same transaction."""
+        assert ticket.expires_at_ms is not None
+        if (
+            ticket.expires_at_ms - now
+            > self._policy.runtime_ticket_refresh_margin_seconds * 1000
+        ):
+            return True
+        return uow.tickets.extend_managed_runtime_ticket_expiry(
+            ticket_id=ticket.ticket_id,
+            expected_version=ticket.version,
+            new_expires_at_ms=now + self._policy.runtime_ticket_ttl_seconds * 1000,
+            now_ms=now,
+        )
+
+    def _heartbeat_runtime(
+        self,
+        driver: AgentDriverPort,
+        snap: ActiveRuntimeSnapshot,
+        runtime: _ManagedRuntimeTicket,
+        busy: bool,
+    ) -> bool:
+        """Fence the instance, its outstanding claims and credential in one transaction."""
+        with self._tx.write() as uow:
+            now = now_ms()
+            until = now + max(200, self._policy.delivery_lease_ms)
+            rt_id = runtime.runtime_instance_id
+            lease = uow.runtime_leases.get_by_session(runtime.session_id)
+            if (
+                lease is None
+                or lease.state is RuntimeLeaseState.CLOSING
+                or lease.runtime_fingerprint != snap.runtime_fingerprint
+                or snap.session_id != runtime.session_id
+                or snap.agent_id != runtime.agent_id
+                or not uow.runtime_leases.update_state_and_renew(
+                    session_id=runtime.session_id,
+                    runtime_instance_id=rt_id,
+                    owner_worker_id=self.worker_id,
+                    state=RuntimeLeaseState.ACTIVE if busy else RuntimeLeaseState.IDLE,
+                    lease_expires_at_ms=until,
+                    now_ms=now,
+                    update_last_activity=busy,
+                )
+            ):
+                return False
+            for uid in snap.tracked_input_ids:
+                task = uow.delivery_tasks.get_by_input_uuid(uid)
+                if (
+                    task
+                    and task.status is DeliveryStatus.CLAIMED
+                    and task.target_session_id == runtime.session_id
+                    and task.claimed_by_runtime_id == rt_id
+                    and task.claimed_by_worker_id == self.worker_id
+                ):
+                    uow.delivery_tasks.renew_lease(
+                        delivery_id=task.delivery_id,
+                        worker_id=self.worker_id,
+                        expected_version=task.version,
+                        new_lease_expires_at_ms=until,
+                        now_ms=now,
+                    )
+            if busy and rt_id not in self._draining_runtimes:
+                session = uow.sessions.get_by_id(runtime.session_id)
+                agent = uow.agents.get_by_id(runtime.agent_id)
+                if (
+                    not session
+                    or session.status is not AgentSessionStatus.ACTIVE
+                    or not agent
+                    or agent.status is not AgentStatus.ACTIVE
+                    or session.agent_id != agent.agent_id
+                    or not self._is_local_runtime_healthy_and_matching(
+                        uow,
+                        driver=driver,
+                        rt_snap=snap,
+                        agent=agent,
+                        session=session,
+                        t_now=now,
+                        renew=True,
+                    )
+                ):
+                    self._draining_runtimes.add(rt_id)
+            return True
+
     async def run_maintenance_tick(self) -> None:
-        """Deterministic maintenance sweep: lease heartbeats, active ticket renewal, per-input timeouts, idle reaper, orphan cleanup."""
+        """Deterministic maintenance sweep: lease heartbeats, active ticket renewal, idle reaper, orphan cleanup."""
         t_now = now_ms()
-        lease_ms = max(200, self._policy.delivery_lease_ms)
-        ttl_ms = self._policy.runtime_ticket_ttl_seconds * 1000
-        margin_ms = self._policy.runtime_ticket_refresh_margin_seconds * 1000
-        stop_buf_ms = self._policy.stop_accept_buffer_seconds * 1000
-        exec_timeout_ms = self._policy.delivery_execution_timeout_seconds * 1000
+        if self._connections:
+            with self._tx.read() as uow:
+                for sid, link in tuple(self._connections.items()):
+                    row = uow.sessions.get_by_id(sid)
+                    if (
+                        not row
+                        or row.active_lease_id != link.lease_id
+                        or (row.active_lease_expires_at_ms or 0) <= t_now
+                    ):
+                        self.disconnect_native(sid)
 
         # 1. Inspect every active/idle local managed runtime
         for rt_id, rt_tk in list(self._runtime_tickets.items()):
@@ -393,15 +543,7 @@ class DeliveryOrchestrator:
             if snap is None or snap.runtime_instance_id != rt_id:
                 continue
 
-            is_busy = (
-                bool(snap.in_flight_input_ids)
-                or snap.is_starting
-                or snap.has_pending_server_request
-                or self._interactions.has_pending_for_runtime(rt_id)
-            )
-            desired_state = (
-                RuntimeLeaseState.ACTIVE if is_busy else RuntimeLeaseState.IDLE
-            )
+            is_busy = snap.busy or self._interactions.has_pending_for_runtime(rt_id)
             if rt_id in self._draining_runtimes and not is_busy:
                 assert driver is not None
                 await driver.close_session_runtime(
@@ -411,126 +553,13 @@ class DeliveryOrchestrator:
                 )
                 continue
 
-            with self._tx.write() as uow:
-                renewed = uow.runtime_leases.update_state_and_renew(
-                    session_id=rt_tk.session_id,
-                    runtime_instance_id=rt_id,
-                    owner_worker_id=self.worker_id,
-                    state=desired_state,
-                    lease_expires_at_ms=t_now + lease_ms,
-                    now_ms=t_now,
-                    update_last_activity=is_busy,
-                )
-            if not renewed:
-                logger.warning(
-                    "Lost session_runtime_lease for session_id=%s runtime_id=%s; closing local runtime",
-                    rt_tk.session_id,
-                    rt_id,
-                )
-                assert driver is not None
+            assert driver is not None
+            if not self._heartbeat_runtime(driver, snap, rt_tk, is_busy):
                 await driver.close_session_runtime(
                     session_id=rt_tk.session_id,
                     reason="lease_lost",
                     callbacks=self._callbacks,
                 )
-                continue
-
-            timed_out = False
-            if snap.in_flight_input_ids:
-                with self._tx.write() as uow:
-                    for uid in snap.in_flight_input_ids:
-                        dt = uow.delivery_tasks.get_by_input_uuid(uid)
-                        if (
-                            dt is None
-                            or dt.status is not DeliveryStatus.CLAIMED
-                            or dt.claimed_by_worker_id != self.worker_id
-                        ):
-                            continue
-                        if (
-                            dt.dispatch_phase is DispatchPhase.DISPATCHING
-                            and dt.dispatch_started_at_ms is not None
-                        ):
-                            blocked_ms = (
-                                self._interactions.compute_blocked_ms_for_input(
-                                    runtime_instance_id=rt_id,
-                                    input_id=uid,
-                                    since_ms=dt.dispatch_started_at_ms,
-                                    now_ms_val=t_now,
-                                )
-                            )
-                            effective_elapsed = max(
-                                0, (t_now - dt.dispatch_started_at_ms) - blocked_ms
-                            )
-                            if effective_elapsed >= exec_timeout_ms:
-                                timed_out = True
-                                break
-                        uow.delivery_tasks.renew_lease(
-                            delivery_id=dt.delivery_id,
-                            worker_id=self.worker_id,
-                            expected_version=dt.version,
-                            new_lease_expires_at_ms=t_now + lease_ms,
-                            now_ms=t_now,
-                        )
-            if timed_out:
-                assert driver is not None
-                await driver.close_session_runtime(
-                    session_id=rt_tk.session_id,
-                    reason="input_correlation_timeout",
-                    callbacks=self._callbacks,
-                )
-                continue
-
-            if t_now >= rt_tk.hard_expires_at_ms:
-                assert driver is not None
-                await driver.close_session_runtime(
-                    session_id=rt_tk.session_id,
-                    reason="runtime_ticket_max_lifetime_exceeded",
-                    callbacks=self._callbacks,
-                )
-                continue
-            if t_now >= (rt_tk.hard_expires_at_ms - stop_buf_ms):
-                self._draining_runtimes.add(rt_id)
-                if not is_busy:
-                    assert driver is not None
-                    await driver.close_session_runtime(
-                        session_id=rt_tk.session_id,
-                        reason="runtime_ticket_hard_expiry_rotation",
-                        callbacks=self._callbacks,
-                    )
-                continue
-
-            if is_busy and (rt_tk.expires_at_ms - t_now) <= margin_ms:
-                new_exp = min(t_now + ttl_ms, rt_tk.hard_expires_at_ms)
-                if new_exp > rt_tk.expires_at_ms:
-                    with self._tx.write() as uow:
-                        live_tk = uow.tickets.get_by_id(rt_tk.ticket_id)
-                        live_sess = uow.sessions.get_by_id(rt_tk.session_id)
-                        live_ag = (
-                            uow.agents.get_by_id(live_sess.agent_id)
-                            if live_sess is not None
-                            else None
-                        )
-                        if (
-                            live_tk is not None
-                            and live_tk.status is TicketStatus.ACTIVE
-                            and (
-                                live_tk.expires_at_ms is None
-                                or live_tk.expires_at_ms > t_now
-                            )
-                            and live_sess is not None
-                            and live_sess.status is AgentSessionStatus.ACTIVE
-                            and live_ag is not None
-                            and live_ag.status is AgentStatus.ACTIVE
-                        ):
-                            ok = uow.tickets.extend_managed_runtime_ticket_expiry(
-                                ticket_id=live_tk.ticket_id,
-                                expected_version=live_tk.version,
-                                new_expires_at_ms=new_exp,
-                                now_ms=t_now,
-                            )
-                            if ok:
-                                rt_tk.expires_at_ms = new_exp
-                                rt_tk.ticket_version = live_tk.version + 1
 
         # 2. Idle runtime reaping across all drivers
         for driver in self._drivers.list_drivers():
@@ -570,9 +599,7 @@ class DeliveryOrchestrator:
                 for snap in driver.list_active_runtime_snapshots(agent_id=agent_id):
                     if (
                         snap.session_id in excluded
-                        or snap.is_starting
-                        or snap.in_flight_input_ids
-                        or snap.has_pending_server_request
+                        or snap.busy
                         or self._interactions.has_pending_for_runtime(
                             snap.runtime_instance_id
                         )
@@ -652,7 +679,7 @@ class DeliveryOrchestrator:
             has_local_inflight = any(
                 (snap := d.get_active_runtime_state(session_id=rt_tk.session_id))
                 is not None
-                and bool(snap.in_flight_input_ids)
+                and snap.busy
                 for rt_tk in list(self._runtime_tickets.values())
                 for d in self._drivers.list_drivers()
             )
@@ -742,6 +769,7 @@ class DeliveryOrchestrator:
         agent: RegisteredAgent,
         session: AgentSession,
         t_now: int,
+        renew: bool = False,
     ) -> bool:
         rt_id = rt_snap.runtime_instance_id
         if rt_id in self._draining_runtimes:
@@ -749,16 +777,8 @@ class DeliveryOrchestrator:
         rt_tk = self._runtime_tickets.get(rt_id)
         if rt_tk is None:
             return False
-        stop_buf_ms = self._policy.stop_accept_buffer_seconds * 1000
-        if t_now >= (rt_tk.hard_expires_at_ms - stop_buf_ms):
-            self._draining_runtimes.add(rt_id)
-            return False
-        live_tk = uow.tickets.get_by_id(rt_tk.ticket_id)
-        if (
-            live_tk is None
-            or live_tk.status is not TicketStatus.ACTIVE
-            or (live_tk.expires_at_ms is not None and live_tk.expires_at_ms <= t_now)
-        ):
+        live_tk = self._authorized_runtime_ticket(uow, rt_tk, t_now)
+        if live_tk is None:
             self._draining_runtimes.add(rt_id)
             return False
         try:
@@ -778,7 +798,7 @@ class DeliveryOrchestrator:
         if desired_fp != rt_snap.runtime_fingerprint:
             self._draining_runtimes.add(rt_id)
             return False
-        return True
+        return not renew or self._extend_active_ticket(uow, live_tk, t_now)
 
     def _reap_expired_claimed_tasks(self, *, t_now: int) -> int:
         """Recover expired claimed tasks strictly according to Write-Ahead `dispatch_phase`."""
@@ -863,32 +883,17 @@ class DeliveryOrchestrator:
                     handled += 1
         return handled
 
-    @staticmethod
-    def _compute_prompt_delta(
-        chat: Chat, d_state: MemberDeliveryState
-    ) -> tuple[str | None, bool, str | None, bool]:
-        if not isinstance(chat, GroupChat):
-            return None, False, d_state.last_delivered_prompt_sha256, False
-        cur_prompt = d_state.member_prompt
-        cur_hash = sha256_text(cur_prompt) if cur_prompt else None
-        if cur_prompt and cur_hash != d_state.last_delivered_prompt_sha256:
-            return cur_prompt, False, cur_hash, True
-        if not cur_prompt and d_state.last_delivered_prompt_sha256 is not None:
-            return None, True, None, True
-        return None, False, d_state.last_delivered_prompt_sha256, False
-
     def _slice_page_by_char_budget(
         self,
         *,
         chat: Chat,
         views: tuple[VisibleMessageView, ...],
         page_index: int,
-        prompt_update: str | None,
-        prompt_cleared: bool,
+        introduction_chars: int = 0,
     ) -> int:
         if len(views) <= 1:
             return len(views)
-        budget = self._policy.delivery_page_max_chars
+        budget = self._policy.delivery_page_max_chars - introduction_chars
         selected = 1
         for count in range(2, len(views) + 1):
             rendered = DeliveryEnvelopeBuilder.render_chat_messages_prompt(
@@ -897,8 +902,6 @@ class DeliveryOrchestrator:
                 page_index=page_index,
                 total_pages=None,
                 has_more_pages=True,
-                member_prompt_update=prompt_update,
-                member_prompt_cleared=prompt_cleared,
             )
             if len(rendered) <= budget:
                 selected = count
@@ -913,8 +916,6 @@ class DeliveryOrchestrator:
         views: tuple[VisibleMessageView, ...],
         first_page_count: int,
         page_index: int,
-        prompt_update: str | None,
-        prompt_cleared: bool,
     ) -> int:
         pages = page_index
         idx = first_page_count
@@ -924,8 +925,6 @@ class DeliveryOrchestrator:
                 chat=chat,
                 views=views[idx:],
                 page_index=pages,
-                prompt_update=None,
-                prompt_cleared=False,
             )
             idx += max(1, step)
         return pages
@@ -976,9 +975,7 @@ class DeliveryOrchestrator:
 
         lease_ms = max(200, self._policy.delivery_lease_ms)
         ttl_ms = self._policy.runtime_ticket_ttl_seconds * 1000
-        hard_ms = self._policy.runtime_ticket_max_lifetime_seconds * 1000
         expires_at = t_now + ttl_ms
-        hard_expires_at = t_now + hard_ms
 
         lease, replaced_rt_id = uow.runtime_leases.acquire_or_takeover(
             session_id=session.session_id,
@@ -1031,10 +1028,6 @@ class DeliveryOrchestrator:
             bearer_token=bearer_token,
             session_id=session.session_id,
             agent_id=agent.agent_id,
-            created_at_ms=t_now,
-            expires_at_ms=expires_at,
-            hard_expires_at_ms=hard_expires_at,
-            ticket_version=0,
         )
         launch_ctx = _RuntimeLaunchContext(
             session_id=session.session_id,
@@ -1042,6 +1035,7 @@ class DeliveryOrchestrator:
             expected_agent_env_fingerprint=agent.runtime_environment_fingerprint(),
             expected_workspace_root=session.workspace_root,
             owner_worker_id=self.worker_id,
+            native_connection=self._connections.get(session.session_id),
         )
         return new_rt_id, rt_tk, launch_ctx, False
 
@@ -1052,7 +1046,7 @@ class DeliveryOrchestrator:
     def _claim_available_tasks_with_evictions(
         self, *, limit: int = 20
     ) -> tuple[list[DeliveryTask], set[int]]:
-        """Atomically claim & freeze 3-way tasks with transactional `max_live_sessions` capacity reservation."""
+        """Atomically claim & freeze 3-way tasks with transactional `max_live_sessions` reservation."""
         t_now = now_ms()
         self._reap_expired_claimed_tasks(t_now=t_now)
 
@@ -1126,6 +1120,19 @@ class DeliveryOrchestrator:
 
                 # Cross-worker session_runtime_lease ownership check
                 if agent.wakeup_mode is AgentWakeupMode.SDK_DRIVER:
+                    connection = self._connections.get(session.session_id)
+                    if connection and (
+                        connection.lease_id != session.active_lease_id
+                        or (session.active_lease_expires_at_ms or 0) <= t_now
+                    ):
+                        self.disconnect_native(session.session_id)
+                        connection = None
+                    if (
+                        session.active_lease_id
+                        and (session.active_lease_expires_at_ms or 0) > t_now
+                        and not connection
+                    ):
+                        continue
                     lease = uow.runtime_leases.get_by_session(session.session_id)
                     if lease is not None and lease.lease_expires_at_ms > t_now:
                         if lease.owner_worker_id != self.worker_id:
@@ -1154,9 +1161,7 @@ class DeliveryOrchestrator:
                     is_busy = db_active_claimed > 0 or (
                         rt_snap is not None
                         and (
-                            bool(rt_snap.in_flight_input_ids)
-                            or rt_snap.is_starting
-                            or rt_snap.has_pending_server_request
+                            rt_snap.busy
                             or self._interactions.has_pending_for_runtime(
                                 rt_snap.runtime_instance_id
                             )
@@ -1203,6 +1208,22 @@ class DeliveryOrchestrator:
                         # Idle healthy warm runtime -> reuses existing slot (consumes 0 new slots!)
                         warm_reuse_rt_id = rt_snap.runtime_instance_id
                     else:
+                        if session.external_session_id:
+                            from multi_agent_mcp.application.registry.native_identity import (
+                                NativeConversationIndex,
+                            )
+
+                            claims = NativeConversationIndex(
+                                uow,
+                                agent.native_conversation_namespace(),
+                                external_id=session.external_session_id,
+                            ).matches(session.external_session_id)
+                            if (
+                                len(claims) != 1
+                                or claims[0].session_id != session.session_id
+                            ):
+                                # A pre-existing split identity may not acquire a second writer.
+                                continue
                         needs_cold_reservation = True
 
                 # === Branch 1: CHAT_MESSAGES ===
@@ -1320,8 +1341,17 @@ class DeliveryOrchestrator:
                                 continue
 
                         page_index = page_index or 1
-                        prompt_upd, prompt_clr, _, _ = self._compute_prompt_delta(
-                            chat, d_state
+                        opening = AgentIntroduction.for_delivery(
+                            session, agent, cand.introduction_json
+                        )
+                        opening_chars = (
+                            len(
+                                DeliveryEnvelopeBuilder.render_introduction(
+                                    opening.content(session)
+                                )
+                            )
+                            if opening
+                            else 0
                         )
                         views = VisibleMessageProjector.project_many(
                             uow, messages=window_msgs, min_visible_sequence=min_vis
@@ -1330,8 +1360,7 @@ class DeliveryOrchestrator:
                             chat=chat,
                             views=views,
                             page_index=page_index,
-                            prompt_update=prompt_upd if page_index == 1 else None,
-                            prompt_cleared=prompt_clr if page_index == 1 else False,
+                            introduction_chars=opening_chars,
                         )
                         selected_msgs = window_msgs[:count]
                         frozen_ids = tuple(m.message_id for m in selected_msgs)
@@ -1349,8 +1378,6 @@ class DeliveryOrchestrator:
                                 views=views,
                                 first_page_count=count,
                                 page_index=page_index,
-                                prompt_update=prompt_upd if page_index == 1 else None,
-                                prompt_cleared=prompt_clr if page_index == 1 else False,
                             )
                         else:
                             total_pages = None
@@ -1393,7 +1420,7 @@ class DeliveryOrchestrator:
                                 updated_at_ms=t_now,
                             )
 
-                    # Atomic capacity reservation BEFORE claim_task increments attempts.
+                    # Atomic capacity reservation BEFORE claim_task increments attempts!
                     claimed_rt_id: str | None = warm_reuse_rt_id
                     reserved_pair: (
                         tuple[_ManagedRuntimeTicket, _RuntimeLaunchContext] | None
@@ -1679,9 +1706,6 @@ class DeliveryOrchestrator:
             views = VisibleMessageProjector.project_many(
                 uow, messages=page_msgs, min_visible_sequence=min_vis
             )
-            prompt_update, prompt_cleared, target_prompt_hash, prompt_changed = (
-                self._compute_prompt_delta(chat, d_state)
-            )
 
         webhook_payload = DeliveryEnvelopeBuilder.build_chat_messages_webhook_payload(
             delivery_id=task.delivery_id,
@@ -1690,8 +1714,6 @@ class DeliveryOrchestrator:
             page_index=task.frozen_page_index,
             total_pages=task.frozen_total_pages,
             has_more_pages=task.frozen_has_more_pages,
-            member_prompt_update=prompt_update,
-            member_prompt_cleared=prompt_cleared,
         )
         prompt_text = DeliveryEnvelopeBuilder.render_chat_messages_prompt(
             chat=chat,
@@ -1699,8 +1721,6 @@ class DeliveryOrchestrator:
             page_index=task.frozen_page_index,
             total_pages=task.frozen_total_pages,
             has_more_pages=task.frozen_has_more_pages,
-            member_prompt_update=prompt_update,
-            member_prompt_cleared=prompt_cleared,
         )
 
         if len(prompt_text) > _SINGLE_MESSAGE_HARD_MAX_CHARS:
@@ -1713,10 +1733,6 @@ class DeliveryOrchestrator:
             self.notify_new_work()
             return
 
-        self._pending_prompt_hashes[task.delivery_id] = (
-            target_prompt_hash,
-            prompt_changed,
-        )
         await self._dispatch_submission(
             task=task,
             agent=agent,
@@ -1850,6 +1866,32 @@ class DeliveryOrchestrator:
         driver = self._drivers.require(agent.driver_kind)
         mcp_spec: McpHttpEndpointSpec | None = None
         rt_id: str | None = task.claimed_by_runtime_id
+        introduction = None
+        if task.delivery_kind in (
+            DeliveryKind.CHAT_MESSAGES,
+            DeliveryKind.GROUP_INVITATION,
+        ):
+            introduction = AgentIntroduction.for_delivery(
+                session, agent, task.introduction_json
+            )
+            if introduction:
+                context = introduction.content(session)
+                webhook_payload = {**webhook_payload, "agent_context": context}
+                prompt_text = (
+                    DeliveryEnvelopeBuilder.render_introduction(context) + prompt_text
+                )
+                if len(prompt_text) > _SINGLE_MESSAGE_HARD_MAX_CHARS:
+                    await self._release_if_reserved_and_unstarted(task)
+                    self._handle_submit_failure(
+                        task,
+                        agent=agent,
+                        exc=DomainError(
+                            DomainErrorCode.ENVELOPE_BUDGET_EXCEEDED,
+                            "Introduction and message exceed delivery size limit.",
+                        ),
+                    )
+                    return
+        callbacks = _OrchestratorCallbacks(self, introduction)
 
         if agent.wakeup_mode is AgentWakeupMode.SDK_DRIVER:
             async with self._get_session_dispatch_lock(session.session_id):
@@ -1872,7 +1914,7 @@ class DeliveryOrchestrator:
                     if (
                         existing_snap is not None
                         and existing_snap.runtime_instance_id != rt_id
-                        and not existing_snap.in_flight_input_ids
+                        and not existing_snap.tracked_input_ids
                         and not existing_snap.has_pending_server_request
                         and not self._interactions.has_pending_for_runtime(
                             existing_snap.runtime_instance_id
@@ -1902,13 +1944,11 @@ class DeliveryOrchestrator:
                             runtime_instance_id=rt_id,
                             ticket_id=rt_tk.ticket_id,
                             owner_worker_id=self.worker_id,
-                            hard_expires_at_ms=rt_tk.hard_expires_at_ms,
                             supported_kinds=driver.capabilities.interaction_kinds,
                         )
                     )
                 except Exception as exc:
                     await self._release_if_reserved_and_unstarted(task)
-                    self._pending_prompt_hashes.pop(task.delivery_id, None)
                     self._handle_submit_failure(task, agent=agent, exc=exc)
                     return
 
@@ -1924,14 +1964,13 @@ class DeliveryOrchestrator:
                     delivery_kind=task.delivery_kind,
                     approval_request_id=task.approval_request_id,
                     mcp_endpoint=mcp_spec,
+                    native_connection=self._launch_contexts[rt_id].native_connection,
                     runtime_instance_id=rt_id,
                 )
 
                 try:
-                    ack = await driver.submit_input(
-                        submission, callbacks=self._callbacks
-                    )
-                except RuntimeDispatchYieldedError:
+                    ack = await driver.submit_input(submission, callbacks=callbacks)
+                except RuntimeDispatchYieldedError as yielded:
                     snap_after = driver.get_active_runtime_state(
                         session_id=session.session_id
                     )
@@ -1940,8 +1979,9 @@ class DeliveryOrchestrator:
                             session_id=session.session_id,
                             runtime_instance_id=rt_id,
                         )
-                    self._pending_prompt_hashes.pop(task.delivery_id, None)
-                    self._yield_unstarted_claimed_task(task)
+                    self._yield_unstarted_claimed_task(
+                        task, external_owner=yielded.stage == "external_owner"
+                    )
                     return
                 except Exception as exc:
                     snap_after = driver.get_active_runtime_state(
@@ -1952,7 +1992,6 @@ class DeliveryOrchestrator:
                             session_id=session.session_id,
                             runtime_instance_id=rt_id,
                         )
-                    self._pending_prompt_hashes.pop(task.delivery_id, None)
                     self._handle_submit_failure(
                         task,
                         agent=agent,
@@ -1966,7 +2005,16 @@ class DeliveryOrchestrator:
                     return
 
                 if ack.immediate_outcome is not None:
-                    await self._on_execution_outcome(ack.immediate_outcome)
+                    persisted = await self._on_execution_outcome(ack.immediate_outcome)
+                    if (
+                        submission.native_connection
+                        and submission.input_id in persisted
+                    ):
+                        await self._on_runtime_closed(
+                            session_id=session.session_id,
+                            runtime_instance_id=rt_id,
+                            reason="native_queue_accepted",
+                        )
             return
 
         # HTTP Push: stateless serial per-session dispatch
@@ -1992,9 +2040,12 @@ class DeliveryOrchestrator:
             runtime_instance_id=None,
         )
         try:
-            ack = await driver.submit_input(submission, callbacks=self._callbacks)
+            ack = await driver.submit_input(submission, callbacks=callbacks)
+        except RuntimeDispatchYieldedError:
+            self._http_launch_contexts.pop(task.delivery_id, None)
+            self._yield_unstarted_claimed_task(task)
+            return
         except Exception as exc:
-            self._pending_prompt_hashes.pop(task.delivery_id, None)
             self._http_launch_contexts.pop(task.delivery_id, None)
             self._handle_submit_failure(task, agent=agent, exc=exc)
             return
@@ -2006,15 +2057,16 @@ class DeliveryOrchestrator:
     async def _on_before_external_dispatch(
         self,
         *,
+        introduction: AgentIntroduction | None,
         session_id: int,
         runtime_instance_id: str | None,
         delivery_id: str,
         input_id: str,
     ) -> int:
         """Write-Ahead commitment inside BEGIN IMMEDIATE BEFORE any stdin write or HTTP POST."""
-        t_now = now_ms()
         lease_ms = max(200, self._policy.delivery_lease_ms)
         with self._tx.write() as uow:
+            t_now = now_ms()
             task = uow.delivery_tasks.get_by_id(delivery_id)
             if (
                 task is None
@@ -2120,7 +2172,7 @@ class DeliveryOrchestrator:
             if runtime_instance_id is not None:
                 if runtime_instance_id in self._draining_runtimes:
                     raise DriverExecutionError(
-                        "Managed runtime entered drain window before dispatch.",
+                        "Managed runtime is draining before dispatch.",
                         code=DomainErrorCode.RUNTIME_BUSY,
                         stage="runtime_draining",
                         retryable=True,
@@ -2133,24 +2185,8 @@ class DeliveryOrchestrator:
                         stage="runtime_ticket_missing",
                         retryable=True,
                     )
-                stop_buf_ms = self._policy.stop_accept_buffer_seconds * 1000
-                if t_now >= (rt_tk.hard_expires_at_ms - stop_buf_ms):
-                    self._draining_runtimes.add(runtime_instance_id)
-                    raise DriverExecutionError(
-                        "Managed runtime ticket entered hard-expiry drain window before dispatch.",
-                        code=DomainErrorCode.RUNTIME_BUSY,
-                        stage="runtime_ticket_draining",
-                        retryable=True,
-                    )
-                live_tk = uow.tickets.get_by_id(rt_tk.ticket_id)
-                if (
-                    live_tk is None
-                    or live_tk.status is not TicketStatus.ACTIVE
-                    or (
-                        live_tk.expires_at_ms is not None
-                        and live_tk.expires_at_ms <= t_now
-                    )
-                ):
+                live_tk = self._authorized_runtime_ticket(uow, rt_tk, t_now)
+                if live_tk is None:
                     self._draining_runtimes.add(runtime_instance_id)
                     raise DriverExecutionError(
                         "Managed runtime ticket revoked or expired before dispatch.",
@@ -2158,7 +2194,26 @@ class DeliveryOrchestrator:
                         stage="runtime_ticket_invalidated",
                         retryable=True,
                     )
-                # Config-at-dispatch-boundary check: abort pre-dispatch if session/agent config changed.
+                launch = self._launch_contexts.get(runtime_instance_id)
+                link = launch.native_connection if launch else None
+                if link:
+                    if (
+                        self._connections.get(session_id) is not link
+                        or session.active_lease_id != link.lease_id
+                        or (session.active_lease_expires_at_ms or 0) <= t_now
+                        or session.external_session_id != link.external_session_id
+                    ):
+                        raise RuntimeDispatchYieldedError(
+                            "Native owner changed.", stage="external_owner"
+                        )
+                elif (
+                    session.active_lease_id
+                    and (session.active_lease_expires_at_ms or 0) > t_now
+                ):
+                    raise RuntimeDispatchYieldedError(
+                        "Conversation owned externally.", stage="external_owner"
+                    )
+                # Config-at-dispatch-boundary check: abort pre-dispatch if session/agent config changed!
                 live_lease = uow.runtime_leases.get_by_session(session_id)
                 if (
                     live_lease is None
@@ -2200,7 +2255,7 @@ class DeliveryOrchestrator:
                     now_ms=t_now,
                     update_last_activity=True,
                 )
-                if not ok_lease:
+                if not ok_lease or not self._extend_active_ticket(uow, live_tk, t_now):
                     raise DriverExecutionError(
                         "Session runtime lease ownership lost before dispatch.",
                         code=DomainErrorCode.RUNTIME_BUSY,
@@ -2208,7 +2263,21 @@ class DeliveryOrchestrator:
                         retryable=True,
                     )
 
+            snapshot = task.introduction_json
+            if snapshot is None and task.delivery_kind in (
+                DeliveryKind.CHAT_MESSAGES,
+                DeliveryKind.GROUP_INVITATION,
+            ):
+                if introduction != AgentIntroduction.pending(session, agent):
+                    raise RuntimeDispatchYieldedError(
+                        "Identity changed before dispatch.", stage="identity_changed"
+                    )
+                if introduction:
+                    uow.sessions.record_identity(session, introduction.identity.digest)
+                if agent.wakeup_mode is AgentWakeupMode.HTTP_PUSH:
+                    snapshot = introduction.snapshot() if introduction else "null"
             updated = uow.delivery_tasks.mark_dispatching(
+                introduction_json=snapshot,
                 delivery_id=task.delivery_id,
                 worker_id=self.worker_id,
                 claimed_by_runtime_id=runtime_instance_id,
@@ -2252,45 +2321,22 @@ class DeliveryOrchestrator:
         self._signal_settlement()
         self.notify_new_work()
 
-    @staticmethod
-    def _compute_contiguous_delivered_watermark(
-        uow: UnitOfWork,
-        *,
-        chat_id: int,
-        member: ChatMember,
-        d_state: MemberDeliveryState,
-    ) -> int:
-        cursor = max(d_state.delivered_through_sequence, member.joined_after_sequence)
-        frozen_tasks = uow.delivery_tasks.list_frozen_tasks_after_sequence(
-            chat_id=chat_id,
-            member_id=member.member_id,
-            joined_after_sequence=member.joined_after_sequence,
-            after_sequence=cursor,
-        )
-        for ft in frozen_tasks:
-            assert ft.frozen_end_sequence is not None
-            assert ft.from_sequence is not None
-            if ft.frozen_page_index in (None, 1):
-                task_start = max(
-                    ft.from_sequence, ft.batch_origin_sequence or ft.from_sequence
-                )
-            else:
-                task_start = ft.from_sequence
-            if task_start > cursor + 1:
-                uncovered_after = max(cursor, member.read_through_sequence)
-                if uncovered_after < task_start - 1:
-                    gap_msgs = uow.messages.count_in_range(
-                        chat_id=chat_id,
-                        after_sequence=uncovered_after,
-                        through_sequence=task_start - 1,
-                    )
-                    if gap_msgs > 0:
-                        break
-            if ft.status is DeliveryStatus.DELIVERED:
-                cursor = max(cursor, ft.frozen_end_sequence)
-            else:
-                break
-        return cursor
+    def _on_input_receipt(self, receipt: RuntimeInputReceipt) -> bool:
+        try:
+            with self._tx.write() as uow:
+                task = uow.delivery_tasks.get_by_input_uuid(receipt.input_id)
+                if task is None or not record_input(
+                    uow, task, self.worker_id, receipt, now_ms()
+                ):
+                    return False
+        except Exception:
+            logger.exception(
+                "Could not persist input evidence for %s", receipt.input_id
+            )
+            return False
+        self._emit_delivery_signal(task.chat_id)
+        self.notify_new_work()
+        return True
 
     async def _on_execution_outcome(
         self,
@@ -2299,189 +2345,20 @@ class DeliveryOrchestrator:
         """Persist-First per-input independent TX settlement (3-way DeliveryKind)."""
         persisted: set[str] = set()
         affected_chats: set[int] = set()
-        t_commit = now_ms()
-
         for input_id in outcome.settled_input_ids:
             try:
                 with self._tx.write() as uow:
-                    task = uow.delivery_tasks.get_by_input_uuid(input_id)
-                    if task is None:
-                        persisted.add(input_id)
-                        continue
-                    if task.status is not DeliveryStatus.CLAIMED:
-                        persisted.add(input_id)
-                        continue
-                    if (
-                        outcome.runtime_instance_id is not None
-                        and task.claimed_by_runtime_id is not None
-                        and task.claimed_by_runtime_id != outcome.runtime_instance_id
-                    ):
-                        persisted.add(input_id)
-                        continue
-
-                    if outcome.error is not None:
-                        stage = str(
-                            getattr(outcome.error, "stage", outcome.error.code.value)
-                        )
-                        diag = sanitize_diagnostic_error(
-                            str(outcome.error),
-                            secret_values=self._secret_references.values(),
-                            stage=stage,
-                            code=outcome.error.code.value,
-                            retryable=False,
-                        )
-                        uow.delivery_tasks.mark_retry_or_dead_letter(
-                            delivery_id=task.delivery_id,
-                            next_status=DeliveryStatus.DEAD_LETTER,
-                            available_at_ms=None,
-                            last_error=canonical_json_str(diag.to_dict()),
-                            expected_version=task.version,
-                            now_ms=t_commit,
-                            delivery_guarantee=outcome.delivery_guarantee,
-                            ack_payload=(
-                                dict(outcome.ack_payload)
-                                if outcome.ack_payload
-                                else None
-                            ),
-                        )
-                        self._pending_prompt_hashes.pop(task.delivery_id, None)
-                        persisted.add(input_id)
-                        if task.chat_id is not None:
-                            affected_chats.add(task.chat_id)
-                        continue
-
-                    if task.delivery_kind is DeliveryKind.CHAT_MESSAGES:
-                        assert task.chat_id is not None
-                        assert task.target_member_id is not None
-                        assert task.joined_after_sequence is not None
-                        live_member = uow.members.get_by_id(
-                            chat_id=task.chat_id, member_id=task.target_member_id
-                        )
-                        live_state = uow.delivery_states.get_for_epoch(
-                            member_id=task.target_member_id,
-                            joined_after_sequence=task.joined_after_sequence,
-                        )
-                        live_session = uow.sessions.get_by_id(task.target_session_id)
-                        if (
-                            live_member is None
-                            or live_member.status is not MemberStatus.ACTIVE
-                            or live_member.joined_after_sequence
-                            != task.joined_after_sequence
-                            or live_state is None
-                            or live_session is None
-                            or live_session.status is not AgentSessionStatus.ACTIVE
-                        ):
-                            uow.delivery_tasks.mark_cancelled(
-                                delivery_id=task.delivery_id,
-                                reason="participation_or_session_expired_during_delivery",
-                                expected_version=task.version,
-                                now_ms=t_commit,
-                            )
-                            self._pending_prompt_hashes.pop(task.delivery_id, None)
-                            persisted.add(input_id)
-                            affected_chats.add(task.chat_id)
-                            continue
-
-                        uow.delivery_tasks.mark_delivered(
-                            delivery_id=task.delivery_id,
-                            delivery_guarantee=outcome.delivery_guarantee,
-                            ack_payload={
-                                **outcome.ack_payload,
-                                "frozen_end_sequence": task.frozen_end_sequence,
-                                "input_id": input_id,
-                                "page_count": len(task.frozen_message_ids or ()),
-                            },
-                            expected_version=task.version,
-                            now_ms=t_commit,
-                        )
-                        new_delivered = self._compute_contiguous_delivered_watermark(
-                            uow,
-                            chat_id=task.chat_id,
-                            member=live_member,
-                            d_state=live_state,
-                        )
-
-                        prompt_info = self._pending_prompt_hashes.pop(
-                            task.delivery_id, None
-                        )
-                        new_prompt_hash = live_state.last_delivered_prompt_sha256
-                        if prompt_info is not None and prompt_info[1]:
-                            delivered_hash = prompt_info[0]
-                            live_prompt_hash = (
-                                sha256_text(live_state.member_prompt)
-                                if live_state.member_prompt
-                                else None
-                            )
-                            if delivered_hash == live_prompt_hash:
-                                new_prompt_hash = delivered_hash
-
-                        if (
-                            new_delivered > live_state.delivered_through_sequence
-                            or new_prompt_hash
-                            != live_state.last_delivered_prompt_sha256
-                        ):
-                            uow.delivery_states.update(
-                                dataclasses.replace(
-                                    live_state,
-                                    delivered_through_sequence=new_delivered,
-                                    last_delivered_prompt_sha256=new_prompt_hash,
-                                    version=live_state.version + 1,
-                                    updated_at_ms=t_commit,
-                                ),
-                                expected_version=live_state.version,
-                            )
-                        if new_delivered > live_member.read_through_sequence:
-                            uow.members.update(
-                                dataclasses.replace(
-                                    live_member,
-                                    read_through_sequence=new_delivered,
-                                    version=live_member.version + 1,
-                                ),
-                                expected_version=live_member.version,
-                            )
-                        affected_chats.add(task.chat_id)
-
-                    elif task.delivery_kind is DeliveryKind.GROUP_INVITATION:
-                        assert task.chat_id is not None
-                        assert task.target_invitation_id is not None
-                        settled = uow.invitations.get_by_id(task.target_invitation_id)
-                        uow.delivery_tasks.mark_delivered(
-                            delivery_id=task.delivery_id,
-                            delivery_guarantee=DeliveryGuarantee.INVITATION_DISPATCHED,
-                            ack_payload={
-                                **outcome.ack_payload,
-                                "input_id": input_id,
-                                "invitation_status": (
-                                    settled.status.value if settled else "unknown"
-                                ),
-                            },
-                            expected_version=task.version,
-                            now_ms=t_commit,
-                        )
-                        affected_chats.add(task.chat_id)
-
-                    else:
-                        # APPROVAL_RESULT: zero chat/member/watermark side effects!
-                        assert task.approval_request_id is not None
-                        settled_req = uow.approvals.get_by_id(task.approval_request_id)
-                        uow.delivery_tasks.mark_delivered(
-                            delivery_id=task.delivery_id,
-                            delivery_guarantee=DeliveryGuarantee.APPROVAL_RESULT_DISPATCHED,
-                            ack_payload={
-                                **outcome.ack_payload,
-                                "approval_request_id": task.approval_request_id,
-                                "approval_status": (
-                                    settled_req.status.value
-                                    if settled_req is not None
-                                    else "unknown"
-                                ),
-                                "input_id": input_id,
-                            },
-                            expected_version=task.version,
-                            now_ms=t_commit,
-                        )
-
-                    persisted.add(input_id)
+                    chat_id = record_outcome(
+                        uow,
+                        self.worker_id,
+                        outcome,
+                        input_id,
+                        now_ms(),
+                        self._secret_references.values(),
+                    )
+                if chat_id is not None:
+                    affected_chats.add(chat_id)
+                persisted.add(input_id)
             except Exception:
                 logger.exception(
                     "Persist-First settlement failed for input_id=%s (session_id=%s)",
@@ -2501,10 +2378,11 @@ class DeliveryOrchestrator:
                 else None
             )
             remaining_local = (
-                set(snap.in_flight_input_ids) - persisted if snap is not None else set()
+                set(snap.tracked_input_ids) - persisted if snap is not None else set()
             )
             if (
                 snap is not None
+                and snap.runtime_instance_id == outcome.runtime_instance_id
                 and not remaining_local
                 and not snap.has_pending_server_request
                 and not self._interactions.has_pending_for_runtime(
@@ -2561,7 +2439,9 @@ class DeliveryOrchestrator:
         self._signal_settlement()
         self.notify_new_work()
 
-    def _yield_unstarted_claimed_task(self, task: DeliveryTask) -> None:
+    def _yield_unstarted_claimed_task(
+        self, task: DeliveryTask, *, external_owner: bool = False
+    ) -> None:
         """Atomically release a `claimed + not_started` task when appendability closes pre-dispatch."""
         assert task.input_uuid is not None
         with self._tx.write() as uow:
@@ -2579,6 +2459,7 @@ class DeliveryOrchestrator:
                 input_uuid=task.input_uuid,
                 expected_version=live.version,
                 now_ms=now_ms(),
+                available_at_ms=now_ms() + 5000 if external_owner else None,
             )
         self._emit_delivery_signal(task.chat_id)
         self._signal_settlement()

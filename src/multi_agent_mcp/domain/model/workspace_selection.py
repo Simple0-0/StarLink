@@ -31,6 +31,7 @@ class SessionCreationIntent(TypedDict):
 
     session: dict[str, str]
     description: str
+    initial_prompt: str
     model: str
     runtime_config: dict[str, Any]
     environment: str
@@ -80,7 +81,11 @@ class SessionWorkspaces:
 
     @classmethod
     def resolve(
-        cls, agent: RegisteredAgent, choices: tuple[WorkspaceSelection, ...]
+        cls,
+        agent: RegisteredAgent,
+        *,
+        primary: WorkspaceSelection | None,
+        additional: tuple[WorkspaceSelection, ...],
     ) -> SessionWorkspaces:
         ssh = agent.transport_kind is TransportKind.SSH_PROCESS
         by_path: dict[str, WorkspaceEntry] = {}
@@ -90,7 +95,12 @@ class SessionWorkspaces:
                 workspace_path_compare_key(entry.path, is_posix=ssh), entry
             )
 
-        selected: list[WorkspaceEntry] = []
+        if primary is None:
+            selected = [agent.require_default_workspace()]
+            choices = additional
+        else:
+            selected = []
+            choices = (primary, *additional)
         additions: list[WorkspaceEntry] = []
         for choice in choices:
             if choice.kind == "name":

@@ -12,7 +12,6 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFrame,
     QHBoxLayout,
-    QHeaderView,
     QInputDialog,
     QLineEdit,
     QListWidget,
@@ -36,7 +35,10 @@ from multi_agent_mcp.interfaces.desktop.sse_worker import (
     format_client_error,
 )
 from multi_agent_mcp.interfaces.desktop.theme import (
+    configure_table_columns,
     format_ts_ms,
+    make_status_item,
+    make_table_item,
     plain_label,
     style_table,
 )
@@ -66,16 +68,18 @@ class GroupsMonitorView(QWidget):
         self._has_more_before: bool = False
 
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(10, 10, 10, 10)
-        outer.setSpacing(8)
+        outer.setContentsMargins(14, 14, 14, 14)
+        outer.setSpacing(10)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setChildrenCollapsible(False)
         outer.addWidget(splitter, 1)
 
         # === Left Pane: Workspace Chat List ===
         left = QWidget()
+        left.setMinimumWidth(176)
         left_lay = QVBoxLayout(left)
-        left_lay.setContentsMargins(4, 4, 4, 4)
+        left_lay.setContentsMargins(0, 0, 8, 0)
         left_lay.setSpacing(8)
 
         ltop = QHBoxLayout()
@@ -126,99 +130,129 @@ class GroupsMonitorView(QWidget):
         left_lay.addWidget(self._status_combo)
 
         self._group_list = QListWidget()
+        self._group_list.setWordWrap(True)
+        self._group_list.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        self._group_list.setTextElideMode(Qt.TextElideMode.ElideRight)
         self._group_list.currentRowChanged.connect(self._on_group_selected)
         left_lay.addWidget(self._group_list, 1)
         splitter.addWidget(left)
 
         # === Center Pane: Read-Only PlainText Message Timeline ===
         center = QWidget()
+        center.setMinimumWidth(260)
         center_lay = QVBoxLayout(center)
-        center_lay.setContentsMargins(6, 4, 6, 4)
+        center_lay.setContentsMargins(10, 0, 10, 0)
         center_lay.setSpacing(8)
 
+        header_card = QFrame()
+        header_card.setObjectName("Card")
+        hc_lay = QVBoxLayout(header_card)
+        hc_lay.setContentsMargins(12, 10, 12, 10)
+        hc_lay.setSpacing(6)
+
         ctop = QHBoxLayout()
-        title_col = QVBoxLayout()
-        title_col.setSpacing(2)
+        ctop.setSpacing(8)
         self._chat_title_lbl = plain_label(
             "请选择左侧会话开始观测", object_name="PageTitle", word_wrap=True
         )
-        self._chat_meta_lbl = plain_label("", object_name="Muted", word_wrap=True)
-        title_col.addWidget(self._chat_title_lbl)
-        title_col.addWidget(self._chat_meta_lbl)
-        ctop.addLayout(title_col, 1)
+        ctop.addWidget(self._chat_title_lbl, 1)
 
-        self._cooldown_pill = plain_label("唤醒冷却中", object_name="StatusPillWarn")
-        self._cooldown_pill.setVisible(False)
-        ctop.addWidget(self._cooldown_pill)
-
+        btn_col = QHBoxLayout()
+        btn_col.setSpacing(6)
         self._btn_older = QPushButton("加载更早")
         self._btn_older.setVisible(False)
         self._btn_older.clicked.connect(self._load_older_messages)
-        ctop.addWidget(self._btn_older)
+        btn_col.addWidget(self._btn_older, 0, Qt.AlignmentFlag.AlignTop)
 
         btn_ref_msg = QPushButton("刷新消息")
         btn_ref_msg.clicked.connect(self._reload_active_group)
-        ctop.addWidget(btn_ref_msg)
-        center_lay.addLayout(ctop)
+        btn_col.addWidget(btn_ref_msg, 0, Qt.AlignmentFlag.AlignTop)
+        ctop.addLayout(btn_col)
+        hc_lay.addLayout(ctop)
 
-        center_lay.addWidget(
+        self._chat_meta_lbl = plain_label("", object_name="Muted", word_wrap=True)
+        hc_lay.addWidget(self._chat_meta_lbl)
+
+        cool_row = QHBoxLayout()
+        cool_row.setContentsMargins(0, 0, 0, 0)
+        self._cooldown_pill = plain_label("唤醒冷却中", object_name="StatusPillWarn")
+        self._cooldown_pill.setVisible(False)
+        cool_row.addWidget(self._cooldown_pill)
+        cool_row.addStretch(1)
+        hc_lay.addLayout(cool_row)
+
+        hc_lay.addWidget(
             plain_label(
                 "只读观测模式：本控制台不作为群成员发言，也不推进任何成员的已读水位 (read_through_sequence)。",
                 object_name="Muted",
                 word_wrap=True,
             )
         )
+        center_lay.addWidget(header_card)
 
         self._scroll = QScrollArea()
         self._scroll.setWidgetResizable(True)
         self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._msg_container = QWidget()
         self._msg_layout = QVBoxLayout(self._msg_container)
+        self._msg_layout.setContentsMargins(0, 2, 4, 4)
         self._msg_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
-        self._msg_layout.setSpacing(8)
+        self._msg_layout.setSpacing(10)
         self._scroll.setWidget(self._msg_container)
         center_lay.addWidget(self._scroll, 1)
         splitter.addWidget(center)
 
         # === Right Pane: Members, Invitations & Emergency Governance ===
         right = QWidget()
+        right.setMinimumWidth(218)
         right_lay = QVBoxLayout(right)
-        right_lay.setContentsMargins(4, 4, 4, 4)
+        right_lay.setContentsMargins(8, 0, 0, 0)
         right_lay.setSpacing(8)
 
-        right_lay.addWidget(plain_label("成员与独立水位", object_name="PageTitle"))
+        right_lay.addWidget(plain_label("成员与独立水位", object_name="SectionTitle"))
         self._members_table = QTableWidget(0, 5)
         self._members_table.setHorizontalHeaderLabels(
             ["成员 / 真实会话 (注册项)", "角色", "发言", "通知", "水位"]
         )
         style_table(self._members_table)
-        mh = self._members_table.horizontalHeader()
-        mh.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
-        self._members_table.setColumnWidth(0, 185)
-        for c in range(1, 5):
-            mh.setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
-        mh.setStretchLastSection(True)
+        configure_table_columns(
+            self._members_table,
+            [
+                ("interactive", 136),
+                ("contents", None),
+                ("contents", None),
+                ("contents", None),
+                ("stretch", None),
+            ],
+        )
         right_lay.addWidget(self._members_table, 2)
 
-        self._inv_title_lbl = plain_label("入群邀请状态", object_name="PageTitle")
+        self._inv_title_lbl = plain_label("入群邀请状态", object_name="SectionTitle")
         right_lay.addWidget(self._inv_title_lbl)
         self._inv_table = QTableWidget(0, 4)
-        self._inv_table.setHorizontalHeaderLabels(["受邀昵称", "状态", "通知", "说明"])
+        self._inv_table.setHorizontalHeaderLabels(
+            ["受邀协作者", "状态", "通知", "说明"]
+        )
         style_table(self._inv_table)
-        ih = self._inv_table.horizontalHeader()
-        ih.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
-        self._inv_table.setColumnWidth(0, 110)
-        ih.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        ih.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        ih.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        configure_table_columns(
+            self._inv_table,
+            [
+                ("interactive", 112),
+                ("contents", None),
+                ("contents", None),
+                ("stretch", None),
+            ],
+        )
         right_lay.addWidget(self._inv_table, 2)
 
         gov_box = QFrame()
         gov_box.setObjectName("Card")
         gov_lay = QVBoxLayout(gov_box)
-        gov_lay.setContentsMargins(10, 10, 10, 10)
-        gov_lay.setSpacing(6)
-        gov_lay.addWidget(plain_label("控制面紧急群治理", object_name="Muted"))
+        gov_lay.setContentsMargins(12, 10, 12, 10)
+        gov_lay.setSpacing(8)
+        gov_lay.addWidget(plain_label("控制面紧急群治理", object_name="SectionTitle"))
         gov_row1 = QHBoxLayout()
         gov_row1.setSpacing(6)
         self._btn_transfer = QPushButton("紧急转让群主")
@@ -237,7 +271,10 @@ class GroupsMonitorView(QWidget):
         right_lay.addWidget(gov_box)
 
         splitter.addWidget(right)
-        splitter.setSizes([230, 540, 390])
+        splitter.setStretchFactor(0, 2)
+        splitter.setStretchFactor(1, 5)
+        splitter.setStretchFactor(2, 3)
+        splitter.setSizes([216, 470, 360])
         self._set_gov_buttons_enabled(False)
 
     def _set_gov_buttons_enabled(self, enabled: bool, *, is_group: bool = True) -> None:
@@ -467,58 +504,87 @@ class GroupsMonitorView(QWidget):
                 if isinstance(aref, dict) and aref.get("name")
                 else ""
             )
-            if isinstance(sref, dict) and sref.get("name"):
-                sname = str(sref["name"])
-                if sname != mname:
-                    disp_cell = (
-                        f"{mname} → 会话: {sname} ({ag_name})"
-                        if ag_name
-                        else f"{mname} → 会话: {sname}"
-                    )
-                else:
-                    disp_cell = f"{mname} ({ag_name})" if ag_name else mname
-            elif m.get("session_deleted"):
-                disp_cell = f"{mname} [已删除会话]"
+            if m.get("session_deleted"):
+                disp_cell = "[已删除会话]"
             else:
-                disp_cell = mname
+                disp_cell = f"{mname} · {mref.get('id')}"
             if m.get("status") and m.get("status") != "active":
                 disp_cell = f"{disp_cell} [已退出]"
             cell_item = QTableWidgetItem(disp_cell)
             cell_item.setToolTip(
                 f"成员: {mname} ({mref.get('id')})\n"
                 f"主体: {m.get('principal')}\n"
-                f"真实会话: {(sref or {}).get('name') or ('已删除' if m.get('session_deleted') else '-')}\n"
+                f"当前协作者: {(sref or {}).get('name') or ('已删除' if m.get('session_deleted') else '-')}\n"
                 f"所属注册项: {ag_name or '-'}"
             )
             self._members_table.setItem(r, 0, cell_item)
+            role_str = str(m.get("role") or "")
             self._members_table.setItem(
-                r, 1, QTableWidgetItem(str(m.get("role") or ""))
+                r,
+                1,
+                make_status_item(role_str, "info" if role_str == "owner" else "muted"),
             )
+            can_speak = bool(m.get("can_speak"))
             self._members_table.setItem(
-                r, 2, QTableWidgetItem("允许" if m.get("can_speak") else "禁言")
+                r,
+                2,
+                make_status_item(
+                    "允许" if can_speak else "禁言",
+                    "ok" if can_speak else "danger",
+                ),
             )
             raw_nm = str(m.get("notification_mode") or "-")
             self._members_table.setItem(
-                r, 3, QTableWidgetItem(_mode_short.get(raw_nm, raw_nm))
+                r,
+                3,
+                make_table_item(
+                    _mode_short.get(raw_nm, raw_nm),
+                    tooltip=raw_nm,
+                    align=Qt.AlignmentFlag.AlignCenter,
+                ),
             )
             wm = f"{m.get('read_through_sequence', 0)}/{m.get('delivered_through_sequence', 0)}"
-            self._members_table.setItem(r, 4, QTableWidgetItem(wm))
+            self._members_table.setItem(
+                r,
+                4,
+                make_table_item(
+                    wm,
+                    tooltip=f"已读水位 / 已投递水位: {wm}",
+                    mono=True,
+                    align=Qt.AlignmentFlag.AlignCenter,
+                ),
+            )
 
         invs = list(detail.get("invitations") or [])
         self._inv_table.setRowCount(len(invs))
+        _inv_tones = {
+            "pending": "warn",
+            "accepted": "ok",
+            "declined": "danger",
+            "cancelled": "muted",
+            "expired": "muted",
+        }
         for r, inv in enumerate(invs):
+            target_name = str((inv.get("target_session") or {}).get("name") or "已删除")
             self._inv_table.setItem(
-                r, 0, QTableWidgetItem(str(inv.get("proposed_display_name") or ""))
+                r, 0, make_table_item(target_name, tooltip=target_name)
             )
+            inv_st = str(inv.get("status") or "")
             self._inv_table.setItem(
-                r, 1, QTableWidgetItem(str(inv.get("status") or ""))
+                r, 1, make_status_item(inv_st, _inv_tones.get(inv_st, "muted"))
             )
             raw_snm = str(inv.get("suggested_notification_mode") or "-")
             self._inv_table.setItem(
-                r, 2, QTableWidgetItem(_mode_short.get(raw_snm, raw_snm))
+                r,
+                2,
+                make_table_item(
+                    _mode_short.get(raw_snm, raw_snm),
+                    tooltip=raw_snm,
+                    align=Qt.AlignmentFlag.AlignCenter,
+                ),
             )
             note = str(inv.get("decision_reason") or inv.get("invite_message") or "-")
-            self._inv_table.setItem(r, 3, QTableWidgetItem(note))
+            self._inv_table.setItem(r, 3, make_table_item(note, tooltip=note))
 
         self._render_messages()
 
@@ -539,8 +605,8 @@ class GroupsMonitorView(QWidget):
             card = QFrame()
             card.setObjectName("CardPeer")
             cl = QVBoxLayout(card)
-            cl.setContentsMargins(10, 8, 10, 8)
-            cl.setSpacing(4)
+            cl.setContentsMargins(13, 10, 13, 10)
+            cl.setSpacing(6)
 
             sender = msg.get("sender") or {}
             sname = str(sender.get("name") or "unknown")
@@ -556,28 +622,41 @@ class GroupsMonitorView(QWidget):
             if isinstance(s_sess, dict) and s_sess.get("name"):
                 real_sname = str(s_sess["name"])
                 if real_sname != sname:
-                    identity_note = f"（真实会话: {real_sname} · {s_sess.get('id')}）"
+                    identity_note = f"（当前协作者: {real_sname} · {s_sess.get('id')}）"
             elif msg.get("sender_session_deleted"):
                 identity_note = f"（原会话已删除: {msg.get('sender_principal') or ''}）"
             sent_at = str(msg.get("sent_at") or "")
             mid = str(msg.get("message_id") or "")
-            hdr = plain_label(
-                f"{sname}{ag_tag}{identity_note} ({sid})  ·  {sent_at}  ·  {mid}",
-                object_name="Muted",
+            sender_lbl = plain_label(
+                f"{sname}{ag_tag}{identity_note}",
+                object_name="MessageSender",
                 word_wrap=True,
                 selectable=True,
             )
-            cl.addWidget(hdr)
+            cl.addWidget(sender_lbl)
+            meta_lbl = plain_label(
+                f"{sid}  ·  {sent_at}  ·  {mid}",
+                object_name="MessageMeta",
+                word_wrap=True,
+                selectable=True,
+            )
+            cl.addWidget(meta_lbl)
 
             reply = msg.get("reply_to")
             if isinstance(reply, dict):
                 rs = (reply.get("sender") or {}).get("name") or "历史消息"
-                cl.addWidget(
+                quote = QFrame()
+                quote.setObjectName("MessageReplyQuote")
+                ql = QVBoxLayout(quote)
+                ql.setContentsMargins(8, 4, 8, 4)
+                ql.addWidget(
                     plain_label(
                         f"↳ 回复 {rs} ({reply.get('message_id')})",
                         object_name="Muted",
+                        word_wrap=True,
                     )
                 )
+                cl.addWidget(quote)
 
             body = plain_label(
                 str(msg.get("content") or ""),
@@ -589,10 +668,12 @@ class GroupsMonitorView(QWidget):
             atts = list(msg.get("attachments") or [])
             if atts:
                 arow = QHBoxLayout()
+                arow.setSpacing(6)
                 for att in atts:
                     aid = str(att.get("attachment_id") or "")
                     fname = str(att.get("filename") or aid)
                     btn = QPushButton(f"附件: {fname}")
+                    btn.setProperty("variant", "subtle")
                     btn.clicked.connect(
                         lambda _c=False, m_id=mid, a_id=aid, fn=fname: (
                             self._save_attachment(m_id, a_id, fn)

@@ -11,7 +11,7 @@ import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any
 
 from multi_agent_mcp.domain.canonical import canonical_sha256, now_ms
@@ -43,6 +43,9 @@ from multi_agent_mcp.domain.model.delivery import (
     AgentStreamEvent,
     DeliveryGuarantee,
     DriverCapabilities,
+    ExecutionStatus,
+    NativeExecutionTarget,
+    NativeWorkspaceResolution,
     RuntimeExecutionOutcome,
     RuntimeInputSubmission,
     RuntimeSubmitAck,
@@ -63,6 +66,7 @@ from multi_agent_mcp.managed_runtime.acp_protocol import (
     flatten_config_option_choices,
     match_choice_value,
 )
+from multi_agent_mcp.managed_runtime.connected_input import require_native_idle
 
 logger = logging.getLogger("multi_agent_mcp.managed_runtime.antigravity_cli")
 
@@ -141,7 +145,7 @@ class _AntigravitySessionRuntime:
 
 
 class AntigravityCliDriver:
-    """Drives Antigravity CLI via ACP v1 (`agy acp --stdio`) with native-default launch, Ask + Approve, and dangling-ask isolation."""
+    """Drives Antigravity CLI via ACP v1 (`agy acp --stdio`) with native-default launch, Ask + Approve, and unanswered-prompt isolation."""
 
     def __init__(
         self,
@@ -239,6 +243,35 @@ class AntigravityCliDriver:
             }
         )
 
+    async def observe_execution(
+        self, *, agent: RegisteredAgent, targets: tuple[NativeExecutionTarget, ...]
+    ) -> dict[str, ExecutionStatus]:
+        transport, root = await self._resolve_data_dir(agent=agent)
+        ids = tuple(t.external_session_id for t in targets)
+        rows = await transport.native_execution_records(agent=agent, root=root, ids=ids)
+        return {sid: self._execution_status(rows.get(sid, {})) for sid in ids}
+
+    @staticmethod
+    def _execution_status(row: dict[str, object]) -> ExecutionStatus:
+        if row.get("killed") is not False:
+            return ExecutionStatus.UNKNOWN
+        if (
+            row.get("status") == "CASCADE_RUN_STATUS_IDLE"
+            and row.get("not_fully_idle") is False
+            and row.get("has_waiting_steps") is False
+        ):
+            return ExecutionStatus.IDLE
+        if (
+            row.get("status") == "CASCADE_RUN_STATUS_RUNNING"
+            and row.get("occupied") is True
+        ):
+            return (
+                ExecutionStatus.WAITING_INTERACTION
+                if row["has_waiting_steps"]
+                else ExecutionStatus.RUNNING
+            )
+        return ExecutionStatus.UNKNOWN
+
     def get_active_runtime_state(
         self, *, session_id: int
     ) -> ActiveRuntimeSnapshot | None:
@@ -258,7 +291,8 @@ class AntigravityCliDriver:
             runtime_instance_id=rt.runtime_instance_id,
             runtime_fingerprint=rt.runtime_fingerprint,
             external_session_id=rt.external_session_id or None,
-            in_flight_input_ids=in_flight,
+            turn_active=rt.prompt_task is not None and not rt.prompt_task.done(),
+            tracked_input_ids=in_flight,
             supports_mid_turn_now=False,  # ACP v1 rejects mid-turn prompt during turn/waits (-32603)
             last_activity_monotonic=max(
                 rt.last_activity_monotonic, rt.conn.last_activity_monotonic
@@ -812,6 +846,14 @@ class AntigravityCliDriver:
                         callbacks=existing.callbacks,
                     )
 
+                if submission.session.external_session_id:
+                    _, root = await self._resolve_data_dir(agent=submission.agent)
+                    await require_native_idle(
+                        transport,
+                        submission.agent,
+                        root,
+                        submission.session.external_session_id,
+                    )
                 rt_id = submission.runtime_instance_id or f"rt_{uuid.uuid4().hex[:20]}"
                 eph_dir: EphemeralWorkspaceDir | None = None
                 tunnel_handle: ManagedTunnelHandle | None = None
@@ -1069,7 +1111,7 @@ class AntigravityCliDriver:
                     "sessionId": rt.external_session_id,
                 },
                 stage="acp_session_prompt",
-                timeout=None,  # Orchestrator enforces execution + human-blocking budgets
+                timeout=None,  # Turn duration is owned by the native session.
                 post_dispatch=True,
             )
         except asyncio.CancelledError:
@@ -1203,7 +1245,7 @@ class AntigravityCliDriver:
             rt.in_flight_input_id = None
         rt.last_activity_monotonic = time.monotonic()
 
-        # Dangling-ask guard: if end_turn returned while ask_question stayed pending without elicitation/create,
+        # Anomaly guard: if end_turn returned while ask_question stayed pending without elicitation/create,
         # tear down the tainted warm process so the next message cold-reloads cleanly instead of answering the question!
         if dangling_ask:
             async with self._get_session_lock(rt.session_id):
@@ -1332,36 +1374,46 @@ class AntigravityCliDriver:
             return transport, posixpath.join(home_dir, ".gemini", "antigravity-cli")
         return transport, str(Path(home_dir) / ".gemini" / "antigravity-cli")
 
-    async def list_conversations(
-        self,
-        *,
-        agent: RegisteredAgent,
-        workspace_root: str | None = None,
+    async def _native_records(
+        self, agent: RegisteredAgent, external_session_id: str | None
     ) -> tuple[AgentConversationSummary, ...]:
-        _ = workspace_root
-        transport, data_dir = await self._resolve_data_dir(agent=agent)
-        is_posix = agent.transport_kind is TransportKind.SSH_PROCESS
-        conv_dir = (
-            posixpath.join(data_dir, "conversations")
-            if is_posix
-            else str(Path(data_dir) / "conversations")
+        transport, root = await self._resolve_data_dir(agent=agent)
+        records = await transport.native_workspace_records(
+            agent=agent, root=root, external_session_id=external_session_id
         )
-        files = await transport.list_files(
-            agent=agent, directory=conv_dir, suffix=".db"
-        )
-        summaries: list[AgentConversationSummary] = []
-        for path_str, mtime_ms in files:
-            sid = PurePosixPath(path_str).stem if is_posix else Path(path_str).stem
+        summaries = []
+        for row in records:
+            paths = list(row["declared"])
+            if row["live"]:
+                paths.append(row["live"])
+            # Dynamic workspaces can contain additional directories. They never override an identified root.
+            if not paths:
+                paths.extend(row["dynamic"])
             summaries.append(
                 AgentConversationSummary(
-                    external_session_id=sid,
-                    title=sid,
-                    updated_at_ms=mtime_ms,
-                    workspace_root=None,
-                    workspace_root_source="unknown",
+                    external_session_id=row["id"],
+                    title=(row["title"] or row["id"])[:128],
+                    updated_at_ms=row["updated_at_ms"],
+                    workspace=NativeWorkspaceResolution.from_paths(agent, paths),
                 )
             )
-        return tuple(summaries)
+        return tuple(sorted(summaries, key=lambda r: r.updated_at_ms, reverse=True))
+
+    async def list_conversations(
+        self, *, agent: RegisteredAgent, workspace_root: str | None = None
+    ) -> tuple[AgentConversationSummary, ...]:
+        items = await self._native_records(agent, None)
+        return tuple(
+            item
+            for item in items
+            if item.workspace.matches_filter(agent, workspace_root)
+        )
+
+    async def resolve_conversation_workspace(
+        self, *, agent: RegisteredAgent, external_session_id: str
+    ) -> AgentConversationSummary:
+        records = await self._native_records(agent, external_session_id)
+        return AgentConversationSummary.exact(agent, external_session_id, records)
 
     async def read_private_history(
         self,

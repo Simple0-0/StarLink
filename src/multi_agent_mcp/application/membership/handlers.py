@@ -9,12 +9,12 @@ from multi_agent_mcp.application.common.caller import CallerContext
 from multi_agent_mcp.application.common.entity_qualifier import (
     ChatEventAppender,
     EntityQualifier,
+    current_member_name,
 )
 from multi_agent_mcp.application.common.idempotency import IdempotencyExecutor
 from multi_agent_mcp.domain.canonical import (
     format_entity_id,
     parse_entity_id,
-    require_member_display_name,
 )
 from multi_agent_mcp.domain.errors import ValidationError
 from multi_agent_mcp.domain.model.chat import (
@@ -88,7 +88,7 @@ def transfer_group_ownership_in_tx(
 
 
 class UpdateSelfMemberHandler:
-    """`chat_manage(action='update_my_settings')`: caller's own notification_mode and/or display_name."""
+    """`chat_manage(action='update_my_settings')`: caller's own notification mode."""
 
     def __init__(
         self,
@@ -107,32 +107,14 @@ class UpdateSelfMemberHandler:
         caller: CallerContext,
         operation_id: str,
         chat_ref: NamedEntityRef,
-        notification_mode: str | None = None,
-        display_name: str | None = None,
+        notification_mode: str,
     ) -> dict[str, Any]:
         caller.require_tool("chat_manage:update_my_settings")
-        if notification_mode is None and display_name is None:
-            raise ValidationError(
-                "Provide at least one of `notification_mode` or `display_name`."
-            )
-        notif_enum = (
-            NotificationMode(notification_mode)
-            if notification_mode is not None
-            else None
-        )
+        if not notification_mode:
+            raise ValidationError("notification_mode is required.")
+        notif_enum = NotificationMode(notification_mode)
         parse_entity_id(chat_ref.id, entity_kind="chat")
-        disp_clean = (
-            require_member_display_name(
-                display_name, field_name="display_name", max_length=128
-            )
-            if display_name is not None
-            else None
-        )
-        fp_payload = {
-            "chat": chat_ref.to_dict(),
-            "display_name": disp_clean,
-            "notification_mode": notif_enum.value if notif_enum else None,
-        }
+        fp_payload = {"chat": chat_ref.to_dict(), "notification_mode": notif_enum.value}
 
         def _exec(uow: UnitOfWork, t_now: int) -> dict[str, Any]:
             q = self._qualifier.qualify_chat_member_caller(
@@ -140,17 +122,8 @@ class UpdateSelfMemberHandler:
             )
             self._guard.require_can_update_self(chat=q.chat, actor=q.member)
 
-            updated_member = q.member
-            if disp_clean is not None and disp_clean != q.member.display_name:
-                updated_member = dataclasses.replace(
-                    q.member,
-                    display_name=disp_clean,
-                    version=q.member.version + 1,
-                )
-                uow.members.update(updated_member, expected_version=q.member.version)
-
             updated_state = q.delivery_state
-            if notif_enum is not None and updated_state is not None:
+            if updated_state is not None:
                 updated_state = dataclasses.replace(
                     updated_state,
                     notification_mode=notif_enum,
@@ -167,11 +140,10 @@ class UpdateSelfMemberHandler:
                 chat=q.chat,
                 event_type="member_self_updated",
                 actor_key=caller.actor_key,
-                actor_member_id=updated_member.member_id,
+                actor_member_id=q.member.member_id,
                 payload={
-                    "display_name": updated_member.display_name,
                     "member_id": format_entity_id(
-                        updated_member.member_id, entity_kind="member"
+                        q.member.member_id, entity_kind="member"
                     ),
                     "notification_mode": (
                         updated_state.notification_mode.value if updated_state else None
@@ -184,8 +156,8 @@ class UpdateSelfMemberHandler:
                     updated_chat.title, updated_chat.chat_id, entity_kind="chat"
                 ).to_dict(),
                 "member": NamedEntityRef.of(
-                    updated_member.display_name,
-                    updated_member.member_id,
+                    current_member_name(uow, q.member),
+                    q.member.member_id,
                     entity_kind="member",
                 ).to_dict(),
                 "notification_mode": (
@@ -298,7 +270,6 @@ class LeaveChatHandler:
                     actor_key=caller.actor_key,
                     actor_member_id=q.member.member_id,
                     payload={
-                        "display_name": q.member.display_name,
                         "member_id": format_entity_id(
                             q.member.member_id, entity_kind="member"
                         ),
@@ -330,7 +301,9 @@ class LeaveChatHandler:
                 ).to_dict(),
                 "chat_status": updated_chat.status.value,
                 "left_member": NamedEntityRef.of(
-                    q.member.display_name, q.member.member_id, entity_kind="member"
+                    current_member_name(uow, q.member),
+                    q.member.member_id,
+                    entity_kind="member",
                 ).to_dict(),
             }
 
@@ -417,17 +390,14 @@ class UpdateMemberHandler:
                     event_type="owner_transferred",
                     t_now=t_now,
                 )
+                ref = member_ref.to_dict()
                 return {
                     "can_speak": promoted.can_speak,
                     "chat": NamedEntityRef.of(
                         updated_chat.title, updated_chat.chat_id, entity_kind="chat"
                     ).to_dict(),
-                    "member": NamedEntityRef.of(
-                        promoted.display_name, promoted.member_id, entity_kind="member"
-                    ).to_dict(),
-                    "new_owner": NamedEntityRef.of(
-                        promoted.display_name, promoted.member_id, entity_kind="member"
-                    ).to_dict(),
+                    "member": ref,
+                    "new_owner": ref,
                     "role": MemberRole.OWNER.value,
                 }
 
@@ -459,7 +429,9 @@ class UpdateMemberHandler:
                     updated_chat.title, updated_chat.chat_id, entity_kind="chat"
                 ).to_dict(),
                 "member": NamedEntityRef.of(
-                    target.display_name, target.member_id, entity_kind="member"
+                    current_member_name(uow, target),
+                    target.member_id,
+                    entity_kind="member",
                 ).to_dict(),
                 "role": target.role.value,
             }
@@ -551,7 +523,6 @@ class RemoveMemberHandler:
                 actor_key=caller.actor_key,
                 actor_member_id=q.member.member_id,
                 payload={
-                    "display_name": target.display_name,
                     "member_id": format_entity_id(
                         target.member_id, entity_kind="member"
                     ),
@@ -563,7 +534,9 @@ class RemoveMemberHandler:
                     updated_chat.title, updated_chat.chat_id, entity_kind="chat"
                 ).to_dict(),
                 "removed_member": NamedEntityRef.of(
-                    target.display_name, target.member_id, entity_kind="member"
+                    current_member_name(uow, target),
+                    target.member_id,
+                    entity_kind="member",
                 ).to_dict(),
             }
 

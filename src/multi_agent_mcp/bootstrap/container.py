@@ -27,6 +27,7 @@ from multi_agent_mcp.application.discovery.handlers import (
     ListChatsHandler,
     ListDiscoverableSessionsHandler,
 )
+from multi_agent_mcp.application.execution_status import ExecutionStatusService
 from multi_agent_mcp.application.invitation.handlers import (
     CancelInvitationHandler,
     ListInvitationsHandler,
@@ -93,6 +94,7 @@ from multi_agent_mcp.application.registry.lease_stream_registry import (
     LeaseWaiterHub,
 )
 from multi_agent_mcp.application.registry.model_catalog import ModelCatalogHandler
+from multi_agent_mcp.application.registry.native_import import ImportConversationHandler
 from multi_agent_mcp.application.registry.operator_handlers import (
     CreateOperatorHandler,
     ListOperatorsHandler,
@@ -268,6 +270,15 @@ class ApplicationContainer:
             tx=self.tx,
             secret_references=settings.secret_references,
         )
+        self.import_conversation = ImportConversationHandler(
+            tx=self.tx,
+            idempotency=self.idempotency,
+            qualifier=self.qualifier,
+            policy=self.policy,
+            inspect=self.inspect_agent_runtime,
+            probe=self.probe_agent_runtime,
+            sessions=self.create_session,
+        )
         self.probe_session_workspace = ProbeSessionWorkspaceHandler(
             tx=self.tx,
             policy=self.policy,
@@ -295,6 +306,7 @@ class ApplicationContainer:
             tx=self.tx,
             policy=self.policy,
             probe=self.probe_agent_runtime,
+            native_import=self.import_conversation,
         )
         self.approve_request = ApproveRequestHandler(
             tx=self.tx,
@@ -303,6 +315,7 @@ class ApplicationContainer:
             register_agent=self.register_agent,
             update_agent=self.update_agent,
             instantiation=self.instantiation,
+            native_import=self.import_conversation,
         )
         self.reject_request = RejectRequestHandler(
             tx=self.tx,
@@ -315,7 +328,24 @@ class ApplicationContainer:
         )
 
         # Discovery & Control-Plane Read-Only Audit Handlers
-        self.list_sessions = ListDiscoverableSessionsHandler(tx=self.tx)
+        # In-memory native runtime interaction service (Ask & Approve; zero DB schema change)
+        self.runtime_interactions = RuntimeInteractionService(
+            tx=self.tx,
+            policy=self.policy,
+            local_console_enabled=settings.local_console_secret is not None,
+        )
+
+        self.execution_status = ExecutionStatusService(
+            tx=self.tx,
+            drivers=self.driver_registry,
+            interactions=self.runtime_interactions,
+            connection=lambda sid: (
+                self.delivery_orchestrator.native_connection_for(sid)
+                if self.delivery_orchestrator
+                else None
+            ),
+        )
+        self.list_sessions = ListDiscoverableSessionsHandler(self.execution_status)
         self.list_chats = ListChatsHandler(tx=self.tx)
         self.get_chat_detail = GetChatDetailHandler(
             tx=self.tx,
@@ -423,13 +453,6 @@ class ApplicationContainer:
             guard=self.permission_guard,
             visibility=self.visibility_policy,
             blobs=self.blobs,
-        )
-
-        # In-memory native runtime interaction service (Ask & Approve; zero DB schema change)
-        self.runtime_interactions = RuntimeInteractionService(
-            tx=self.tx,
-            policy=self.policy,
-            local_console_enabled=settings.local_console_secret is not None,
         )
 
         # Optional pluggable delivery orchestrator & UI signal broker
@@ -588,6 +611,7 @@ class ApplicationContainer:
 
     async def aclose(self) -> None:
         self.begin_shutdown(reason="server_shutdown")
+        await self.execution_status.aclose()
         await self.runtime_interactions.shutdown()
         if self.delivery_orchestrator is not None:
             await self.delivery_orchestrator.aclose()

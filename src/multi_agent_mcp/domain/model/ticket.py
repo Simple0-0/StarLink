@@ -15,14 +15,14 @@ from multi_agent_mcp.domain.errors import ValidationError
 from multi_agent_mcp.domain.model.common import Principal
 
 # ---------------------------------------------------------------------------
-# Authoritative uniform MCP collaboration tool catalog (8 tools, 28 actions)
+# Authoritative uniform MCP collaboration tool catalog (8 tools, 29 actions)
 # ---------------------------------------------------------------------------
 
 MCP_TOOL_ACTIONS: dict[str, tuple[str, ...]] = {
     "collab_query": (
         "self",
-        "peers",
         "agents",
+        "environments",
         "models",
         "chats",
         "chat_detail",
@@ -30,7 +30,7 @@ MCP_TOOL_ACTIONS: dict[str, tuple[str, ...]] = {
         "requests",
     ),
     "agent_instantiate": (),
-    "agent_request": ("register", "add_workspace", "cancel"),
+    "agent_request": ("register", "add_workspace", "import_conversation", "cancel"),
     "self_profile": (),
     "message_read": ("history", "message", "attachment"),
     "message_send": (),
@@ -55,8 +55,8 @@ COLLAB_CAPABILITIES: frozenset[str] = frozenset(
     for tool, actions in MCP_TOOL_ACTIONS.items()
     for a in (actions if actions else ("",))
 )
-assert len(COLLAB_CAPABILITIES) == 28, (
-    f"Expected exactly 28 MCP collaboration capabilities, got {len(COLLAB_CAPABILITIES)}"
+assert len(COLLAB_CAPABILITIES) == 29, (
+    f"Expected exactly 29 MCP collaboration capabilities, got {len(COLLAB_CAPABILITIES)}"
 )
 
 
@@ -126,7 +126,7 @@ class AccessTicket:
 
         if self.issued_by_actor is not None:
             require_identity(
-                self.issued_by_actor, field_name="issued_by_actor", max_length=128
+                self.issued_by_actor, field_name="issued_by_actor", max_length=129
             )
         if self.expires_at_ms is not None:
             require_positive_int(self.expires_at_ms, field_name="expires_at_ms")
@@ -222,13 +222,13 @@ class AgentEnrollmentToken:
         if (
             not isinstance(self.label, str)
             or not self.label.strip()
-            or len(self.label) > 128
+            or len(self.label) > 129
             or "\n" in self.label
             or "\r" in self.label
             or "\x00" in self.label
         ):
             raise ValidationError(
-                "enrollment.label must be a single-line non-empty string <= 128 chars."
+                "enrollment.label must be a single-line non-empty string <= 129 chars."
             )
         if not isinstance(self.status, EnrollmentTokenStatus):
             raise ValidationError("enrollment.status must be an EnrollmentTokenStatus.")
@@ -244,7 +244,7 @@ class AgentEnrollmentToken:
         ):
             raise ValidationError("ticket_ttl_seconds must be between 60 and 43200.")
         require_identity(
-            self.issued_by_actor, field_name="issued_by_actor", max_length=128
+            self.issued_by_actor, field_name="issued_by_actor", max_length=129
         )
         if self.expires_at_ms is not None:
             require_positive_int(self.expires_at_ms, field_name="expires_at_ms")

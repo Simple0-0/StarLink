@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 from multi_agent_mcp.domain.canonical import parse_entity_id
-from multi_agent_mcp.domain.errors import NameIdMismatchError
-from multi_agent_mcp.domain.model.chat import ChatMember
+from multi_agent_mcp.domain.errors import (
+    DomainError,
+    DomainErrorCode,
+    NameIdMismatchError,
+)
 from multi_agent_mcp.domain.model.common import NamedEntityRef
 
 _FENCED_CODE_RE = re.compile(
@@ -16,7 +20,7 @@ _FENCED_CODE_RE = re.compile(
 )
 _INLINE_CODE_RE = re.compile(r"(`+)([^`]|(?<!`)\1)*?\1")
 _ESCAPED_AT_RE = re.compile(r"\\@")
-_EXPLICIT_MENTION_RE = re.compile(r"@\[([^\]\r\n]{1,128})\]\((mbr_[1-9][0-9]{0,18})\)")
+_EXPLICIT_MENTION_RE = re.compile(r"@\[([^\r\n]{1,128}?)\]\((mbr_[1-9][0-9]{0,18})\)")
 _BROADCAST_RE = re.compile(
     r"@(all|everyone|所有人|全体成员)",
     re.IGNORECASE,
@@ -72,24 +76,10 @@ def _mask_non_mention_regions(text: str) -> list[str]:
 def parse_inline_mentions(
     text: str,
     *,
-    active_members: tuple[ChatMember, ...],
+    member_names: Mapping[int, str],
 ) -> ParsedMentions:
-    """Parse explicit `@[name](member_id)`, `@all`/`@所有人`, and bare `@display_name` against active chat members.
-
-    Invariants:
-    - Never mutates caller's original `text`.
-    - Skips fenced code blocks, inline code spans, and `\\@` escapes.
-    - Explicit `@[name](member_id)`:
-        - Only checks `active_members` of THIS chat (never leaks existence across chats).
-        - If `member_id` is an active member of this chat, requires `name == member.display_name`
-          (raises `NameIdMismatchError` otherwise to prevent spoofed identity vs notification target).
-        - If `member_id` is not an active member of this chat, treats as plain text.
-    - Broadcast `@all`/`@everyone`/`@所有人`/`@全体成员`: sets `mention_all=True` (authorization enforced by ChatPermissionGuard).
-    - Bare `@display_name`: longest-match descending with prefix/suffix boundary checks.
-    """
+    """Use only active identities of this chat, resolved in the message transaction."""
     scan_chars = _mask_non_mention_regions(text)
-    members_by_id: dict[int, ChatMember] = {m.member_id: m for m in active_members}
-
     resolved: list[NamedEntityRef] = []
     seen_ids: set[int] = set()
 
@@ -102,22 +92,22 @@ def parse_inline_mentions(
         raw_name = match.group(1)
         raw_id_str = match.group(2)
         target_id = parse_entity_id(raw_id_str, entity_kind="member")
-        target_member = members_by_id.get(target_id)
-        if target_member is None:
+        target_name = member_names.get(target_id)
+        if target_name is None:
             # Unknown, left, or cross-chat member_id -> plain text (zero cross-chat oracle!)
             _blank_span(scan_chars, start, end)
             continue
-        if raw_name != target_member.display_name:
+        if raw_name != target_name:
             raise NameIdMismatchError(
                 f"Mention name '{raw_name}' does not match active member id '{raw_id_str}' "
-                f"(authoritative name: '{target_member.display_name}')."
+                f"(authoritative name: '{target_name}')."
             )
         if target_id not in seen_ids:
             seen_ids.add(target_id)
             resolved.append(
                 NamedEntityRef.of(
-                    target_member.display_name,
-                    target_member.member_id,
+                    target_name,
+                    target_id,
                     entity_kind="member",
                 )
             )
@@ -136,31 +126,34 @@ def parse_inline_mentions(
         mention_all = True
         _blank_span(scan_chars, start, end)
 
-    # Pass 3: Bare `@display_name` fallback sorted by descending display_name length (longest-match first)
-    ordered_members = sorted(
-        active_members, key=lambda m: len(m.display_name), reverse=True
-    )
-    for member in ordered_members:
-        needle = f"@{member.display_name}"
+    # Resolve longest names first. An ambiguous bare name must never notify an arbitrary peer.
+    by_name: dict[str, list[int]] = {}
+    for member_id, name in member_names.items():
+        by_name.setdefault(name, []).append(member_id)
+    for name in sorted(by_name, key=len, reverse=True):
+        needle = f"@{name}"
         scan_str = "".join(scan_chars)
-        search_from = 0
-        while True:
-            pos = scan_str.find(needle, search_from)
-            if pos < 0:
-                break
-            end = pos + len(needle)
-            if _has_valid_prefix(scan_str, pos) and _has_valid_suffix(scan_str, end):
-                if member.member_id not in seen_ids:
-                    seen_ids.add(member.member_id)
-                    resolved.append(
-                        NamedEntityRef.of(
-                            member.display_name,
-                            member.member_id,
-                            entity_kind="member",
-                        )
-                    )
-                _blank_span(scan_chars, pos, end)
-                scan_str = "".join(scan_chars)
-            search_from = end
-
+        start = 0
+        while (pos := scan_str.find(needle, start)) >= 0:
+            start = pos + len(needle)
+            if not (
+                _has_valid_prefix(scan_str, pos) and _has_valid_suffix(scan_str, start)
+            ):
+                continue
+            ids = by_name[name]
+            if len(ids) > 1:
+                raise DomainError(
+                    DomainErrorCode.AMBIGUOUS_MENTION,
+                    f"Multiple members named '{name}'. Use @[name](mbr_...) with the exact member ID from collab_query(chat_detail).",
+                    details={
+                        "candidates": [
+                            NamedEntityRef.of(name, i, entity_kind="member").to_dict()
+                            for i in ids
+                        ]
+                    },
+                )
+            if ids[0] not in seen_ids:
+                resolved.append(NamedEntityRef.of(name, ids[0], entity_kind="member"))
+                seen_ids.add(ids[0])
+            _blank_span(scan_chars, pos, start)
     return ParsedMentions(mentions=tuple(resolved), mention_all=mention_all)

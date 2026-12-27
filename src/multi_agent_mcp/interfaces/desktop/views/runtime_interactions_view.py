@@ -13,7 +13,6 @@ from PySide6.QtWidgets import (
     QFrame,
     QGroupBox,
     QHBoxLayout,
-    QHeaderView,
     QLineEdit,
     QMessageBox,
     QPlainTextEdit,
@@ -22,7 +21,6 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSplitter,
     QTableWidget,
-    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -35,7 +33,14 @@ from multi_agent_mcp.interfaces.desktop.sse_worker import (
     AsyncTaskDispatcher,
     format_client_error,
 )
-from multi_agent_mcp.interfaces.desktop.theme import plain_label, style_table
+from multi_agent_mcp.interfaces.desktop.theme import (
+    apply_mono_style,
+    configure_table_columns,
+    make_status_item,
+    make_table_item,
+    plain_label,
+    style_table,
+)
 
 _KIND_LABELS: dict[str, str] = {
     "permission": "待授权 (Approve)",
@@ -79,10 +84,11 @@ class RuntimeInteractionsView(QWidget):
         self._list_seq: int = 0
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(14, 14, 14, 14)
+        root.setContentsMargins(16, 16, 16, 16)
         root.setSpacing(10)
 
         top = QHBoxLayout()
+        top.setSpacing(8)
         top.addWidget(
             plain_label("运行交互（原生授权与提问）", object_name="PageTitle")
         )
@@ -110,22 +116,28 @@ class RuntimeInteractionsView(QWidget):
         )
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setChildrenCollapsible(False)
 
         # Left pane: pending summaries (zero raw command/question content)
         left_w = QWidget()
+        left_w.setMinimumWidth(300)
         left_lay = QVBoxLayout(left_w)
-        left_lay.setContentsMargins(0, 0, 0, 0)
+        left_lay.setContentsMargins(0, 0, 8, 0)
         self._table = QTableWidget(0, 6)
         self._table.setHorizontalHeaderLabels(
             ["类型", "会话", "软件 / 主机", "状态", "剩余时间", "交互 ID"]
         )
         style_table(self._table)
-        for col in range(5):
-            self._table.horizontalHeader().setSectionResizeMode(
-                col, QHeaderView.ResizeMode.ResizeToContents
-            )
-        self._table.horizontalHeader().setSectionResizeMode(
-            5, QHeaderView.ResizeMode.Stretch
+        configure_table_columns(
+            self._table,
+            [
+                ("contents", None),
+                ("interactive", 132),
+                ("interactive", 118),
+                ("contents", None),
+                ("contents", None),
+                ("stretch", None),
+            ],
         )
         self._table.currentCellChanged.connect(self._on_row_changed)
         left_lay.addWidget(self._table, 1)
@@ -133,13 +145,15 @@ class RuntimeInteractionsView(QWidget):
 
         # Right pane: frozen typed detail & explicit human decision controls
         self._detail_scroll = QScrollArea()
+        self._detail_scroll.setMinimumWidth(360)
         self._detail_scroll.setWidgetResizable(True)
         self._detail_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self._reset_detail_pane("请在左侧选择一条待处理的原生请求。")
         splitter.addWidget(self._detail_scroll)
 
-        splitter.setStretchFactor(0, 4)
+        splitter.setStretchFactor(0, 5)
         splitter.setStretchFactor(1, 6)
+        splitter.setSizes([460, 560])
         root.addWidget(splitter, 1)
 
     def clear_state(self) -> None:
@@ -184,25 +198,37 @@ class RuntimeInteractionsView(QWidget):
                 iid = str(it.get("interaction_id") or "")
                 if iid == prev_sel:
                     restore_row = r
-                kind_str = _KIND_LABELS.get(
-                    str(it.get("kind") or ""), str(it.get("kind") or "")
-                )
+                kind_raw = str(it.get("kind") or "")
+                kind_str = _KIND_LABELS.get(kind_raw, kind_raw)
                 rem_sec = max(0, int(it.get("remaining_ms", 0)) // 1000)
                 rem_str = f"{rem_sec // 60}m {rem_sec % 60}s"
-                self._table.setItem(r, 0, QTableWidgetItem(kind_str))
                 self._table.setItem(
-                    r, 1, QTableWidgetItem(str(it.get("session_name") or ""))
+                    r,
+                    0,
+                    make_status_item(
+                        kind_str, "warn" if kind_raw == "permission" else "info"
+                    ),
+                )
+                sess_name = str(it.get("session_name") or "")
+                self._table.setItem(r, 1, make_table_item(sess_name, tooltip=sess_name))
+                host_txt = f"{it.get('driver_kind') or '-'} · {it.get('host_label') or 'local'}"
+                self._table.setItem(r, 2, make_table_item(host_txt, tooltip=host_txt))
+                st_val = str(it.get("status") or "")
+                self._table.setItem(
+                    r,
+                    3,
+                    make_status_item(
+                        st_val, "warn" if st_val == "pending" else "muted"
+                    ),
                 )
                 self._table.setItem(
                     r,
-                    2,
-                    QTableWidgetItem(
-                        f"{it.get('driver_kind') or '-'} · {it.get('host_label') or 'local'}"
+                    4,
+                    make_table_item(
+                        rem_str, mono=True, align=Qt.AlignmentFlag.AlignCenter
                     ),
                 )
-                self._table.setItem(r, 3, QTableWidgetItem(str(it.get("status") or "")))
-                self._table.setItem(r, 4, QTableWidgetItem(rem_str))
-                self._table.setItem(r, 5, QTableWidgetItem(iid))
+                self._table.setItem(r, 5, make_table_item(iid, tooltip=iid, mono=True))
             selected = restore_row if restore_row >= 0 else 0
             if self._items:
                 self._table.setCurrentCell(selected, 0)
@@ -330,7 +356,7 @@ class _InteractionCard(QWidget):
         self._scope_combo: QComboBox | None = None
         self._question_controls: list[dict[str, Any]] = []
         self._detail_layout = QVBoxLayout(self)
-        self._detail_layout.setContentsMargins(8, 0, 8, 8)
+        self._detail_layout.setContentsMargins(10, 0, 6, 10)
         self._detail_layout.setSpacing(10)
         self._render_detail(detail)
 
@@ -428,7 +454,8 @@ class _InteractionCard(QWidget):
             )
         target_box = QPlainTextEdit()
         target_box.setReadOnly(True)
-        target_box.setMaximumHeight(160)
+        apply_mono_style(target_box, read_only=True)
+        target_box.setMaximumHeight(150)
         target_lines = [str(perm.get("target") or "")]
         for td in perm.get("target_details") or ():
             target_lines.append(str(td))

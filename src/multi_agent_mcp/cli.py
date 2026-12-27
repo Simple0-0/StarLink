@@ -285,7 +285,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_bridge.add_argument("--conversation-id", default=None)
     p_bridge.add_argument("--conversation-id-env", default=None)
     p_bridge.add_argument("--identity-key", default=None)
-    p_bridge.add_argument("--session-name", default=None)
+    p_bridge.add_argument(
+        "--session-name",
+        default=None,
+        help="Explicit initial name. If omitted, a new conversation first calls self_profile with name.",
+    )
+    p_bridge.add_argument("--role-description", default="")
+    p_bridge.add_argument(
+        "--initial-prompt-file",
+        type=Path,
+        help="Private UTF-8 introduction for new identities only",
+    )
     p_bridge.add_argument(
         "--workspace-root",
         default=None,
@@ -462,6 +472,10 @@ def run_cli(argv: list[str] | None = None) -> dict[str, Any] | None:
             conversation_id_env=args.conversation_id_env,
             identity_key=args.identity_key,
             session_name=args.session_name,
+            role_description=args.role_description,
+            initial_prompt=args.initial_prompt_file.read_text(encoding="utf-8")
+            if args.initial_prompt_file
+            else "",
             workspace_root=args.workspace_root,
             model=args.model,
             state_dir=Path(args.state_dir) if args.state_dir else None,

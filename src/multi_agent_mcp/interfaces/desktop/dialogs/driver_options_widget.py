@@ -1,14 +1,14 @@
-"""Reusable driver-aware SessionRuntimeConfig & Model editor widget (native-default first, zero forced overrides)."""
+"""Session model and runtime options for managed drivers."""
 
 from __future__ import annotations
 
 from typing import Any
 
+from PySide6.QtCore import QSignalBlocker, Qt
 from PySide6.QtWidgets import (
     QComboBox,
     QFormLayout,
     QLineEdit,
-    QPlainTextEdit,
     QSizePolicy,
     QStackedWidget,
     QVBoxLayout,
@@ -16,11 +16,15 @@ from PySide6.QtWidgets import (
 )
 
 from multi_agent_mcp.domain.model.agent import (
-    DANGEROUS_PERMISSION_MODES,
     DRIVER_ALL_PERMISSION_MODES,
     AgentDriverKind,
+    ModelEntry,
 )
-from multi_agent_mcp.interfaces.desktop.theme import plain_label
+from multi_agent_mcp.interfaces.desktop.dialogs.model_choices import (
+    ModelChoice,
+    model_choices,
+)
+from multi_agent_mcp.interfaces.desktop.theme import apply_mono_style, plain_label
 
 PERMISSION_MODE_LABELS: dict[str, str] = {
     "default": "default — 默认权限模式",
@@ -49,10 +53,6 @@ ANTIGRAVITY_SANDBOX_OPTIONS: tuple[tuple[str, Any], ...] = (
     ("（跟随原生默认配置）", None),
     ("显式开启终端沙箱 (--sandbox)", True),
 )
-
-
-def is_dangerous_permission_mode(mode: str) -> bool:
-    return mode in DANGEROUS_PERMISSION_MODES
 
 
 def format_session_runtime_summary(
@@ -106,12 +106,12 @@ def format_session_runtime_summary(
 
 
 class SessionRuntimeConfigEditorWidget(QWidget):
-    """Self-contained session model & runtime_config editor preserving `None = follow native default`."""
+    """Session model and runtime configuration editor preserving `None = follow native default`."""
 
     def __init__(self, *, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._driver_kind: str = "claude_code"
-        self._catalog_models: dict[str, dict[str, Any]] = {}
+        self._choices: dict[str, ModelChoice] = {}
         self._allowed_modes: list[str] = []
         self._permission_mode_required: bool = False
 
@@ -126,26 +126,28 @@ class SessionRuntimeConfigEditorWidget(QWidget):
         top_form.setContentsMargins(0, 0, 0, 0)
         top_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
 
-        self._model_combo = QComboBox()
-        self._model_combo.setEditable(True)
-        self._model_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
-        self._model_combo.setSizeAdjustPolicy(
-            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
-        )
-        self._model_combo.setMinimumContentsLength(18)
-        self._model_combo.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
-        )
-        self._model_combo.currentTextChanged.connect(self._refresh_effort_choices)
-        top_form.addRow("模型 (model)", self._model_combo)
+        self._model_combo = self._make_combo()
+        self._model_combo.setMaxVisibleItems(12)
+        self._model_id = QLineEdit()
+        apply_mono_style(self._model_id)
+        self._model_id.setPlaceholderText("填写原生模型 ID")
+        self._model_id.hide()
+        models = QVBoxLayout()
+        models.addWidget(self._model_combo)
+        models.addWidget(self._model_id)
+        top_form.addRow("模型 (model)", models)
 
-        self._effort_combo = QComboBox()
-        self._effort_combo.setEditable(True)
-        self._effort_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
-        self._effort_combo.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
-        )
-        top_form.addRow("推理强度 (effort)", self._effort_combo)
+        self._effort_combo = self._make_combo()
+        self._effort_id = QLineEdit()
+        apply_mono_style(self._effort_id)
+        self._effort_id.setPlaceholderText("填写原生驱动支持的推理强度")
+        self._effort_id.hide()
+        efforts = QVBoxLayout()
+        efforts.addWidget(self._effort_combo)
+        efforts.addWidget(self._effort_id)
+        top_form.addRow("推理强度 (effort)", efforts)
+        self._model_combo.currentIndexChanged.connect(self._model_selected)
+        self._effort_combo.currentIndexChanged.connect(self._effort_selected)
         lay.addLayout(top_form)
 
         # Driver-specific stacked panel: 0=claude_code, 1=antigravity_cli, 2=codex, 3=opencode
@@ -158,12 +160,6 @@ class SessionRuntimeConfigEditorWidget(QWidget):
         cf.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
         self._claude_perm = self._make_combo()
         cf.addRow("权限模式", self._claude_perm)
-        self._claude_prompt = QPlainTextEdit()
-        self._claude_prompt.setMaximumHeight(56)
-        self._claude_prompt.setPlaceholderText(
-            "可选：追加到 CLI 系统提示词（--append-system-prompt）"
-        )
-        cf.addRow("附加系统提示", self._claude_prompt)
         self._stack.addWidget(p_claude)
 
         # Page 1: Antigravity CLI
@@ -221,42 +217,30 @@ class SessionRuntimeConfigEditorWidget(QWidget):
         self._driver_kind = dk
         self._permission_mode_required = bool(agent.get("permission_mode_required"))
         catalog = agent.get("model_catalog") or {}
-        raw_models = list(catalog.get("models") or [])
-        self._catalog_models = {
-            str(m.get("model_id") or ""): m for m in raw_models if m.get("model_id")
-        }
-        status = str(catalog.get("status") or "unknown")
-        comp = str(catalog.get("completeness") or "unknown")
-        default_model = agent.get("default_model")
-
-        cur_model = self.current_model()
-        self._model_combo.blockSignals(True)
-        self._model_combo.clear()
-        self._model_combo.addItem("（请选择或输入模型 ID）", "")
-        if default_model and str(default_model) not in self._catalog_models:
-            self._model_combo.addItem(
-                f"{default_model}（推荐默认）", str(default_model)
-            )
-        for m in raw_models:
-            mid = str(m.get("model_id") or "")
-            dname = str(m.get("display_name") or mid)
-            tag = " [默认]" if m.get("is_default") else ""
-            label = f"{mid} — {dname}{tag}" if dname != mid else f"{mid}{tag}"
-            self._model_combo.addItem(label, mid)
-        if cur_model:
-            self.set_model(cur_model)
-        elif default_model:
-            self.set_model(str(default_model))
-        self._model_combo.blockSignals(False)
-
-        if status == "ok":
+        entries = [ModelEntry.from_dict(row) for row in catalog.get("models", ())]
+        options = model_choices(dk, entries)
+        self._choices = {choice.primary.model_id: choice for choice in options}
+        status = catalog.get("status")
+        authoritative = (
+            status == "ok" and catalog.get("completeness") == "authoritative"
+        )
+        default = agent.get("default_model")
+        with QSignalBlocker(self._model_combo):
+            self._model_combo.clear()
+            self._model_id.clear()
+            self._model_combo.addItem("跟随原生默认", "")
+            for item in options:
+                tag = "  [默认]" if item.primary.is_default else ""
+                self._model_combo.addItem(item.label + tag, item.primary.model_id)
+            if not authoritative:
+                self._model_combo.addItem("自定义模型 ID…")
+        if options:
             self._catalog_hint.setText(
-                f"模型目录已同步（{len(raw_models)} 个模型 · {comp}）；未指定的运行参数将遵循原生 CLI 默认配置。"
+                f"可选 {len(options)} 个模型。选择模型后，推理强度会随之更新。"
             )
         else:
-            self._catalog_hint.setText(
-                f"模型目录状态：{status}（可先在 Agents 页点击「刷新模型目录」，或手动输入模型 ID）。"
-            )
+            self._catalog_hint.setText("暂无可选模型。可在执行环境中刷新模型目录。")
+        self.set_model(default)
 
         allowed = list(agent.get("allowed_permission_modes") or [])
         if not allowed:
@@ -292,97 +276,101 @@ class SessionRuntimeConfigEditorWidget(QWidget):
             else:
                 target_combo.setCurrentIndex(0)
 
-        self._effort_combo.setEnabled(
-            dk in ("claude_code", "antigravity_cli", "codex", "opencode")
-        )
+    def _model_selected(self) -> None:
+        self._model_id.setVisible(self._model_combo.currentData() is None)
         self._refresh_effort_choices()
 
-    def _refresh_effort_choices(self) -> None:
-        cur_eff = self.current_effort()
-        mid = self.current_model()
-        entry = self._catalog_models.get(mid or "")
-        self._effort_combo.blockSignals(True)
-        self._effort_combo.clear()
+    def _effort_selected(self) -> None:
+        self._effort_id.setVisible(self._effort_combo.currentData() is None)
 
-        if entry is not None:
-            support = str(entry.get("effort_support") or "unknown")
-            if support == "unsupported":
-                self._effort_combo.setEnabled(False)
-                self._effort_combo.addItem("（当前模型不支持 effort）", "")
-                self._effort_combo.blockSignals(False)
-                return
-            self._effort_combo.setEnabled(True)
-            self._effort_combo.addItem("（跟随原生默认）", "")
-            if support == "known_set":
-                self._effort_combo.setEditable(False)
-                for eff in entry.get("supported_efforts") or ():
-                    tag = " [默认]" if eff == entry.get("default_effort") else ""
-                    self._effort_combo.addItem(f"{eff}{tag}", str(eff))
+    def _refresh_effort_choices(
+        self, model: str | None = None, saved_effort: str | None = None
+    ) -> None:
+        combo = self._effort_combo
+        key = self._model_combo.currentData()
+        choice = self._choices.get(key)
+        entry = choice.primary if choice else None
+        with QSignalBlocker(combo):
+            combo.clear()
+            self._effort_id.clear()
+            combo.setEnabled(True)
+            if choice and choice.variants:
+                selected_id = model or choice.primary.model_id
+                for level, mid in choice.variants:
+                    combo.addItem(
+                        "XHigh" if level == "xhigh" else level.capitalize(), level
+                    )
+                    idx = combo.count() - 1
+                    combo.setItemData(idx, mid, Qt.ItemDataRole.ToolTipRole)
+                    if mid == selected_id:
+                        combo.setCurrentIndex(idx)
+                if saved_effort:
+                    # An explicit per-session ACP override is a distinct saved setting.
+                    combo.addItem(
+                        f"{saved_effort}（已保存的独立强度 · {selected_id}）",
+                        (selected_id, saved_effort),
+                    )
+                    combo.setCurrentIndex(combo.count() - 1)
+            elif entry and entry.effort_support == "unsupported" and not saved_effort:
+                combo.addItem("当前模型不支持推理强度", "")
+                combo.setEnabled(False)
             else:
-                self._effort_combo.setEditable(True)
-        else:
-            self._effort_combo.setEnabled(True)
-            self._effort_combo.setEditable(True)
-            self._effort_combo.addItem("（跟随原生默认）", "")
-        if cur_eff:
-            idx = self._effort_combo.findData(cur_eff)
-            if idx >= 0:
-                self._effort_combo.setCurrentIndex(idx)
-            elif self._effort_combo.isEditable():
-                self._effort_combo.setEditText(cur_eff)
-        self._effort_combo.blockSignals(False)
+                combo.addItem("跟随原生默认", "")
+                if entry and entry.effort_support == "known_set":
+                    for level in entry.supported_efforts:
+                        tag = "  [默认]" if level == entry.default_effort else ""
+                        combo.addItem(level + tag, level)
+                elif not entry or entry.effort_support == "unknown":
+                    combo.addItem("自定义强度…")
+                if saved_effort:
+                    idx = combo.findData(saved_effort)
+                    if idx < 0:
+                        combo.addItem(f"{saved_effort}（已保存）", saved_effort)
+                        idx = combo.count() - 1
+                    combo.setCurrentIndex(idx)
+        self._effort_selected()
 
-    def current_model(self) -> str | None:
-        idx = self._model_combo.currentIndex()
-        raw = self._model_combo.currentText().strip()
-        if not raw or raw.startswith("（"):
-            return None
-        if idx >= 0 and self._model_combo.itemText(idx) == raw:
-            val = str(self._model_combo.itemData(idx) or "").strip()
-            return val or None
-        return raw
+    def set_model(self, model: str | None, *, effort: str | None = None) -> None:
+        choice = next(
+            (c for c in self._choices.values() if model and c.contains(model)), None
+        )
+        with QSignalBlocker(self._model_combo):
+            key = choice.primary.model_id if choice else model or ""
+            index = self._model_combo.findData(key)
+            if index < 0:
+                self._model_combo.addItem(f"{model}（当前配置）", model)
+                index = self._model_combo.count() - 1
+            self._model_combo.setCurrentIndex(index)
+        self._model_id.hide()
+        self._refresh_effort_choices(model, effort)
 
-    def set_model(self, model: str | None) -> None:
-        if not model:
-            self._model_combo.setCurrentIndex(0)
-            return
-        idx = self._model_combo.findData(model)
-        if idx >= 0:
-            self._model_combo.setCurrentIndex(idx)
-        else:
-            self._model_combo.setEditText(model)
-
-    def current_effort(self) -> str | None:
-        if not self._effort_combo.isEnabled():
-            return None
-        idx = self._effort_combo.currentIndex()
-        raw = self._effort_combo.currentText().strip()
-        if not raw or raw.startswith("（"):
-            return None
-        if idx >= 0 and self._effort_combo.itemText(idx) == raw:
-            val = str(self._effort_combo.itemData(idx) or "").strip()
-            return val or None
-        return raw
+    def _selection(self) -> tuple[str | None, str | None]:
+        key = self._model_combo.currentData()
+        effort = self._effort_combo.currentData()
+        choice = self._choices.get(key)
+        if choice and choice.variants:
+            if isinstance(effort, tuple):
+                return effort
+            # Variant IDs are authoritative; sending a second ACP effort could override the selected ID.
+            return dict(choice.variants)[effort], None
+        model = self._model_id.text().strip() if key is None else key
+        if effort is None:
+            effort = self._effort_id.text().strip()
+        return model or None, effort or None
 
     def load_session_values(
-        self, *, model: str | None, runtime_config: dict[str, Any] | None
+        self,
+        *,
+        model: str | None,
+        runtime_config: dict[str, Any] | None,
     ) -> None:
-        self.set_model(model)
-        self._refresh_effort_choices()
         cfg = runtime_config or {}
-        eff = cfg.get("effort")
-        if eff and self._effort_combo.isEnabled():
-            idx = self._effort_combo.findData(str(eff))
-            if idx >= 0:
-                self._effort_combo.setCurrentIndex(idx)
-            elif self._effort_combo.isEditable():
-                self._effort_combo.setEditText(str(eff))
+        self.set_model(model, effort=cfg.get("effort"))
         if self._driver_kind == "claude_code":
             pm = str(cfg.get("permission_mode") or "")
             idx = self._claude_perm.findData(pm)
             if idx >= 0:
                 self._claude_perm.setCurrentIndex(idx)
-            self._claude_prompt.setPlainText(str(cfg.get("append_system_prompt") or ""))
         elif self._driver_kind == "antigravity_cli":
             md = str(cfg.get("mode") or "")
             idx = self._agy_mode.findData(md)
@@ -407,8 +395,7 @@ class SessionRuntimeConfigEditorWidget(QWidget):
                 self._oc_mode.setCurrentIndex(idx)
 
     def build_model_and_runtime_config(self) -> tuple[str | None, dict[str, Any]]:
-        model = self.current_model()
-        effort = self.current_effort()
+        model, effort = self._selection()
         if self._driver_kind == "claude_code":
             cfg: dict[str, Any] = {"driver_kind": "claude_code"}
             pm = str(self._claude_perm.currentData() or "").strip()
@@ -416,9 +403,6 @@ class SessionRuntimeConfigEditorWidget(QWidget):
                 cfg["permission_mode"] = pm
             if effort:
                 cfg["effort"] = effort
-            prompt = self._claude_prompt.toPlainText().strip()
-            if prompt:
-                cfg["append_system_prompt"] = prompt
             return model, cfg
         if self._driver_kind == "antigravity_cli":
             cfg = {"driver_kind": "antigravity_cli"}

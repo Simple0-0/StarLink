@@ -5,14 +5,17 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QApplication,
+    QFrame,
     QHBoxLayout,
+    QLabel,
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
@@ -25,11 +28,16 @@ from multi_agent_mcp.interfaces.desktop.config_store import (
     DesktopConfig,
     DesktopConfigStore,
 )
+from multi_agent_mcp.interfaces.desktop.icons import build_nav_icon
 from multi_agent_mcp.interfaces.desktop.sse_worker import (
     AsyncTaskDispatcher,
     SseSignalThread,
 )
-from multi_agent_mcp.interfaces.desktop.theme import build_app_icon, plain_label
+from multi_agent_mcp.interfaces.desktop.theme import (
+    ElidedLabel,
+    build_app_icon,
+    plain_label,
+)
 from multi_agent_mcp.interfaces.desktop.views.agents_view import AgentsView
 from multi_agent_mcp.interfaces.desktop.views.approvals_view import ApprovalsView
 from multi_agent_mcp.interfaces.desktop.views.groups_monitor_view import (
@@ -92,19 +100,63 @@ class MainWindow(QMainWindow):
 
         central = QWidget()
         self.setCentralWidget(central)
-        outer = QVBoxLayout(central)
+        outer = QHBoxLayout(central)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
 
-        # === Top Status Bar ===
+        # === Left Navigation Rail ===
+        nav_rail = QWidget()
+        nav_rail.setObjectName("NavRail")
+        nav_rail.setFixedWidth(192)
+        nav_lay = QVBoxLayout(nav_rail)
+        nav_lay.setContentsMargins(10, 12, 10, 12)
+        nav_lay.setSpacing(4)
+
+        brand = QWidget()
+        brand.setObjectName("NavBrand")
+        brand_lay = QHBoxLayout(brand)
+        brand_lay.setContentsMargins(6, 4, 6, 12)
+        brand_lay.setSpacing(10)
+        logo_lbl = QLabel()
+        logo_lbl.setPixmap(build_app_icon().pixmap(QSize(28, 28)))
+        logo_lbl.setFixedSize(28, 28)
+        brand_lay.addWidget(logo_lbl)
+        brand_text = QVBoxLayout()
+        brand_text.setContentsMargins(0, 0, 0, 0)
+        brand_text.setSpacing(1)
+        brand_text.addWidget(
+            plain_label("Multi-Agent MCP", object_name="NavBrandTitle")
+        )
+        brand_text.addWidget(plain_label("控制面工作台", object_name="NavBrandSub"))
+        brand_lay.addLayout(brand_text, 1)
+        nav_lay.addWidget(brand)
+
+        # === Right Workspace Area: Top Status Bar + Stacked Views ===
+        right_shell = QWidget()
+        right_lay = QVBoxLayout(right_shell)
+        right_lay.setContentsMargins(0, 0, 0, 0)
+        right_lay.setSpacing(0)
+
         top_bar = QWidget()
         top_bar.setObjectName("TopBar")
-        top_bar.setFixedHeight(50)
+        top_bar.setFixedHeight(52)
         tb = QHBoxLayout(top_bar)
-        tb.setContentsMargins(14, 6, 14, 6)
+        tb.setContentsMargins(16, 8, 16, 8)
         tb.setSpacing(10)
 
-        tb.addWidget(plain_label("Multi-Agent MCP", object_name="PageTitle"))
+        workspace_lbl = ElidedLabel(profile.name, object_name="SectionTitle")
+        workspace_lbl.setToolTip(f"当前工作区：{profile.name}\nMCP 地址：{mcp_url}")
+        workspace_lbl.setSizePolicy(
+            QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred
+        )
+        workspace_lbl.setMinimumWidth(110)
+        tb.addWidget(workspace_lbl)
+
+        div = QFrame()
+        div.setObjectName("TopBarDivider")
+        div.setFixedHeight(18)
+        tb.addWidget(div)
+
         tb.addWidget(plain_label(server_mode_label, object_name="StatusPillOk"))
         self._sse_pill = plain_label("实时连接中...", object_name="StatusPillInfo")
         tb.addWidget(self._sse_pill)
@@ -118,8 +170,13 @@ class MainWindow(QMainWindow):
             actor_text = f"远端维护者: {op_name}"
         else:
             actor_text = str(me_payload.get("actor") or "")
-        tb.addWidget(plain_label(actor_text, object_name="Muted"))
-        tb.addStretch(1)
+        actor_lbl = ElidedLabel(actor_text, object_name="Muted")
+        actor_lbl.setToolTip(actor_text)
+        actor_lbl.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
+        )
+        actor_lbl.setMinimumWidth(68)
+        tb.addWidget(actor_lbl, 1)
 
         btn_copy_mcp = QPushButton("复制 MCP 地址")
         btn_copy_mcp.setToolTip(mcp_url)
@@ -129,19 +186,7 @@ class MainWindow(QMainWindow):
         btn_switch = QPushButton("切换连接")
         btn_switch.clicked.connect(on_switch_connection)
         tb.addWidget(btn_switch)
-        outer.addWidget(top_bar)
-
-        # === Body: Left NavRail + Stacked Views ===
-        body = QHBoxLayout()
-        body.setContentsMargins(0, 0, 0, 0)
-        body.setSpacing(0)
-
-        nav_rail = QWidget()
-        nav_rail.setObjectName("NavRail")
-        nav_rail.setFixedWidth(188)
-        nav_lay = QVBoxLayout(nav_rail)
-        nav_lay.setContentsMargins(10, 14, 10, 14)
-        nav_lay.setSpacing(6)
+        right_lay.addWidget(top_bar)
 
         self._stack = QStackedWidget()
         self._nav_buttons: dict[str, QPushButton] = {}
@@ -159,11 +204,24 @@ class MainWindow(QMainWindow):
             idx = self._stack.addWidget(widget)
             btn = QPushButton(label)
             btn.setObjectName("NavBtn")
+            btn.setIcon(build_nav_icon(key, active=False))
+            btn.setIconSize(QSize(16, 16))
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(lambda _checked=False, k=key: self.select_tab(k))
             nav_lay.addWidget(btn)
             self._nav_buttons[key] = btn
             self._nav_indices[key] = idx
+
+        has_collab_section = any(
+            (
+                self._caps.get("can_manage_approvals", True),
+                self._caps.get("can_respond_runtime_interactions"),
+                self._caps.get("can_observe_groups"),
+                self._caps.get("can_inspect_private_history"),
+            )
+        )
+        if has_collab_section:
+            nav_lay.addWidget(plain_label("审批与协作", object_name="NavSectionLabel"))
 
         if self._caps.get("can_manage_approvals", True):
             self.approvals_view = ApprovalsView(
@@ -193,6 +251,17 @@ class MainWindow(QMainWindow):
                 "协作观测" if self._caps.get("can_observe_direct_chats") else "群聊观测"
             )
             _add_tab("groups", obs_label, self.groups_view)
+
+        has_runtime_section = any(
+            (
+                self._caps.get("can_list_agents"),
+                self._caps.get("can_manage_sessions"),
+                self._caps.get("can_manage_tickets"),
+            )
+        )
+        if has_runtime_section:
+            nav_lay.addSpacing(4)
+            nav_lay.addWidget(plain_label("运行与凭证", object_name="NavSectionLabel"))
 
         if self._caps.get("can_list_agents"):
             self.agents_view = AgentsView(
@@ -226,6 +295,13 @@ class MainWindow(QMainWindow):
             )
             _add_tab("outbox", "投递监控 Outbox", self.outbox_view)
 
+        nav_lay.addStretch(1)
+        nav_sep = QFrame()
+        nav_sep.setFixedHeight(1)
+        nav_sep.setStyleSheet("background-color: #1F2937;")
+        nav_lay.addWidget(nav_sep)
+        nav_lay.addSpacing(4)
+
         self.settings_view = SettingsView(
             api=api,
             dispatcher=self._dispatcher,
@@ -240,17 +316,16 @@ class MainWindow(QMainWindow):
             on_restart_local_server=on_restart_local_server,
         )
         _add_tab("settings", "服务与设置", self.settings_view)
-        nav_lay.addStretch(1)
 
-        body.addWidget(nav_rail)
-        body.addWidget(self._stack, 1)
-        outer.addLayout(body, 1)
+        right_lay.addWidget(self._stack, 1)
+        outer.addWidget(nav_rail)
+        outer.addWidget(right_shell, 1)
 
         self._fallback_timer = QTimer(self)
         self._fallback_timer.setInterval(5000)
         self._fallback_timer.timeout.connect(self._poll_active_tab)
 
-        # Low-frequency summary reconciler active even while SSE is connected (protects against bounded SSE queue drops).
+        # Low-frequency summary reconciler active even while SSE is connected (protects against bounded SSE queue drops)
         self._interaction_reconcile_timer = QTimer(self)
         self._interaction_reconcile_timer.setInterval(15000)
         self._interaction_reconcile_timer.timeout.connect(
@@ -280,7 +355,9 @@ class MainWindow(QMainWindow):
             return
         self._stack.setCurrentIndex(self._nav_indices[key])
         for k, btn in self._nav_buttons.items():
-            btn.setProperty("active", "true" if k == key else "false")
+            is_active = k == key
+            btn.setProperty("active", "true" if is_active else "false")
+            btn.setIcon(build_nav_icon(k, active=is_active))
             btn.style().unpolish(btn)
             btn.style().polish(btn)
         self._refresh_tab(key)

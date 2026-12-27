@@ -10,18 +10,18 @@ from multi_agent_mcp.application.common.caller import CallerContext
 from multi_agent_mcp.application.common.entity_qualifier import (
     ChatEventAppender,
     EntityQualifier,
+    current_member_name,
 )
 from multi_agent_mcp.application.common.idempotency import IdempotencyExecutor
+from multi_agent_mcp.application.common.introduction import pull_introduction
 from multi_agent_mcp.application.common.security_policy import ServerSecurityPolicy
 from multi_agent_mcp.application.invitation.invitation_service import (
     create_pending_invitation_in_tx,
 )
 from multi_agent_mcp.domain.canonical import (
-    derive_member_display_name,
     format_entity_id,
     parse_entity_id,
     parse_optional_after_id,
-    require_member_display_name,
     require_prompt_text,
 )
 from multi_agent_mcp.domain.errors import (
@@ -30,6 +30,7 @@ from multi_agent_mcp.domain.errors import (
     PermissionDeniedError,
     ValidationError,
 )
+from multi_agent_mcp.domain.model.agent import AgentWakeupMode
 from multi_agent_mcp.domain.model.chat import (
     ChatMember,
     ChatStatus,
@@ -55,11 +56,11 @@ def serialize_invitation(
     *,
     chat_title: str,
 ) -> dict[str, Any]:
-    target_session_ref: dict[str, str] | None = None
+    target_agent_ref: dict[str, str] | None = None
     sess = uow.sessions.get_by_id(inv.target_principal.session_id_int)
     if sess is not None:
-        target_session_ref = NamedEntityRef.of(
-            sess.name, sess.session_id, entity_kind="session"
+        target_agent_ref = NamedEntityRef.of(
+            sess.name, sess.session_id, entity_kind="agent"
         ).to_dict()
     payload: dict[str, Any] = {
         "chat": NamedEntityRef.of(
@@ -69,14 +70,12 @@ def serialize_invitation(
         "inviter": NamedEntityRef.of(
             inv.inviter_name, inv.inviter_member_id, entity_kind="member"
         ).to_dict(),
-        "proposed_display_name": inv.proposed_display_name,
         "status": inv.status.value,
         "suggested_notification_mode": inv.suggested_notification_mode.value,
-        "target_principal": inv.target_principal.key,
     }
     if inv.invite_message:
         payload["invite_message"] = inv.invite_message
-    if inv.member_prompt:
+    if inv.member_prompt and inv.status is InvitationStatus.PENDING:
         payload["member_prompt"] = inv.member_prompt
     if inv.decision_reason is not None:
         payload["decision_reason"] = inv.decision_reason
@@ -84,8 +83,8 @@ def serialize_invitation(
         payload["result_member_id"] = format_entity_id(
             inv.result_member_id, entity_kind="member"
         )
-    if target_session_ref is not None:
-        payload["target_session"] = target_session_ref
+    if target_agent_ref is not None:
+        payload["target_agent"] = target_agent_ref
     return payload
 
 
@@ -119,22 +118,12 @@ class SendInvitationHandler:
         operation_id: str,
         chat_ref: NamedEntityRef,
         target_session_ref: NamedEntityRef,
-        proposed_display_name: str | None = None,
         suggested_notification_mode: str = "mentions_only",
         member_prompt: str = "",
         invite_message: str = "",
     ) -> dict[str, Any]:
         caller.require_tool("group_membership:invite")
         parse_entity_id(chat_ref.id, entity_kind="chat")
-        explicit_disp = (
-            require_member_display_name(
-                proposed_display_name,
-                field_name="proposed_display_name",
-                max_length=128,
-            )
-            if proposed_display_name is not None
-            else None
-        )
         notif_enum = NotificationMode(suggested_notification_mode)
         require_prompt_text(member_prompt, field_name="member_prompt")
         require_prompt_text(invite_message, field_name="invite_message")
@@ -143,7 +132,6 @@ class SendInvitationHandler:
             "chat": chat_ref.to_dict(),
             "invite_message": invite_message,
             "member_prompt": member_prompt,
-            "proposed_display_name": explicit_disp,
             "suggested_notification_mode": notif_enum.value,
             "target_session": target_session_ref.to_dict(),
         }
@@ -155,23 +143,6 @@ class SendInvitationHandler:
                 uow, caller=caller, chat_ref=chat_ref
             )
             self._guard.require_can_invite(chat=q.chat, actor=q.member)
-            if explicit_disp is not None:
-                resolved_disp = explicit_disp
-            else:
-                target_sess, _ = self._qualifier.qualify_session(
-                    uow,
-                    target_session_ref,
-                    caller=caller,
-                    require_active=True,
-                    require_discoverable_for_caller=True,
-                )
-                resolved_disp = derive_member_display_name(
-                    target_sess.name,
-                    field_name="proposed_display_name",
-                    fallback_prefix="session",
-                    fallback_id=str(target_sess.session_id),
-                    max_length=128,
-                )
             created = create_pending_invitation_in_tx(
                 uow,
                 ids=self._ids,
@@ -181,7 +152,6 @@ class SendInvitationHandler:
                 chat=q.chat,
                 inviter=q.member,
                 target_session_ref=target_session_ref,
-                proposed_display_name=resolved_disp,
                 suggested_notification_mode=notif_enum,
                 member_prompt=member_prompt,
                 invite_message=invite_message,
@@ -237,7 +207,8 @@ class ListInvitationsHandler:
             raise ValidationError("limit must be between 1 and 200.")
         after_int = parse_optional_after_id(after_id, entity_kind="invitation")
 
-        with self._tx.read() as uow:
+        pull = caller.agent.wakeup_mode is AgentWakeupMode.PULL_ONLY
+        with self._tx.write() if pull else self._tx.read() as uow:
             if chat_ref is not None:
                 q = self._qualifier.qualify_chat_member_caller(
                     uow, caller=caller, chat_ref=chat_ref
@@ -284,7 +255,12 @@ class ListInvitationsHandler:
                         ),
                     )
                 )
-            return {"invitations": items}
+            context = (
+                pull_introduction(uow, caller, "collab_query:invitations")
+                if any(inv.status is InvitationStatus.PENDING for inv in invs)
+                else {}
+            )
+            return {"invitations": items, **context}
 
 
 class RespondInvitationHandler:
@@ -309,7 +285,6 @@ class RespondInvitationHandler:
         chat_ref: NamedEntityRef,
         invitation_id: str,
         decision: str,
-        display_name: str | None = None,
         notification_mode: str | None = None,
         reason: str | None = None,
     ) -> dict[str, Any]:
@@ -328,17 +303,9 @@ class RespondInvitationHandler:
             else None
         )
         parse_entity_id(chat_ref.id, entity_kind="chat")
-        disp_override = (
-            require_member_display_name(
-                display_name, field_name="display_name", max_length=128
-            )
-            if display_name is not None
-            else None
-        )
         fp_payload = {
             "chat": chat_ref.to_dict(),
             "decision": decision,
-            "display_name": disp_override,
             "invitation_id": format_entity_id(inv_int_id, entity_kind="invitation"),
             "notification_mode": notif_override.value if notif_override else None,
             "reason": reason,
@@ -393,7 +360,6 @@ class RespondInvitationHandler:
             if chat.status is not ChatStatus.ACTIVE:
                 raise PermissionDeniedError("Chat is no longer active.")
 
-            final_disp = disp_override or inv.proposed_display_name
             final_notif = notif_override or inv.suggested_notification_mode
             existing_member = uow.members.get_by_principal(
                 chat_id=chat.chat_id, principal=caller.principal
@@ -419,7 +385,6 @@ class RespondInvitationHandler:
                 actor_key=caller.actor_key,
                 actor_member_id=member_id,
                 payload={
-                    "display_name": final_disp,
                     "invitation_id": format_entity_id(
                         inv.invitation_id, entity_kind="invitation"
                     ),
@@ -434,7 +399,6 @@ class RespondInvitationHandler:
                     member_id=member_id,
                     chat_id=chat.chat_id,
                     principal=caller.principal,
-                    display_name=final_disp,
                     role=MemberRole.MEMBER,
                     can_speak=True,
                     status=MemberStatus.ACTIVE,
@@ -450,7 +414,6 @@ class RespondInvitationHandler:
                     member_id=existing_member.member_id,
                     chat_id=chat.chat_id,
                     principal=caller.principal,
-                    display_name=final_disp,
                     role=MemberRole.MEMBER,
                     can_speak=True,
                     status=MemberStatus.ACTIVE,
@@ -470,7 +433,6 @@ class RespondInvitationHandler:
                     session_id=caller.session.session_id,
                     binding_status=MemberDeliveryBindingStatus.ACTIVE,
                     notification_mode=final_notif,
-                    member_prompt=inv.member_prompt,
                     delivered_through_sequence=seq,
                     notified_scan_sequence=seq,
                     version=0,
@@ -496,7 +458,9 @@ class RespondInvitationHandler:
                     uow, accepted, chat_title=updated_chat.title
                 ),
                 "member": NamedEntityRef.of(
-                    member.display_name, member.member_id, entity_kind="member"
+                    current_member_name(uow, member),
+                    member.member_id,
+                    entity_kind="member",
                 ).to_dict(),
                 "notification_mode": final_notif.value,
             }

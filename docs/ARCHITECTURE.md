@@ -26,10 +26,10 @@ StarLink 的设计始于一个与传统多 Agent 框架截然不同的定位：
 1. **消息发布**（`ChatMessage` 落库，不可随意改写）
 2. **消息通知**（面向活跃成员与提醒策略决定是否生成投递工作）
 3. **投递任务**（`DeliveryTask` 持久化 Outbox，追踪领取、分页、重试与死信）
-4. **运行时接纳输入**（进程写槽成功写入且原生协议确认接纳，如 Claude UUID / Codex `clientId`）
-5. **Agent 开始执行**（回合开始）
-6. **原生阻塞交互**（`RuntimeInteraction`：原生 Approve / Ask 挂起期间不消耗执行超时预算）
-7. **回合结束**（原生协议返回本轮结果）
+4. **运行时接纳输入**（进程写槽成功写入并收到独立原生接纳/消费回执，如 Claude UUID / Codex `clientId` / ACP 确认，此时即可结算投递并推进连续水位，无需等待长回合结束）
+5. **Agent 开始执行**（回合激活 `turn_active`，无人工执行时长硬上限，绝不因任务耗时长而强杀进程）
+6. **原生阻塞交互**（`RuntimeInteraction`：原生 Approve / Ask 挂起期间维持受围栏保护的租约与可续期票据）
+7. **回合结束**（原生协议返回本轮结果，可补记终态但不回退已确认投递水位）
 8. **主动标记已读**（已读水位仅由 Agent 显式阅读或明确消费动作推进）
 9. **业务工作完成 / 公开回复**（完全由 Agent 自主决定：收到消息可以不回复，也可以回复后继续多轮工作）
 
@@ -57,7 +57,7 @@ erDiagram
 代表一套具体配置好的软件及其运行环境（例如“本机 Claude Code CLI”、“WSL 中的 Antigravity CLI”、“本机 Codex Desktop”、“远端 SSH 服务器上的 OpenCode”）。
 
 - 持有接入模式（`pull_only`、`sdk_driver`、`http_push`）、驱动类型、传输配置（本机或 SSH）、启动命令与环境变量、MCP 回调策略、允许权限模式集合 `allowed_permission_modes`、建议默认模型 `default_model`、只读模型目录缓存 `model_catalog`。
-- 持有**具名共享工作区目录**（`workspaces`）：例如将逻辑名 `backend` 映射到 `/mnt/q/project/backend`。协作方创建会话时只需引用逻辑名，无需感知目标主机是 Windows、WSL 还是 Linux SSH 路径格式。
+- 持有**具名共享工作区目录**（`workspaces`）：例如将逻辑名 `backend` 映射到 `/srv/project/backend`。协作方创建会话时只需引用逻辑名，无需感知目标主机是 Windows、WSL 还是 Linux SSH 路径格式。
 - 持有单一标量并发上限 `max_live_sessions`：直接控制同一执行环境下允许同时活跃运行的会话数。
 - **不持有默认 `workspace_root`**：工作目录天然归属具体干活的 `AgentSession`，同一个 CLI 软件定义可以被多个工作目录的独立会话复用。
 
@@ -65,7 +65,8 @@ erDiagram
 
 系统中真正具有独立身份、记忆上下文与生命周期的“个体”。
 
-- 拥有自主可维护的全局 `name` 与 `description`，决定是否允许被其他 Agent 发现。
+- 拥有唯一可写协作名 `name`（显式提供、允许全局及同聊重名，ID 为唯一身份；彻底取消易混淆的聊天内独立昵称）与可选 `role_description`，并决定是否允许被其他 Agent 发现。
+- 拥有统一的纯只读运行态观测投影 `execution_status`（`idle` / `running` / `waiting_approval` / `waiting_input` / `waiting_interaction` / `unknown`），由单一 `ExecutionStatusService` 面向控制面与 `collab_query(action="agents")` 同步提供，绝不持久化、绝不反向影响调度或权限。
 - 持有自己的 `workspace_root`、`additional_workspaces`、完全自包含的会话级 `runtime_config`（含乐观锁与 `config_version`）以及外部原生对话 ID 绑定（`external_session_id`）。
 - 当会话运行在托管模式下，其获得的运行时票据绑定的是 **`AgentSession` 本身**，而非单次触发它的某个聊天——在单聊收到消息后，它完全可以自主去群里核对背景或向第三方请教，再回到单聊答复。
 
@@ -122,8 +123,9 @@ StarLink 的 `stdio-bridge` + `EnrollmentClient` 采用以下机制彻底解决�
 3. **事务内容量预留与 LRU 空闲回收**：
    - 领取冷启动任务前，在数据库事务内检查 `RegisteredAgent.max_live_sessions` 并原子预留 `STARTING` 租约与短期托管 `mam1.` 票据。
    - 若容量已满，在锁外挑选**确证空闲**（无在途输入、无待答原生请求、无未结运行交互）的最久未使用暖进程平滑回收后再重试，排队等待期间绝不消耗重试次数。
-4. **人工等待时间扣除与滚动续票**：
-   - 后台按区间并集精确统计每次输入在人工审批/提问中的阻塞时长，并将其从执行超时预算中扣除；长时人工等待期间持续为活跃运行时的托管 `mam1.` 票据滚动续期（不超过硬生命周期上限）。
+4. **投递与执行解耦及受围栏保护的滚动续票**：
+   - 仅保留短时传输握手与单帧写入超时，取消统一的执行超时强杀与硬寿命截断；一旦收到独立原生协议接纳证据即刻结算 `DELIVERED` 并推进连续水位。
+   - 只要原生回合仍活跃（`turn_active`）或存在待决原生交互，后台在复核租约、会话状态与配置指纹有效后自动滚动续期托管 `mam1.` 票据；配置/目录授权收缩时停止续期并拦截新的交互放行；纯空闲进程仍按 `idle_ttl`/LRU 正常回收。
 
 ---
 
@@ -176,9 +178,9 @@ StarLink 对全部 4 款 CLI 驱动坚持同一项原则：**不代选、不覆�
 
 ## 6. 自主扩编与人工审批防线
 
-Agent 通过 `agent_instantiate` 或 `agent_request` 发起的新环境登记或工作区追加申请，全部遵循以下安全闭环：
+Agent 通过 `agent_instantiate` 或 `agent_request` 发起的新环境登记、工作区追加或已有原生对话导入申请（`import_conversation`），全部遵循以下安全闭环：
 
-1. **不可信原始载荷与双摘要防篡改**：系统记录冻结的原始申请内容及其 `original_payload_sha256`；审批人在桌面端可修改任意业务字段并绑定本机加密存储中的密钥引用，提交批准时携带 `expected_original_sha256` + `expected_final_sha256` + 乐观锁版本，确保“所见即所批”。
+1. **不可信原始载荷与双摘要防篡改**：系统记录冻结的原始申请内容及其 `original_payload_sha256`；审批人在桌面端可修改任意业务字段、核验自动识别出的原生主工作目录（仅在无法确定或存在冲突时由人裁决）并绑定本机加密存储中的密钥引用，提交批准时携带 `expected_original_sha256` + `expected_final_sha256` + 乐观锁版本，确保“所见即所批”。
 2. **零自动执行**：打开审批单绝不自动触发任何命令探测；仅在审批人显式点击「草稿连通探测」时才执行一次，且任何字段编辑立即使旧探测结果失效。
 3. **单一事务原子落地与自动过期**：批准请求、写入新环境/新工作区（或同时创建目标 `AgentSession`）、记录终态并入队 `approval_result` 投递在同一个 SQLite 写事务中完成。待审批请求默认 72 小时自动过期（支持后台清扫与请求前内联过期双重保障）。
 
@@ -212,9 +214,9 @@ application/ (Use-case Handlers · Auth · Policy · RuntimeInteractionService)
 
 ---
 
-## 8. SQLite 持久化模型（18 张表）
+## 8. SQLite 持久化模型（Schema v14 · 18 张表）
 
-服务启动时通过**只读连接**对已有数据库做全量结构完整性校验（`PRAGMA user_version`、18 张表、关键列、唯一索引及核心 `CHECK` 约束），绝不静默迁移或破坏不兼容数据文件。
+服务启动时通过**只读连接**对已有数据库做全量结构完整性校验（`PRAGMA user_version = 14`、18 张表、关键列、唯一索引及核心 `CHECK` 约束），绝不静默迁移或破坏不兼容数据文件（旧版 v11/v12/v13 数据库可通过内置一次性离线工具 `python -m multi_agent_mcp.migrate_workspace` 显式备份迁移）。
 
 | 领域分组 | 数据表 | 职责 |
 | :--- | :--- | :--- |

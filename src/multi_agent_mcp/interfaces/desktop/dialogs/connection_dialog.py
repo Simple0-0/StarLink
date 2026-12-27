@@ -27,7 +27,7 @@ from multi_agent_mcp.interfaces.desktop.config_store import (
     DesktopConfig,
     DesktopConfigStore,
 )
-from multi_agent_mcp.interfaces.desktop.theme import plain_label
+from multi_agent_mcp.interfaces.desktop.theme import apply_mono_style, plain_label
 
 
 class ConnectionDialog(QDialog):
@@ -53,6 +53,7 @@ class ConnectionDialog(QDialog):
         self._remember_token: bool = True
 
         root = QVBoxLayout(self)
+        root.setContentsMargins(18, 18, 18, 18)
         root.setSpacing(12)
 
         title = plain_label("选择本地工作区或远端 MCP 服务", object_name="PageTitle")
@@ -66,6 +67,7 @@ class ConnectionDialog(QDialog):
 
         # Profile selector bar
         top_row = QHBoxLayout()
+        top_row.setSpacing(8)
         self._profile_combo = QComboBox()
         self._profile_combo.currentIndexChanged.connect(self._on_profile_changed)
         top_row.addWidget(self._profile_combo, 1)
@@ -90,11 +92,16 @@ class ConnectionDialog(QDialog):
         # Page 0: Local Embedded
         local_page = QWidget()
         lf = QFormLayout(local_page)
+        lf.setContentsMargins(2, 4, 2, 4)
+        lf.setSpacing(10)
+        lf.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
         self._local_name = QLineEdit()
         lf.addRow("工作区名称", self._local_name)
 
         db_row = QHBoxLayout()
+        db_row.setSpacing(8)
         self._local_db = QLineEdit()
+        apply_mono_style(self._local_db)
         btn_db = QPushButton("浏览...")
         btn_db.clicked.connect(self._pick_db_path)
         db_row.addWidget(self._local_db, 1)
@@ -102,7 +109,9 @@ class ConnectionDialog(QDialog):
         lf.addRow("SQLite 数据库", db_row)
 
         hp_row = QHBoxLayout()
+        hp_row.setSpacing(8)
         self._local_host = QLineEdit("127.0.0.1")
+        apply_mono_style(self._local_host)
         self._local_port = QSpinBox()
         self._local_port.setRange(1024, 65535)
         self._local_port.setValue(8765)
@@ -112,6 +121,7 @@ class ConnectionDialog(QDialog):
         lf.addRow("本地监听地址", hp_row)
 
         self._local_public_url = QLineEdit()
+        apply_mono_style(self._local_public_url)
         self._local_public_url.setPlaceholderText(
             "留空默认 http://<host>:<port>/mcp/（供本机/远端 Agent 回调）"
         )
@@ -133,9 +143,13 @@ class ConnectionDialog(QDialog):
         # Page 1: Remote Server
         remote_page = QWidget()
         rf = QFormLayout(remote_page)
+        rf.setContentsMargins(2, 4, 2, 4)
+        rf.setSpacing(10)
+        rf.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
         self._remote_name = QLineEdit()
         rf.addRow("配置名称", self._remote_name)
         self._remote_url = QLineEdit()
+        apply_mono_style(self._remote_url)
         self._remote_url.setPlaceholderText(
             "例如 https://mcp.example.com 或 http://192.168.1.50:8765"
         )
@@ -150,9 +164,14 @@ class ConnectionDialog(QDialog):
         self._remote_token_box = QWidget()
         tok_outer = QVBoxLayout(self._remote_token_box)
         tok_outer.setContentsMargins(0, 0, 0, 0)
+        tok_outer.setSpacing(8)
         tok_form = QFormLayout()
+        tok_form.setSpacing(10)
+        tok_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
         tok_row = QHBoxLayout()
+        tok_row.setSpacing(6)
         self._token_edit = QLineEdit()
+        apply_mono_style(self._token_edit)
         self._token_edit.setEchoMode(QLineEdit.EchoMode.Password)
         self._token_edit.setPlaceholderText("粘贴远端维护凭证 Operator Token (mao1.*)")
         btn_toggle = QPushButton("显示")

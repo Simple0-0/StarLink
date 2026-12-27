@@ -20,6 +20,10 @@ from multi_agent_mcp.application.common.entity_qualifier import (
     EntityQualifier,
 )
 from multi_agent_mcp.application.common.idempotency import IdempotencyExecutor
+from multi_agent_mcp.application.common.introduction import (
+    present_to_reader,
+    pull_introduction,
+)
 from multi_agent_mcp.application.common.security_policy import ServerSecurityPolicy
 from multi_agent_mcp.application.messaging.projector import VisibleMessageProjector
 from multi_agent_mcp.domain.canonical import (
@@ -123,6 +127,7 @@ class ReadHistoryHandler:
         keyword: str | None = None,
         message_id: str | None = None,
     ) -> dict[str, Any]:
+        pull = caller.agent.wakeup_mode is AgentWakeupMode.PULL_ONLY
         if message_id is not None:
             caller.require_tool("message_read:message")
             if (
@@ -136,7 +141,7 @@ class ReadHistoryHandler:
                 raise ValidationError(
                     "`message_id` point lookup cannot be combined with list pagination or filter parameters."
                 )
-            with self._tx.read() as uow:
+            with self._tx.write() if pull else self._tx.read() as uow:
                 access = self._qualifier.qualify_message_access(
                     uow,
                     caller=caller,
@@ -156,6 +161,11 @@ class ReadHistoryHandler:
                         access.chat.title, access.chat.chat_id, entity_kind="chat"
                     ).to_dict(),
                     "chat_kind": access.chat.chat_kind.value,
+                    **(
+                        pull_introduction(uow, caller, "message_read:message")
+                        if access.message.sender_member_id != access.member.member_id
+                        else {}
+                    ),
                     "message_count": 1,
                     "messages": [view.to_mcp_dict(include_resolved_mentions=True)],
                 }
@@ -176,13 +186,13 @@ class ReadHistoryHandler:
             and sender_name is None
             and keyword is None
         )
-        ctx_manager = self._tx.write() if may_auto_advance else self._tx.read()
+        ctx_manager = self._tx.write() if may_auto_advance or pull else self._tx.read()
 
         with ctx_manager as uow:
-            if may_auto_advance:
+            if may_auto_advance or pull:
                 # Every persistent side effect (including read_through_sequence advancement) MUST
                 # re-validate live ticket, active lease, and parent capability ceiling inside the write lock!
-                revalidate_live_ticket_and_lease(
+                _, reader, environment = revalidate_live_ticket_and_lease(
                     uow,
                     ticket_id=caller.ticket.ticket_id,
                     required_tool="message_read:history",
@@ -284,6 +294,12 @@ class ReadHistoryHandler:
                     q.chat.title, q.chat.chat_id, entity_kind="chat"
                 ).to_dict(),
                 "chat_kind": q.chat.chat_kind.value,
+                **(
+                    present_to_reader(uow, reader, environment)
+                    if pull
+                    and any(m.sender_member_id != q.member.member_id for m in msgs)
+                    else {}
+                ),
                 "message_count": len(views),
                 "messages": [v.to_mcp_dict() for v in views],
                 "unread_only": unread_only,
@@ -519,7 +535,8 @@ class SendMessageHandler:
             active_members = uow.members.list_by_chat(
                 chat_id=q.chat.chat_id, active_only=True
             )
-            parsed = parse_inline_mentions(raw_text, active_members=active_members)
+            names = uow.members.current_names(chat_id=q.chat.chat_id)
+            parsed = parse_inline_mentions(raw_text, member_names=names)
             if parsed.mention_all:
                 self._guard.require_can_send_message(
                     chat=q.chat, actor=q.member, mention_all=True
@@ -566,7 +583,7 @@ class SendMessageHandler:
                 event_sequence=seq,
                 sender_member_id=q.member.member_id,
                 sender_session_id=caller.session.session_id,
-                sender_name=q.member.display_name,
+                sender_name=names[q.member.member_id],
                 content_text=raw_text,
                 attachments=tuple(att_refs),
                 mentions=parsed.mentions,

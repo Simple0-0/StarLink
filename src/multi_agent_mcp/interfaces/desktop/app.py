@@ -31,7 +31,7 @@ from multi_agent_mcp.interfaces.desktop.embedded_server import (
     EmbeddedServerStatus,
 )
 from multi_agent_mcp.interfaces.desktop.main_window import MainWindow
-from multi_agent_mcp.interfaces.desktop.theme import APP_STYLESHEET, build_app_icon
+from multi_agent_mcp.interfaces.desktop.theme import apply_app_theme, build_app_icon
 
 
 def _single_instance_key(data_dir: Path, db_override: Path | None) -> str:
@@ -240,7 +240,7 @@ class DesktopAppController:
         active_token = (token or "").strip()
 
         if profile.mode == "local_embedded":
-            # Ensure no stale stored token remains for local embedded mode; local console uses ephemeral in-memory mac1.
+            # Ensure local embedded mode never reuses a stored remote token; local console uses ephemeral memory-only mac1.
             self._credential_store.delete_token(profile.profile_id)
             try:
                 srv_status: EmbeddedServerStatus = self._server.start(
@@ -395,8 +395,7 @@ def launch_desktop_app(
     assert isinstance(qt_app, QApplication)
     qt_app.setApplicationName("Multi-Agent MCP")
     qt_app.setQuitOnLastWindowClosed(False)
-    qt_app.setWindowIcon(build_app_icon())
-    qt_app.setStyleSheet(APP_STYLESHEET)
+    apply_app_theme(qt_app)
 
     inst_key = _single_instance_key(config_store.data_dir, db_path)
     if _try_notify_existing_instance(inst_key):

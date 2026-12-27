@@ -16,7 +16,7 @@ class UiSignalEvent:
 
     event_type: str
     chat_id: int | None = None
-    target_principal_key: str | None = None
+    target_agent_id: str | None = None
     revoked_ticket_id: str | None = None
     revoked_operator_id: str | None = None
     approval_request_id: str | None = None
@@ -66,7 +66,7 @@ class UiEventBroker:
             else UiSignalEvent(
                 event_type=event.event_type,
                 chat_id=event.chat_id,
-                target_principal_key=event.target_principal_key,
+                target_agent_id=event.target_agent_id,
                 revoked_ticket_id=event.revoked_ticket_id,
                 revoked_operator_id=event.revoked_operator_id,
                 approval_request_id=event.approval_request_id,
@@ -102,13 +102,13 @@ class UiEventBroker:
         self.publish(UiSignalEvent(event_type="chat_updated", chat_id=chat_id))
 
     def publish_invitation_updated(
-        self, *, chat_id: int, target_principal_key: str | None = None
+        self, *, chat_id: int, target_agent_id: str | None = None
     ) -> None:
         self.publish(
             UiSignalEvent(
                 event_type="invitation_updated",
                 chat_id=chat_id,
-                target_principal_key=target_principal_key,
+                target_agent_id=target_agent_id,
             )
         )
 

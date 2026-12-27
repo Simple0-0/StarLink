@@ -38,6 +38,11 @@ from multi_agent_mcp.client.enrollment_client import (
     EnrollmentClientError,
     default_bridge_state_dir,
 )
+from multi_agent_mcp.domain.canonical import (
+    require_identity,
+)
+from multi_agent_mcp.domain.errors import ValidationError
+from multi_agent_mcp.domain.model.collaboration import validated_profile
 from multi_agent_mcp.interfaces.mcp.tool_use_correlator import (
     ToolUseCorrelationError,
     ToolUseCorrelator,
@@ -86,6 +91,31 @@ def _derive_api_base_url(mcp_url: str) -> str:
 def _is_loopback_url(url: str) -> bool:
     host = (urllib.parse.urlparse(url).hostname or "").strip().lower()
     return host in {"127.0.0.1", "localhost", "::1"}
+
+
+def _profile_declaration(payload: dict[str, Any]) -> dict[str, str | None]:
+    """Validate before a first profile call can acquire a new identity. The host supplies the identity key."""
+    params = payload.get("params")
+    if not isinstance(params, dict) or params.get("name") != "self_profile":
+        return {}
+    args = params.get("arguments")
+    if not isinstance(args, dict) or not all(
+        isinstance(value, str) for value in args.values()
+    ):
+        raise ValidationError("Invalid self_profile arguments.")
+    require_identity(args.get("operation_id"), field_name="operation_id")
+    return validated_profile({k: v for k, v in args.items() if k != "operation_id"})
+
+
+def _profile_error(req_id: Any, code: str, message: str) -> dict[str, Any]:
+    text = json.dumps(
+        {"ok": False, "error": {"code": code, "message": message}}, ensure_ascii=False
+    )
+    return {
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "result": {"isError": True, "content": [{"type": "text", "text": text}]},
+    }
 
 
 def _jsonrpc_error(
@@ -163,6 +193,8 @@ class StdioToHttpMcpBridge:
         conversation_id_env: str | None = None,
         identity_key: str | None = None,
         session_name: str | None = None,
+        role_description: str = "",
+        initial_prompt: str = "",
         workspace_root: str | None = None,
         model: str | None = None,
         cwd: Path | str | None = None,
@@ -195,6 +227,8 @@ class StdioToHttpMcpBridge:
         self._conversation_id: str | None = None
         self._identity_key: str | None = None
         self._session_name = session_name
+        self._role_description = role_description
+        self._initial_prompt = initial_prompt
         self._workspace_root = workspace_root
         self._model = model
         self._cwd = Path(os.path.realpath(str(cwd or Path.cwd())))
@@ -521,11 +555,16 @@ class StdioToHttpMcpBridge:
         # Stage 2: Attribute THIS `tools/call` to its exact `EnrolledSessionHandle` and pin atomically.
         try:
             identity_key = self._resolve_call_identity_key(payload=payload)
+            profile = _profile_declaration(payload)
             with self._enrollment_client.use_handle(
                 identity_key,
-                session_name=self._session_name,
-                workspace_root=self._workspace_root,
-                model=self._model,
+                session_name=profile.get("name", self._session_name),
+                role_description=profile.get(
+                    "role_description", self._role_description
+                ),
+                initial_prompt=self._initial_prompt,
+                workspace_root=profile.get("workspace_root", self._workspace_root),
+                model=profile.get("model", self._model),
                 lease_wait_ms=self._lease_wait_ms,
                 cancel_event=self._close_event,
             ) as pinned_handle:
@@ -535,7 +574,15 @@ class StdioToHttpMcpBridge:
                     bearer_token=token,
                     pinned_handle=pinned_handle,
                 )
+        except ValidationError as exc:
+            return (
+                [_profile_error(req_id, exc.code.value, str(exc))] if is_request else []
+            )
         except EnrollmentClientError as exc:
+            if exc.code == "session_name_required":
+                return (
+                    [_profile_error(req_id, exc.code, str(exc))] if is_request else []
+                )
             if not is_request:
                 return []
             return [

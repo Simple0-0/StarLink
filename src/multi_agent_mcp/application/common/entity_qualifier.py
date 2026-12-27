@@ -61,6 +61,21 @@ class QualifiedMessageAccess:
     min_visible_sequence: int
 
 
+def member_identity(member: ChatMember, name: str | None) -> dict[str, str | None]:
+    """A missing session is a tombstone with its original member ID, never a synthetic collaborator."""
+    return {
+        "id": format_entity_id(member.member_id, entity_kind="member"),
+        "name": name,
+    }
+
+
+def current_member_name(uow: UnitOfWork, member: ChatMember) -> str:
+    session = uow.sessions.get_by_id(member.session_id)
+    if session is None:
+        raise NotFoundError("Member identity no longer exists.")
+    return session.name
+
+
 class EntityQualifier:
     """Authoritative {name, id} resolution and membership validation."""
 
@@ -77,15 +92,13 @@ class EntityQualifier:
         agent_id = parse_entity_id(agent_ref.id, entity_kind="agent")
         agent = uow.agents.get_by_id(agent_id)
         if agent is None:
-            raise NotFoundError(f"RegisteredAgent id '{agent_ref.id}' was not found.")
+            raise NotFoundError("The requested environment was not found.")
         if agent_ref.name.strip() != agent.name.strip():
             raise NameIdMismatchError(
-                f"Agent name '{agent_ref.name}' does not match id '{agent_ref.id}' (authoritative name: '{agent.name}')."
+                f"Environment name does not match the supplied ID (current name: '{agent.name}')."
             )
         if require_active and agent.status is not AgentStatus.ACTIVE:
-            raise PermissionDeniedError(
-                f"RegisteredAgent '{agent.name}' (id='{agent_ref.id}') is disabled."
-            )
+            raise PermissionDeniedError(f"Environment '{agent.name}' is disabled.")
         return agent
 
     @staticmethod
@@ -100,7 +113,7 @@ class EntityQualifier:
         session_id = parse_entity_id(session_ref.id, entity_kind="session")
         session = uow.sessions.get_by_id(session_id)
         if session is None:
-            raise NotFoundError(f"AgentSession id '{session_ref.id}' was not found.")
+            raise NotFoundError("The requested collaborator was not found.")
         # Enforce visibility BEFORE revealing authoritative name or closed status.
         if require_discoverable_for_caller and not session.discoverable:
             is_self = (
@@ -110,29 +123,21 @@ class EntityQualifier:
             is_control = isinstance(caller, (LocalConsoleContext, OperatorContext))
             if not is_self and not is_control:
                 if session_ref.name.strip() != session.name.strip():
-                    raise NotFoundError(
-                        f"AgentSession id '{session_ref.id}' was not found."
-                    )
+                    raise NotFoundError("The requested collaborator was not found.")
                 raise SessionNotDiscoverableError(
-                    f"AgentSession id '{session_ref.id}' is not published for discovery."
+                    "This collaborator is not published for discovery."
                 )
         if session_ref.name.strip() != session.name.strip():
             raise NameIdMismatchError(
-                f"Session name '{session_ref.name}' does not match id '{session_ref.id}' (authoritative name: '{session.name}')."
+                f"Collaborator name does not match the supplied ID (current name: '{session.name}')."
             )
         if require_active and session.status is not AgentSessionStatus.ACTIVE:
-            raise PermissionDeniedError(
-                f"AgentSession '{session.name}' (id='{session_ref.id}') is closed."
-            )
+            raise PermissionDeniedError(f"Collaborator '{session.name}' is closed.")
         agent = uow.agents.get_by_id(session.agent_id)
         if agent is None:
-            raise NotFoundError(
-                f"Parent RegisteredAgent id '{format_entity_id(session.agent_id, entity_kind='agent')}' was not found."
-            )
+            raise NotFoundError("The collaborator is unavailable.")
         if require_active and agent.status is not AgentStatus.ACTIVE:
-            raise PermissionDeniedError(
-                f"Parent RegisteredAgent '{agent.name}' is disabled."
-            )
+            raise PermissionDeniedError("The collaborator is disabled.")
         return session, agent
 
     @staticmethod
@@ -169,9 +174,10 @@ class EntityQualifier:
             raise NotFoundError(
                 f"Active member id '{member_ref.id}' was not found in chat '{chat.title}'."
             )
-        if member_ref.name.strip() != member.display_name.strip():
+        name = current_member_name(uow, member)
+        if member_ref.name.strip() != name.strip():
             raise NameIdMismatchError(
-                f"Member name '{member_ref.name}' does not match id '{member_ref.id}' (authoritative name: '{member.display_name}')."
+                f"Member name '{member_ref.name}' does not match id '{member_ref.id}' (authoritative name: '{name}')."
             )
         return member
 

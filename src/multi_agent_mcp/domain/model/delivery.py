@@ -2,22 +2,33 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Iterable
+from dataclasses import dataclass, field
 from enum import Enum
 from types import MappingProxyType
 from typing import Any, Literal, Mapping
 
 from multi_agent_mcp.domain.canonical import (
+    canonical_sha256,
+    normalize_workspace_path,
     require_http_url,
     require_identity,
     require_non_empty_text,
     require_non_negative_int,
     require_positive_int,
+    workspace_path_compare_key,
 )
-from multi_agent_mcp.domain.errors import DomainError, ValidationError
+from multi_agent_mcp.domain.errors import (
+    ConflictError,
+    DomainError,
+    NotFoundError,
+    ValidationError,
+)
 from multi_agent_mcp.domain.model.agent import (
     AgentSession,
     RegisteredAgent,
+    TransportKind,
+    canonical_native_id,
     normalize_session_workspaces_for_agent,
 )
 from multi_agent_mcp.domain.model.common import DeliveryTiming
@@ -25,13 +36,18 @@ from multi_agent_mcp.domain.model.runtime_interaction import InteractionKind
 
 __all__ = [
     "ActiveRuntimeSnapshot",
+    "ExecutionStatus",
+    "NativeExecutionTarget",
     "AgentConversationSummary",
+    "NativeWorkspaceResolution",
     "AgentDriverEventKind",
     "AgentPrivateHistoryBlock",
     "AgentPrivateHistoryMessage",
     "AgentStreamEvent",
     "ChatWakeupState",
     "DeliveryGuarantee",
+    "InputEvidence",
+    "RuntimeInputReceipt",
     "DeliveryKind",
     "DeliveryStatus",
     "DeliveryTask",
@@ -41,9 +57,9 @@ __all__ = [
     "McpHttpEndpointSpec",
     "RuntimeExecutionOutcome",
     "RuntimeInputSubmission",
+    "NativeConnection",
     "RuntimeLeaseState",
     "RuntimeSubmitAck",
-    "ScannedFileEntry",
     "SessionRuntimeLease",
 ]
 
@@ -76,6 +92,52 @@ class DeliveryGuarantee(str, Enum):
     PROCESS_STDIN_DISPATCHED = "process_stdin_dispatched"
     INVITATION_DISPATCHED = "invitation_dispatched"
     APPROVAL_RESULT_DISPATCHED = "approval_result_dispatched"
+
+
+class InputEvidence(str, Enum):
+    """Driver evidence for one specific input. A write alone cannot advance a cursor."""
+
+    WRITTEN = "written"
+    ACCEPTED = "accepted"
+    AWAITING_CONFIRMATION = "awaiting_confirmation"
+    CLAUDE_ASSISTANT = "claude_assistant"
+    CODEX_USER_MESSAGE = "codex_user_message"
+    ACP_TURN = "acp_turn"
+    NATIVE_RESULT = "native_result"
+
+    @property
+    def confirms_delivery(self) -> bool:
+        return self in (
+            self.CLAUDE_ASSISTANT,
+            self.CODEX_USER_MESSAGE,
+            self.ACP_TURN,
+            self.NATIVE_RESULT,
+        )
+
+
+@dataclass(frozen=True)
+class RuntimeInputReceipt:
+    session_id: int
+    runtime_instance_id: str
+    input_id: str
+    evidence: InputEvidence
+
+
+class ExecutionStatus(str, Enum):
+    """Current observable activity, independent of liveness and delivery."""
+
+    IDLE = "idle"
+    RUNNING = "running"
+    WAITING_APPROVAL = "waiting_approval"
+    WAITING_INPUT = "waiting_input"
+    WAITING_INTERACTION = "waiting_interaction"
+    UNKNOWN = "unknown"
+
+    @classmethod
+    def waiting(cls, *, approval: bool, user_input: bool) -> ExecutionStatus:
+        if approval == user_input:
+            return cls.WAITING_INTERACTION
+        return cls.WAITING_APPROVAL if approval else cls.WAITING_INPUT
 
 
 class RuntimeLeaseState(str, Enum):
@@ -160,6 +222,7 @@ class DeliveryTask:
     input_uuid: str | None = None
     dispatch_phase: DispatchPhase = DispatchPhase.NOT_STARTED
     dispatch_started_at_ms: int | None = None
+    introduction_json: str | None = None
 
     def __post_init__(self) -> None:
         require_identity(self.delivery_id, field_name="delivery_id", max_length=64)
@@ -442,13 +505,36 @@ class ActiveRuntimeSnapshot:
     runtime_instance_id: str
     runtime_fingerprint: str
     external_session_id: str | None
-    in_flight_input_ids: tuple[str, ...]
+    # Retain correlation through final settlement, even after delivery is confirmed.
+    tracked_input_ids: tuple[str, ...]
+    turn_active: bool
     supports_mid_turn_now: bool
     last_activity_monotonic: float
     is_starting: bool = False
     has_pending_server_request: bool = False
     active_interaction_kinds: frozenset[InteractionKind] = frozenset()
     pending_interaction_count: int = 0
+
+    @property
+    def busy(self) -> bool:
+        return self.is_starting or self.turn_active or self.has_pending_server_request
+
+
+@dataclass(frozen=True)
+class NativeConnection:
+    """In memory only, bound to one enrolled client lease and one immutable native ID."""
+
+    lease_id: str
+    external_session_id: str
+    port: int
+    secret: str = field(repr=False)
+
+
+@dataclass(frozen=True)
+class NativeExecutionTarget:
+    external_session_id: str
+    workspace_root: str | None
+    connection: NativeConnection | None = field(repr=False)
 
 
 @dataclass(frozen=True)
@@ -466,6 +552,7 @@ class RuntimeInputSubmission:
     delivery_kind: DeliveryKind = DeliveryKind.CHAT_MESSAGES
     approval_request_id: str | None = None
     mcp_endpoint: McpHttpEndpointSpec | None = None
+    native_connection: NativeConnection | None = None
     runtime_instance_id: str | None = None
 
     def __post_init__(self) -> None:
@@ -548,10 +635,62 @@ class RuntimeSubmitAck:
 
 
 @dataclass(frozen=True)
-class ScannedFileEntry:
-    path: str
-    mtime_ms: int
-    head_text: str = ""
+class NativeWorkspaceResolution:
+    """Evidence from a single native conversation, never from caller-supplied paths."""
+
+    candidates: tuple[str, ...] = ()
+
+    @classmethod
+    def from_paths(
+        cls, agent: RegisteredAgent, paths: Iterable[str | None]
+    ) -> NativeWorkspaceResolution:
+        posix = agent.transport_kind is TransportKind.SSH_PROCESS
+        unique = {}
+        for raw in paths:
+            if not isinstance(raw, str) or not raw.strip():
+                continue
+            try:
+                path = normalize_workspace_path(
+                    raw, field_name="native_workspace", require_posix=posix
+                )
+            except ValidationError:
+                continue
+            unique.setdefault(workspace_path_compare_key(path, is_posix=posix), path)
+        return cls(tuple(unique[k] for k in sorted(unique)))
+
+    @property
+    def root(self) -> str | None:
+        return self.candidates[0] if len(self.candidates) == 1 else None
+
+    @property
+    def status(self) -> Literal["verified", "unknown", "conflict"]:
+        if not self.candidates:
+            return "unknown"
+        return "verified" if self.root else "conflict"
+
+    def matches_filter(self, agent: RegisteredAgent, root: str | None) -> bool:
+        if root is None:
+            return True
+        posix = agent.transport_kind is TransportKind.SSH_PROCESS
+        expected = workspace_path_compare_key(root, is_posix=posix)
+        return any(
+            workspace_path_compare_key(path, is_posix=posix) == expected
+            for path in self.candidates
+        )
+
+    def revision(self, agent: RegisteredAgent, external_id: str) -> str:
+        posix = agent.transport_kind is TransportKind.SSH_PROCESS
+        return canonical_sha256(
+            [
+                agent.agent_id,
+                agent.version,
+                external_id,
+                [
+                    workspace_path_compare_key(p, is_posix=posix)
+                    for p in self.candidates
+                ],
+            ]
+        )
 
 
 @dataclass(frozen=True)
@@ -559,8 +698,31 @@ class AgentConversationSummary:
     external_session_id: str
     title: str
     updated_at_ms: int
-    workspace_root: str | None = None
-    workspace_root_source: Literal["verified", "query_filter", "unknown"] = "unknown"
+    workspace: NativeWorkspaceResolution = field(
+        default_factory=NativeWorkspaceResolution
+    )
+
+    @classmethod
+    def exact(
+        cls,
+        agent: RegisteredAgent,
+        external_id: str,
+        records: Iterable[AgentConversationSummary],
+    ) -> AgentConversationSummary:
+        ns = agent.native_conversation_namespace()
+        target = canonical_native_id(ns, external_id)
+        matches = [
+            r
+            for r in records
+            if canonical_native_id(ns, r.external_session_id) == target
+        ]
+        if not matches:
+            raise NotFoundError(
+                "Native conversation not found in the selected environment."
+            )
+        if len(matches) > 1:
+            raise ConflictError("Multiple native records share this conversation ID.")
+        return matches[0]
 
 
 @dataclass(frozen=True)

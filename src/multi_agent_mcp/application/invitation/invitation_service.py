@@ -9,6 +9,7 @@ from multi_agent_mcp.application.common.caller import CallerContext
 from multi_agent_mcp.application.common.entity_qualifier import (
     ChatEventAppender,
     EntityQualifier,
+    current_member_name,
 )
 from multi_agent_mcp.application.common.security_policy import ServerSecurityPolicy
 from multi_agent_mcp.domain.canonical import format_entity_id
@@ -52,7 +53,6 @@ def create_pending_invitation_in_tx(
     chat: Chat,
     inviter: ChatMember,
     target_session_ref: NamedEntityRef,
-    proposed_display_name: str,
     suggested_notification_mode: NotificationMode,
     member_prompt: str,
     invite_message: str,
@@ -85,7 +85,6 @@ def create_pending_invitation_in_tx(
         actor_member_id=inviter.member_id,
         payload={
             "invitation_id": format_entity_id(inv_id, entity_kind="invitation"),
-            "proposed_display_name": proposed_display_name,
             "target_principal": target_principal.key,
         },
         now_ms=t_now,
@@ -94,9 +93,8 @@ def create_pending_invitation_in_tx(
         invitation_id=inv_id,
         chat_id=updated_chat.chat_id,
         inviter_member_id=inviter.member_id,
-        inviter_name=inviter.display_name,
+        inviter_name=current_member_name(uow, inviter),
         target_principal=target_principal,
-        proposed_display_name=proposed_display_name,
         suggested_notification_mode=suggested_notification_mode,
         member_prompt=member_prompt,
         invite_message=invite_message,

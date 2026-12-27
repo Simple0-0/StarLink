@@ -31,7 +31,7 @@ from multi_agent_mcp.interfaces.desktop.api_client import (
     DesktopApiClient,
     generate_operation_id,
 )
-from multi_agent_mcp.interfaces.desktop.theme import plain_label
+from multi_agent_mcp.interfaces.desktop.theme import apply_mono_style, plain_label
 
 
 class ResumeRecoveryDialog(QDialog):
@@ -63,6 +63,7 @@ class ResumeRecoveryDialog(QDialog):
         self.setMinimumSize(680, 560)
 
         root = QVBoxLayout(self)
+        root.setContentsMargins(18, 18, 18, 18)
         root.setSpacing(10)
 
         root.addWidget(
@@ -75,11 +76,25 @@ class ResumeRecoveryDialog(QDialog):
         )
 
         form = QFormLayout()
+        form.setSpacing(8)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
         form.addRow(
             "目标会话", plain_label(f"{self._session_name} ({self._session_id})")
         )
-        form.addRow("服务端地址", plain_label(self._api.base_url))
-        form.addRow("所属接入凭证", plain_label(self._enrollment_id or "—"))
+        url_lbl = plain_label(self._api.base_url, selectable=True)
+        apply_mono_style(url_lbl)
+        form.addRow("服务端地址", url_lbl)
+        self._link_id = QLineEdit()
+        apply_mono_style(self._link_id)
+        self._link_id.setPlaceholderText(
+            "填写已授权的接入凭证 ID (enr_…)，请勿输入密钥"
+        )
+        enr_lbl = plain_label(self._enrollment_id, selectable=True)
+        apply_mono_style(enr_lbl)
+        form.addRow(
+            "所属接入凭证",
+            enr_lbl if self._enrollment_id else self._link_id,
+        )
 
         self._mode_combo = QComboBox()
         for mode_val, label in [
@@ -109,6 +124,12 @@ class ResumeRecoveryDialog(QDialog):
         self._skip_verify_cb = QCheckBox(
             "跳过重置前身份键核验（仅限跨机远端恢复；风险：将立即作废旧 mar1.）"
         )
+        if not self._enrollment_id:
+            self._ns_edit.setText(str(session_item.get("native_host_namespace") or ""))
+            self._key_edit.setText(str(session_item.get("external_session_id") or ""))
+            self._ns_edit.setReadOnly(True)
+            self._key_edit.setReadOnly(True)
+            self._skip_verify_cb.setEnabled(False)
         form.addRow("", self._skip_verify_cb)
         root.addLayout(form)
 
@@ -121,8 +142,10 @@ class ResumeRecoveryDialog(QDialog):
         root.addLayout(step1_row)
 
         tok_row = QHBoxLayout()
+        tok_row.setSpacing(8)
         self._secret_edit = QLineEdit()
         self._secret_edit.setReadOnly(True)
+        apply_mono_style(self._secret_edit, read_only=True)
         self._secret_edit.setPlaceholderText(
             "完成步骤 1 后，一次性新 mar1. 将显示在此处"
         )
@@ -155,6 +178,7 @@ class ResumeRecoveryDialog(QDialog):
 
         self._cli_hint_edit = QPlainTextEdit()
         self._cli_hint_edit.setReadOnly(True)
+        apply_mono_style(self._cli_hint_edit, read_only=True)
         self._cli_hint_edit.setMaximumHeight(130)
         root.addWidget(self._cli_hint_edit)
 
@@ -185,7 +209,16 @@ class ResumeRecoveryDialog(QDialog):
             raise ValueError(
                 "请先填写宿主命名空间与原生身份键以在重置前完成服务端绑定核验（或显式勾选跳过核验用于远端导入）。"
             )
+        if not self._enrollment_id and not self._link_id.text().strip().startswith(
+            "enr_"
+        ):
+            raise ValueError("请提供接入凭证 ID。")
         res = self._api.reset_session_resume_secret(
+            **(
+                {"link_enrollment_id": self._link_id.text().strip()}
+                if not self._enrollment_id
+                else {}
+            ),
             session_id=self._session_id,
             operation_id=op_id,
             verify_host_namespace=None if skip_verify else ns,

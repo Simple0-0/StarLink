@@ -9,12 +9,14 @@ import os
 import posixpath
 import shlex
 import shutil
+import sqlite3
 import sys
 import tempfile
 from collections import deque
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 
 from multi_agent_mcp.domain.diagnostics import sanitize_diagnostic_text
 from multi_agent_mcp.domain.errors import (
@@ -28,11 +30,11 @@ from multi_agent_mcp.domain.model.agent import (
     SshProcessTransport,
     TransportKind,
 )
-from multi_agent_mcp.domain.model.delivery import ScannedFileEntry
 from multi_agent_mcp.domain.ports.driver import (
     EphemeralWorkspaceDir,
     ManagedTunnelHandle,
 )
+from multi_agent_mcp.managed_runtime import native_store, native_workspace
 from multi_agent_mcp.managed_runtime.ssh_tunnel import (
     build_ssh_base_argv,
     open_ssh_reverse_tunnel,
@@ -222,7 +224,43 @@ class _AsyncSubprocessHandle:
 
 
 class LocalProcessExecutionTransport:
-    """Executes managed CLI processes locally, scrubbing service `MAM_*` secrets while preserving normal CLI env."""
+    """Local CLI transport. Child environments exclude service secrets."""
+
+    async def native_occupied(
+        self, *, agent: RegisteredAgent, root: str, external_session_id: str
+    ) -> bool:
+        return await asyncio.to_thread(
+            native_store.occupied,
+            agent.driver_kind.value,
+            Path(root),
+            external_session_id,
+        )
+
+    async def native_execution_records(
+        self, *, agent: RegisteredAgent, root: str, ids: tuple[str, ...]
+    ) -> dict[str, dict[str, object]]:
+        return await asyncio.to_thread(
+            native_store.execution_records,
+            agent.driver_kind.value,
+            Path(root),
+            ids,
+            agent.launch_spec.command if agent.launch_spec else (),
+        )
+
+    async def native_workspace_records(
+        self, *, agent: RegisteredAgent, root: str, external_session_id: str | None
+    ) -> list[dict[str, Any]]:
+        try:
+            return await asyncio.to_thread(
+                native_workspace.workspace_records,
+                agent.driver_kind.value,
+                Path(root),
+                external_session_id,
+            )
+        except (OSError, ValueError, sqlite3.DatabaseError) as exc:
+            raise DriverExecutionError(
+                "Native workspace metadata unavailable.", stage="native_metadata"
+            ) from exc
 
     @property
     def transport_kind(self) -> TransportKind:
@@ -441,73 +479,6 @@ class LocalProcessExecutionTransport:
                 "File read failed.", stage="read_file", retryable=False
             ) from exc
 
-    async def list_files(
-        self,
-        *,
-        agent: RegisteredAgent,
-        directory: str,
-        suffix: str = ".jsonl",
-    ) -> tuple[tuple[str, int], ...]:
-        entries = await self.scan_files(
-            agent=agent,
-            directory=directory,
-            suffix=suffix,
-            max_depth=1,
-            max_files=500,
-            read_head_bytes=0,
-        )
-        return tuple((e.path, e.mtime_ms) for e in entries)
-
-    async def scan_files(
-        self,
-        *,
-        agent: RegisteredAgent,
-        directory: str,
-        suffix: str = ".jsonl",
-        max_depth: int = 1,
-        max_files: int = 200,
-        read_head_bytes: int = 0,
-    ) -> tuple[ScannedFileEntry, ...]:
-        _ = agent
-        root = Path(directory)
-        if not root.is_dir():
-            return ()
-        collected: list[tuple[Path, int]] = []
-
-        def _walk(cur: Path, depth: int) -> None:
-            try:
-                it = list(cur.iterdir())
-            except OSError:
-                return
-            for item in it:
-                try:
-                    if item.is_file() and item.name.endswith(suffix):
-                        collected.append((item, int(item.stat().st_mtime * 1000)))
-                    elif depth < max_depth and item.is_dir() and not item.is_symlink():
-                        _walk(item, depth + 1)
-                except OSError:
-                    continue
-
-        _walk(root, 1)
-        collected.sort(key=lambda pair: pair[1], reverse=True)
-        out: list[ScannedFileEntry] = []
-        for path_obj, mtime_ms in collected[:max_files]:
-            head_txt = ""
-            if read_head_bytes > 0:
-                try:
-                    with path_obj.open("rb") as fh:
-                        head_txt = fh.read(read_head_bytes).decode(
-                            "utf-8", errors="replace"
-                        )
-                except OSError:
-                    head_txt = ""
-            out.append(
-                ScannedFileEntry(
-                    path=str(path_obj), mtime_ms=mtime_ms, head_text=head_txt
-                )
-            )
-        return tuple(out)
-
 
 class SshProcessExecutionTransport:
     """Executes managed CLI processes on a trusted remote POSIX host via OpenSSH with stdin 0700/0600 temp files and managed reverse tunnels."""
@@ -525,6 +496,87 @@ class SshProcessExecutionTransport:
     @property
     def transport_kind(self) -> TransportKind:
         return TransportKind.SSH_PROCESS
+
+    async def _native_metadata(
+        self, agent: RegisteredAgent, root: str, sid: str, *, reader: Path
+    ) -> object:
+        code = await asyncio.to_thread(reader.read_bytes)
+        rc, output, _ = await self._run_remote_command(
+            spec=self._require_ssh_spec(agent),
+            remote_cmd=shlex.join(["python3", "-", agent.driver_kind.value, root, sid]),
+            stdin_bytes=code,
+            stage="native_metadata",
+        )
+        if rc:
+            raise DriverExecutionError(
+                "Remote native metadata unavailable.", stage="native_metadata"
+            )
+        return json.loads(output)
+
+    async def native_occupied(
+        self, *, agent: RegisteredAgent, root: str, external_session_id: str
+    ) -> bool:
+        result = await self._native_metadata(
+            agent, root, external_session_id, reader=Path(native_store.__file__)
+        )
+        if type(result) is not bool:
+            raise DriverExecutionError(
+                "Invalid occupancy response.", stage="native_metadata"
+            )
+        return result
+
+    async def native_execution_records(
+        self, *, agent: RegisteredAgent, root: str, ids: tuple[str, ...]
+    ) -> dict[str, dict[str, object]]:
+        code = await asyncio.to_thread(Path(native_store.__file__).read_bytes)
+        command = (
+            agent.launch_spec.command
+            if agent.launch_spec and agent.driver_kind.value == "claude_code"
+            else ()
+        )
+        rc, output, _ = await self._run_remote_command(
+            spec=self._require_ssh_spec(agent),
+            remote_cmd=shlex.join(
+                [
+                    "python3",
+                    "-",
+                    agent.driver_kind.value,
+                    root,
+                    json.dumps(ids),
+                    json.dumps(command),
+                ]
+            ),
+            stdin_bytes=code,
+            stage="native_execution",
+            timeout_seconds=4.5,
+        )
+        if rc:
+            raise DriverExecutionError(
+                "Native status unavailable.", stage="native_execution"
+            )
+        result = json.loads(output)
+        if not isinstance(result, dict) or any(
+            k not in ids or not isinstance(v, dict) for k, v in result.items()
+        ):
+            raise ValueError("Invalid status response")
+        return result
+
+    async def native_workspace_records(
+        self, *, agent: RegisteredAgent, root: str, external_session_id: str | None
+    ) -> list[dict[str, Any]]:
+        result = await self._native_metadata(
+            agent,
+            root,
+            external_session_id or "",
+            reader=Path(native_workspace.__file__),
+        )
+        if not isinstance(result, list) or not all(
+            isinstance(row, dict) for row in result
+        ):
+            raise DriverExecutionError(
+                "Invalid native workspace metadata.", stage="native_metadata"
+            )
+        return result
 
     def _require_ssh_spec(self, agent: RegisteredAgent) -> SshProcessTransport:
         if not isinstance(agent.transport, SshProcessTransport):
@@ -600,9 +652,15 @@ class SshProcessExecutionTransport:
             out, err = await asyncio.wait_for(
                 proc.communicate(input=stdin_bytes), timeout=eff_timeout
             )
-        except TimeoutError:
-            proc.kill()
+        except (TimeoutError, asyncio.CancelledError) as exc:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
             await proc.wait()
+            if isinstance(exc, asyncio.CancelledError):
+                raise
             raise DriverExecutionError(
                 f"Remote SSH command timed out after {eff_timeout:.0f}s.",
                 stage=stage,
@@ -1171,118 +1229,3 @@ class SshProcessExecutionTransport:
                 retryable=False,
             )
         return out
-
-    async def list_files(
-        self,
-        *,
-        agent: RegisteredAgent,
-        directory: str,
-        suffix: str = ".jsonl",
-    ) -> tuple[tuple[str, int], ...]:
-        entries = await self.scan_files(
-            agent=agent,
-            directory=directory,
-            suffix=suffix,
-            max_depth=1,
-            max_files=500,
-            read_head_bytes=0,
-        )
-        return tuple((e.path, e.mtime_ms) for e in entries)
-
-    async def scan_files(
-        self,
-        *,
-        agent: RegisteredAgent,
-        directory: str,
-        suffix: str = ".jsonl",
-        max_depth: int = 1,
-        max_files: int = 200,
-        read_head_bytes: int = 0,
-    ) -> tuple[ScannedFileEntry, ...]:
-        """Single-roundtrip portable POSIX file scanner supporting nested depth & head snippets."""
-        spec = self._require_ssh_spec(agent)
-        py_script = (
-            "import json, os, sys\n"
-            "root, suf = sys.argv[1], sys.argv[2]\n"
-            "max_depth, max_files, head_bytes = int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5])\n"
-            "found = []\n"
-            "def walk(cur, depth):\n"
-            "  try:\n"
-            "    names = os.listdir(cur)\n"
-            "  except OSError:\n"
-            "    return\n"
-            "  for name in names:\n"
-            "    p = os.path.join(cur, name)\n"
-            "    try:\n"
-            "      if name.endswith(suf) and os.path.isfile(p):\n"
-            "        found.append((p, int(os.stat(p).st_mtime * 1000)))\n"
-            "      elif depth < max_depth and os.path.isdir(p) and not os.path.islink(p):\n"
-            "        walk(p, depth + 1)\n"
-            "    except OSError:\n"
-            "      continue\n"
-            "if os.path.isdir(root):\n"
-            "  walk(root, 1)\n"
-            "found.sort(key=lambda x: x[1], reverse=True)\n"
-            "out = []\n"
-            "for p, mt in found[:max_files]:\n"
-            "  head = ''\n"
-            "  if head_bytes > 0:\n"
-            "    try:\n"
-            "      with open(p, 'rb') as fh:\n"
-            "        head = fh.read(head_bytes).decode('utf-8', 'replace')\n"
-            "    except OSError:\n"
-            "      head = ''\n"
-            "  out.append([p, mt, head])\n"
-            "print(json.dumps(out))\n"
-        )
-        py_b64 = base64.b64encode(py_script.encode("utf-8")).decode("ascii")
-        # Pure POSIX sh fallback for minimal hosts without python3
-        if max_depth <= 1:
-            fallback_sh = (
-                f"if [ -d {shlex.quote(directory)} ]; then "
-                f"for f in {shlex.quote(directory)}/*{shlex.quote(suffix)}; do "
-                '[ -f "$f" ] && printf "%s\\t0\\n" "$f"; done; fi'
-            )
-        else:
-            fallback_sh = (
-                f"if [ -d {shlex.quote(directory)} ]; then "
-                f"for f in {shlex.quote(directory)}/*{shlex.quote(suffix)} {shlex.quote(directory)}/*/*{shlex.quote(suffix)}; do "
-                '[ -f "$f" ] && printf "%s\\t0\\n" "$f"; done; fi'
-            )
-        remote_cmd = (
-            f"if command -v python3 >/dev/null 2>&1; then "
-            f"python3 -c {shlex.quote(f'import base64;exec(base64.b64decode({py_b64!r}).decode())')} "
-            f"{shlex.quote(directory)} {shlex.quote(suffix)} {int(max_depth)} {int(max_files)} {int(read_head_bytes)}; "
-            f"else {fallback_sh}; fi"
-        )
-        rc, out, _ = await self._run_remote_command(
-            spec=spec, remote_cmd=remote_cmd, stage="ssh_scan_files"
-        )
-        if rc != 0 or not out.strip():
-            return ()
-        stripped = out.strip()
-        if stripped.startswith("["):
-            try:
-                parsed = json.loads(stripped)
-                return tuple(
-                    ScannedFileEntry(
-                        path=str(item[0]),
-                        mtime_ms=int(item[1]),
-                        head_text=str(item[2]) if len(item) > 2 else "",
-                    )
-                    for item in parsed
-                )
-            except (ValueError, IndexError, TypeError):
-                return ()
-        results: list[ScannedFileEntry] = []
-        for line in stripped.splitlines()[:max_files]:
-            if "\t" not in line:
-                continue
-            path_part, ts_part = line.rsplit("\t", 1)
-            try:
-                ms = int(float(ts_part))
-            except ValueError:
-                ms = 0
-            results.append(ScannedFileEntry(path=path_part, mtime_ms=ms, head_text=""))
-        results.sort(key=lambda e: e.mtime_ms, reverse=True)
-        return tuple(results)

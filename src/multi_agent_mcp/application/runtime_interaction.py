@@ -31,7 +31,6 @@ from multi_agent_mcp.domain.model.agent import (
 )
 from multi_agent_mcp.domain.model.runtime_interaction import (
     TERMINAL_INTERACTION_STATUSES,
-    BlockingScope,
     BlockingScopeKind,
     InputResponse,
     InteractionEnd,
@@ -70,16 +69,7 @@ class RuntimeInteractionContext:
     runtime_instance_id: str
     ticket_id: str
     owner_worker_id: str
-    hard_expires_at_ms: int
     supported_kinds: frozenset[InteractionKind]
-
-
-@dataclass
-class _BlockingInterval:
-    interaction_id: str
-    scope: BlockingScope
-    start_ms: int
-    end_ms: int | None = None
 
 
 @dataclass(frozen=True)
@@ -267,7 +257,7 @@ def parse_control_response_payload(
 
 
 class RuntimeInteractionService:
-    """Single-instance in-memory owner of active runtime Ask/Approve state, receipts, and blocking clocks."""
+    """Single-instance in-memory owner of active runtime Ask/Approve state, receipts, and deadlines."""
 
     def __init__(
         self,
@@ -290,7 +280,6 @@ class RuntimeInteractionService:
         self._receipts: OrderedDict[tuple[str, str, str], _IdempotentReceipt] = (
             OrderedDict()
         )
-        self._blocking_intervals: dict[str, list[_BlockingInterval]] = {}
 
         self._on_signal_changed: Callable[[], None] | None = None
         self._on_orchestrator_wakeup: Callable[[], None] | None = None
@@ -344,7 +333,6 @@ class RuntimeInteractionService:
 
     def register_runtime(self, ctx: RuntimeInteractionContext) -> None:
         self._runtimes[ctx.runtime_instance_id] = ctx
-        self._blocking_intervals.setdefault(ctx.runtime_instance_id, [])
 
     async def close_runtime(
         self,
@@ -371,7 +359,6 @@ class RuntimeInteractionService:
                 )
             else:
                 await self._withdraw_record(rec, reason=reason, detail="runtime_closed")
-        self._blocking_intervals.pop(runtime_instance_id, None)
 
     async def shutdown(self) -> None:
         self._shutting_down = True
@@ -417,7 +404,7 @@ class RuntimeInteractionService:
 
         t_now = now_ms()
         wait_ms = self._policy.runtime_interaction_wait_timeout_seconds * 1000
-        deadlines = [t_now + wait_ms, ctx.hard_expires_at_ms]
+        deadlines = [t_now + wait_ms]
         if request.native_deadline_ms is not None:
             deadlines.append(request.native_deadline_ms)
         expires_at_ms = min(deadlines)
@@ -438,15 +425,6 @@ class RuntimeInteractionService:
         self._records[interaction_id] = record
         self._active_by_key[request.key] = interaction_id
 
-        if request.blocking_scope.kind is not BlockingScopeKind.NONBLOCKING:
-            self._blocking_intervals.setdefault(ctx.runtime_instance_id, []).append(
-                _BlockingInterval(
-                    interaction_id=interaction_id,
-                    scope=request.blocking_scope,
-                    start_ms=t_now,
-                )
-            )
-
         delay_sec = max(0.01, (expires_at_ms - t_now) / 1000.0)
         loop = asyncio.get_running_loop()
         record.timer_handle = loop.call_later(
@@ -466,16 +444,6 @@ class RuntimeInteractionService:
             detail="interaction_wait_timeout",
         )
 
-    def _close_blocking_interval(
-        self, record: _InteractionRecord, *, t_now: int
-    ) -> None:
-        intervals = self._blocking_intervals.get(record.context.runtime_instance_id)
-        if not intervals:
-            return
-        for iv in intervals:
-            if iv.interaction_id == record.interaction_id and iv.end_ms is None:
-                iv.end_ms = max(iv.start_ms, t_now)
-
     def _cancel_timer(self, record: _InteractionRecord) -> None:
         if record.timer_handle is not None:
             record.timer_handle.cancel()
@@ -485,7 +453,6 @@ class RuntimeInteractionService:
         self, record: _InteractionRecord, *, t_now: int
     ) -> None:
         self._cancel_timer(record)
-        self._close_blocking_interval(record, t_now=t_now)
         if self._active_by_key.get(record.request.key) == record.interaction_id:
             self._active_by_key.pop(record.request.key, None)
         # Immediately erase answer content once terminal!
@@ -621,10 +588,7 @@ class RuntimeInteractionService:
         t_now = now_ms()
         # Case 1: Human response accepted -> verify live authority right before writing
         if record.status is InteractionStatus.ACCEPTED:
-            if (
-                t_now >= record.expires_at_ms
-                or t_now >= record.context.hard_expires_at_ms
-            ):
+            if t_now >= record.expires_at_ms:
                 self._end_without_write_receipt(
                     record,
                     status=InteractionStatus.EXPIRED,
@@ -1027,6 +991,20 @@ class RuntimeInteractionService:
 
     # --- Orchestrator & Session Read-Only Projections ---
 
+    def pending_blocking_kinds(
+        self, session_id: int, runtime_instance_id: str, at_ms: int
+    ) -> frozenset[InteractionKind]:
+        """Read pending human decisions without expiring or resolving anything."""
+        return frozenset(
+            rec.request.kind
+            for rec in self._records.values()
+            if rec.context.session_id == session_id
+            and rec.context.runtime_instance_id == runtime_instance_id
+            and rec.status is InteractionStatus.PENDING
+            and rec.expires_at_ms > at_ms
+            and rec.request.blocking_scope.kind is not BlockingScopeKind.NONBLOCKING
+        )
+
     def has_pending_for_runtime(self, runtime_instance_id: str) -> bool:
         return any(
             rec.context.runtime_instance_id == runtime_instance_id
@@ -1041,54 +1019,6 @@ class RuntimeInteractionService:
             if rec.context.session_id == session_id
             and rec.status is InteractionStatus.PENDING
         )
-
-    def active_count_for_runtime(self, runtime_instance_id: str) -> int:
-        return sum(
-            1
-            for rec in self._records.values()
-            if rec.context.runtime_instance_id == runtime_instance_id
-            and rec.status not in TERMINAL_INTERACTION_STATUSES
-        )
-
-    def compute_blocked_ms_for_input(
-        self,
-        *,
-        runtime_instance_id: str,
-        input_id: str,
-        since_ms: int,
-        now_ms_val: int,
-    ) -> int:
-        """Compute exact union duration of human-blocking intervals intersecting [since_ms, now_ms_val]."""
-        intervals = self._blocking_intervals.get(runtime_instance_id)
-        if not intervals or now_ms_val <= since_ms:
-            return 0
-        clipped: list[tuple[int, int]] = []
-        for iv in intervals:
-            if iv.scope.kind is BlockingScopeKind.NONBLOCKING:
-                continue
-            if (
-                iv.scope.kind is BlockingScopeKind.BLOCKED_INPUTS
-                and input_id not in iv.scope.input_ids
-            ):
-                continue
-            s = max(since_ms, iv.start_ms)
-            e = min(now_ms_val, iv.end_ms if iv.end_ms is not None else now_ms_val)
-            if e > s:
-                clipped.append((s, e))
-        if not clipped:
-            return 0
-        clipped.sort()
-        total = 0
-        cur_s, cur_e = clipped[0]
-        for s, e in clipped[1:]:
-            if s <= cur_e:
-                cur_e = max(cur_e, e)
-            else:
-                total += cur_e - cur_s
-                cur_s, cur_e = s, e
-        total += cur_e - cur_s
-        cap_ms = self._policy.runtime_interaction_wait_timeout_seconds * 1000
-        return min(total, cap_ms)
 
     def _expire_overdue_pending(self, t_now: int) -> None:
         for rec in list(self._records.values()):

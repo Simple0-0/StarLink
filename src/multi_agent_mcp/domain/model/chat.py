@@ -7,12 +7,9 @@ from dataclasses import dataclass
 from enum import Enum
 
 from multi_agent_mcp.domain.canonical import (
-    require_member_display_name,
     require_non_empty_text,
     require_non_negative_int,
     require_positive_int,
-    require_prompt_text,
-    require_sha256,
     require_single_line_name,
 )
 from multi_agent_mcp.domain.errors import (
@@ -138,6 +135,7 @@ class DirectChat(Chat):
 
     pair_participants_key: str
     active_direct_pair_key: str | None
+    uses_member_title: bool = False
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -209,6 +207,14 @@ class GroupChat(Chat):
         return ChatStatus.ACTIVE
 
 
+def default_direct_title(first_name: str, second_name: str) -> str:
+    """Build default DirectChat title guaranteed to fit within Chat.title <= 255 chars."""
+    raw = f"Direct: {first_name} <-> {second_name}"
+    if len(raw) <= 255:
+        return raw
+    return f"Direct: {first_name[:119]}… <-> {second_name[:119]}…"
+
+
 class ChatFactory:
     """Polymorphic factory enforcing DirectChat (==2) vs GroupChat (>=1) construction invariants."""
 
@@ -224,6 +230,7 @@ class ChatFactory:
         allow_member_invites: bool,
         allow_member_mention_all: bool,
         now_ms: int,
+        uses_member_title: bool = False,
     ) -> Chat:
         distinct = {p.key for p in participants}
         if len(distinct) != len(participants):
@@ -254,6 +261,7 @@ class ChatFactory:
                 updated_at_ms=now_ms,
                 pair_participants_key=pair_key,
                 active_direct_pair_key=pair_key,
+                uses_member_title=uses_member_title,
             )
 
         if chat_kind is ChatKind.GROUP:
@@ -285,7 +293,6 @@ class ChatMember:
     member_id: int
     chat_id: int
     principal: Principal
-    display_name: str
     role: MemberRole
     can_speak: bool
     status: MemberStatus
@@ -300,9 +307,6 @@ class ChatMember:
         require_positive_int(self.chat_id, field_name="chat_id")
         if not isinstance(self.principal, Principal):
             raise ValidationError("member.principal must be a Principal.")
-        require_member_display_name(
-            self.display_name, field_name="member.display_name", max_length=128
-        )
         if not isinstance(self.role, MemberRole):
             raise ValidationError("member.role must be a MemberRole.")
         if type(self.can_speak) is not bool:
@@ -338,10 +342,6 @@ class ChatMember:
             joined_after_sequence=self.joined_after_sequence,
         )
 
-    @property
-    def active_display_name(self) -> str | None:
-        return self.display_name if self.status is MemberStatus.ACTIVE else None
-
 
 @dataclass(frozen=True)
 class MemberDeliveryState:
@@ -353,14 +353,12 @@ class MemberDeliveryState:
     session_id: int | None
     binding_status: MemberDeliveryBindingStatus
     notification_mode: NotificationMode
-    member_prompt: str
     delivered_through_sequence: int
     notified_scan_sequence: int
     version: int
     created_at_ms: int
     updated_at_ms: int
     released_at_ms: int | None
-    last_delivered_prompt_sha256: str | None = None
 
     def __post_init__(self) -> None:
         require_positive_int(self.member_id, field_name="member_id")
@@ -378,7 +376,6 @@ class MemberDeliveryState:
             )
         if not isinstance(self.notification_mode, NotificationMode):
             raise ValidationError("notification_mode must be a NotificationMode.")
-        require_prompt_text(self.member_prompt, field_name="member_prompt")
         require_positive_int(
             self.delivered_through_sequence, field_name="delivered_through_sequence"
         )
@@ -396,11 +393,6 @@ class MemberDeliveryState:
         require_non_negative_int(self.version, field_name="version")
         require_positive_int(self.created_at_ms, field_name="created_at_ms")
         require_positive_int(self.updated_at_ms, field_name="updated_at_ms")
-        if self.last_delivered_prompt_sha256 is not None:
-            require_sha256(
-                self.last_delivered_prompt_sha256,
-                field_name="last_delivered_prompt_sha256",
-            )
         if self.binding_status is MemberDeliveryBindingStatus.RELEASED:
             if self.released_at_ms is None:
                 raise ValidationError(

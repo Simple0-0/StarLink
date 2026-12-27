@@ -6,12 +6,14 @@ import asyncio
 import json
 import time
 from collections.abc import AsyncIterator
+from functools import partial
 from typing import Any, Literal
 
+from anyio import from_thread
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from multi_agent_mcp.application.common.caller import (
     CallerContext,
@@ -112,6 +114,8 @@ def _http_status_for_error(code: DomainErrorCode) -> int:
     if code is DomainErrorCode.INTERACTION_UNSUPPORTED:
         return 422
     if code in {
+        DomainErrorCode.SESSION_NAME_REQUIRED,
+        DomainErrorCode.AMBIGUOUS_MENTION,
         DomainErrorCode.INVALID_ARGUMENT,
         DomainErrorCode.NAME_ID_MISMATCH,
         DomainErrorCode.BINARY_ATTACHMENT,
@@ -193,13 +197,19 @@ class _CreateSessionBody(BaseModel):
     agent: _NamedRefBody
     name: str
     description: str = ""
+    initial_prompt: str = ""
     discoverable: bool = False
-    external_session_id: str | None = None
     workspace_name: str | None = None
     workspace_root: str | None = None
     additional_workspaces: list[str] | None = None
     model: str | None = None
     runtime_config: dict[str, Any] | None = None
+
+
+class _ImportConversationBody(_CreateSessionBody):
+    workspace_revision: str | None = None
+    external_session_id: str
+    adopt_session_id: str | None = None
 
 
 class _UpdateSessionBody(BaseModel):
@@ -269,7 +279,8 @@ class _AgentLeaseStreamBody(BaseModel):
     host_namespace: str | None = None
     client_identity_key: str | None = None
     session_name: str | None = None
-    description: str = ""
+    role_description: str = ""
+    initial_prompt: str = ""
     workspace_root: str | None = None
     model: str | None = None
     resume_session_id: str | None = None
@@ -326,7 +337,14 @@ class _SubmitRuntimeInteractionResponseBody(BaseModel):
     response: dict[str, Any]
 
 
+class _NativeConnectionBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    port: int = Field(strict=True, ge=1, le=65535)
+    secret: SecretStr = Field(min_length=1, max_length=4096)
+
+
 class _ResetSessionResumeSecretBody(BaseModel):
+    link_enrollment_id: str | None = None
     model_config = ConfigDict(extra="forbid")
     operation_id: str
     verify_host_namespace: str | None = None
@@ -434,13 +452,14 @@ def build_control_plane_app(
     sse_heartbeat_seconds: float = 10.0,
     mcp_server: Any = None,
 ) -> FastAPI:
+    from multi_agent_mcp import __version__
     from multi_agent_mcp.interfaces.mcp.server import (
         compute_mcp_catalog_version,
         create_multi_agent_mcp_server,
         project_mcp_tools,
     )
 
-    app = FastAPI(title="Multi-Agent MCP Control Plane", version="0.11.0")
+    app = FastAPI(title="Multi-Agent MCP Control Plane", version=__version__)
     catalog_mcp = (
         mcp_server
         if mcp_server is not None
@@ -641,7 +660,6 @@ def build_control_plane_app(
                 "require_https_for_non_loopback_direct_url": p.require_https_for_non_loopback_direct_url,
                 "runtime_idle_ttl_seconds": p.runtime_idle_ttl_seconds,
                 "runtime_interaction_wait_timeout_seconds": p.runtime_interaction_wait_timeout_seconds,
-                "runtime_ticket_max_lifetime_seconds": p.runtime_ticket_max_lifetime_seconds,
                 "runtime_ticket_refresh_margin_seconds": p.runtime_ticket_refresh_margin_seconds,
                 "runtime_ticket_ttl_seconds": p.runtime_ticket_ttl_seconds,
                 "wakeup_cooldown_seconds": p.wakeup_cooldown_seconds,
@@ -790,7 +808,8 @@ def build_control_plane_app(
         request: Request,
         status: Literal["pending", "approved", "rejected", "cancelled", "expired"]
         | None = None,
-        kind: Literal["register_agent", "add_workspace"] | None = None,
+        kind: Literal["register_agent", "add_workspace", "import_conversation"]
+        | None = None,
         after_id: str | None = None,
         limit: int = 50,
     ) -> dict[str, Any]:
@@ -838,13 +857,13 @@ def build_control_plane_app(
         }
 
     @router.post("/control/approvals/{request_id}/approve")
-    def approve_control_request(
+    async def approve_control_request(
         request: Request,
         request_id: str,
         body: _ApproveRequestBody,
     ) -> dict[str, Any]:
         caller = _auth_control(request)
-        res = container.approve_request.handle(
+        res = await container.approve_request.handle(
             caller=caller,
             operation_id=body.operation_id,
             request_id=request_id,
@@ -1116,7 +1135,8 @@ def build_control_plane_app(
                 host_namespace=body.host_namespace,
                 client_identity_key=body.client_identity_key,
                 session_name=body.session_name,
-                description=body.description,
+                description=body.role_description,
+                initial_prompt=body.initial_prompt,
                 workspace_root=body.workspace_root,
                 model=body.model,
                 resume_session_id=body.resume_session_id,
@@ -1326,17 +1346,30 @@ def build_control_plane_app(
 
     # --- AgentSession Control Endpoints ---
 
+    @router.post("/sessions/import")
+    async def import_conversation(
+        request: Request, body: _ImportConversationBody
+    ) -> dict[str, Any]:
+        caller = _auth_control(request)
+        res = await container.import_conversation.handle(
+            caller=caller,
+            agent_ref=body.agent.to_domain(),
+            **body.model_dump(exclude={"agent"}),
+        )
+        event_broker.publish_directory_updated()
+        return {"ok": True, **res}
+
     @router.post("/sessions")
     def create_session(request: Request, body: _CreateSessionBody) -> dict[str, Any]:
         caller = _auth_control(request)
         res = container.create_session.handle(
+            initial_prompt=body.initial_prompt,
             caller=caller,
             operation_id=body.operation_id,
             agent_ref=body.agent.to_domain(),
             name=body.name,
             description=body.description,
             discoverable=body.discoverable,
-            external_session_id=body.external_session_id,
             workspace_name=body.workspace_name,
             workspace_root=body.workspace_root,
             additional_workspaces=body.additional_workspaces,
@@ -1357,15 +1390,17 @@ def build_control_plane_app(
         after_id: str | None = None,
         limit: int = 50,
     ) -> dict[str, Any]:
-        _auth_control(request)
+        caller = _auth_control(request)
         agent_int_id = (
             parse_entity_id(agent_id, entity_kind="agent")
             if agent_id is not None
             else None
         )
         after_int = parse_optional_after_id(after_id, entity_kind="session")
-        with container.tx.read() as uow:
-            rows = uow.sessions.list_sessions(
+        page = from_thread.run(
+            partial(
+                container.execution_status.page,
+                caller=caller,
                 agent_id=agent_int_id,
                 enrollment_id=enrollment_id,
                 discoverable_only=discoverable_only,
@@ -1374,33 +1409,19 @@ def build_control_plane_app(
                 after_id=after_int,
                 limit=limit,
             )
-            agent_cache: dict[int, Any] = {}
-            rt_leases: dict[int, Any] = {}
-            for s in rows:
-                if s.agent_id not in agent_cache:
-                    agent_cache[s.agent_id] = uow.agents.get_by_id(s.agent_id)
-                rt_leases[s.session_id] = uow.runtime_leases.get_by_session(
-                    s.session_id
-                )
+        )
         serialized_sessions: list[dict[str, Any]] = []
-        for s in rows:
-            ag = agent_cache.get(s.agent_id)
+        for entry in page:
+            s, ag = entry.session, entry.agent
             item = serialize_session(
                 s,
                 agent=ag,
-                runtime_lease=rt_leases.get(s.session_id),
+                runtime_lease=entry.lease,
                 include_runtime_details=True,
             )
-            drv = (
-                container.driver_registry.get(ag.driver_kind)
-                if ag is not None
-                else None
-            )
-            snap = (
-                drv.get_active_runtime_state(session_id=s.session_id)
-                if drv is not None
-                else None
-            )
+            item["execution_status"] = entry.execution_status.value
+            drv = container.driver_registry.get(ag.driver_kind)
+            snap = entry.snapshot
             item["runtime_interaction"] = {
                 "active_interaction_kinds": (
                     sorted(k.value for k in snap.active_interaction_kinds)
@@ -1409,14 +1430,9 @@ def build_control_plane_app(
                 ),
                 "has_pending_server_request": bool(
                     (snap is not None and snap.has_pending_server_request)
-                    or container.runtime_interactions.pending_count_for_session(
-                        s.session_id
-                    )
-                    > 0
+                    or entry.pending_count > 0
                 ),
-                "pending_count": container.runtime_interactions.pending_count_for_session(
-                    s.session_id
-                ),
+                "pending_count": entry.pending_count,
                 "runtime_active": snap is not None,
                 "static_interaction_kinds": (
                     sorted(k.value for k in drv.capabilities.interaction_kinds)
@@ -1480,6 +1496,30 @@ def build_control_plane_app(
         )
         return {"ok": True, **res}
 
+    @router.put("/sessions/{session_id}/native-connection")
+    async def connect_native(
+        request: Request, session_id: str, body: _NativeConnectionBody
+    ) -> dict[str, bool]:
+        _auth_control(request)
+        orchestrator = container.delivery_orchestrator
+        if not orchestrator:
+            raise ConflictError("Delivery is disabled.")
+        orchestrator.connect_native(
+            parse_entity_id(session_id, entity_kind="session"),
+            port=body.port,
+            secret=body.secret.get_secret_value(),
+        )
+        return {"ok": True}
+
+    @router.delete("/sessions/{session_id}/native-connection")
+    async def disconnect_native(request: Request, session_id: str) -> dict[str, bool]:
+        _auth_control(request)
+        if container.delivery_orchestrator:
+            container.delivery_orchestrator.disconnect_native(
+                parse_entity_id(session_id, entity_kind="session")
+            )
+        return {"ok": True}
+
     @router.post("/sessions/{session_id}/reset-resume-secret")
     def reset_session_resume_secret(
         request: Request,
@@ -1491,6 +1531,7 @@ def build_control_plane_app(
             caller=caller,
             operation_id=body.operation_id,
             session_id=session_id,
+            link_enrollment_id=body.link_enrollment_id,
             verify_host_namespace=body.verify_host_namespace,
             verify_client_identity_key=body.verify_client_identity_key,
         )
@@ -1917,6 +1958,7 @@ def build_control_plane_app(
         request: Request,
         agent_id: str,
         workspace_root: str | None = None,
+        external_session_id: str | None = None,
     ) -> dict[str, Any]:
         caller = _auth_control(request)
         return {
@@ -1926,6 +1968,7 @@ def build_control_plane_app(
                     caller=caller,
                     agent_id=parse_entity_id(agent_id, entity_kind="agent"),
                     workspace_root=workspace_root,
+                    external_session_id=external_session_id,
                 )
             ),
         }
@@ -2025,7 +2068,6 @@ def build_control_plane_app(
             ],
         }
 
-    # Mount Collab router BEFORE Control router so fixed `/api/v1/sessions/self` ALWAYS precedes `/api/v1/sessions/{session_id}`.
     app.include_router(
         build_collab_router(
             container,

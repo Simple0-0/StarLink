@@ -9,6 +9,9 @@ from pydantic import BaseModel, ConfigDict, Field
 from multi_agent_mcp.application.chat.handlers import InitialMemberInput
 from multi_agent_mcp.application.messaging.handlers import InlineAttachmentInput
 from multi_agent_mcp.domain.model.chat import NotificationMode
+from multi_agent_mcp.domain.model.collaboration import (
+    collaboration_subject,
+)
 from multi_agent_mcp.domain.model.common import NamedEntityRef
 
 
@@ -89,12 +92,7 @@ class InitialMemberSpecSchema(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    session: NamedEntityRefSchema = Field(
-        ..., description="Target AgentSession `{name, id}`."
-    )
-    display_name: str | None = Field(
-        default=None, min_length=1, max_length=128, description="Display name in chat."
-    )
+    agent: NamedEntityRefSchema = Field(..., description="Target Agent `{name, id}`.")
     notification_mode: (
         Literal["all_messages", "mentions_only", "manual_only"] | None
     ) = Field(default=None, description="Initial or suggested notification mode.")
@@ -107,8 +105,7 @@ class InitialMemberSpecSchema(BaseModel):
 
     def to_input(self) -> InitialMemberInput:
         return InitialMemberInput(
-            session_ref=self.session.to_domain(),
-            display_name=self.display_name,
+            session_ref=collaboration_subject(self.agent.to_domain()),
             notification_mode=(
                 NotificationMode(self.notification_mode)
                 if self.notification_mode is not None

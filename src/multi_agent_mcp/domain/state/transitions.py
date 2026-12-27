@@ -1,10 +1,9 @@
-"""Authoritative state transition guards for Chat, Invitation, SessionBinding, Ticket, and ApprovalRequest."""
+"""Authoritative state transition guards for Chat, Invitation, SessionBinding, and Ticket."""
 
 from __future__ import annotations
 
 from multi_agent_mcp.domain.errors import InvalidStateTransitionError
 from multi_agent_mcp.domain.model.agent import SessionBindingStatus
-from multi_agent_mcp.domain.model.approval import ApprovalStatus
 from multi_agent_mcp.domain.model.chat import ChatStatus
 from multi_agent_mcp.domain.model.invitation import InvitationStatus
 from multi_agent_mcp.domain.model.ticket import TicketStatus
@@ -44,21 +43,6 @@ TICKET_TRANSITIONS: dict[TicketStatus, frozenset[TicketStatus]] = {
     TicketStatus.REVOKED: frozenset(),
 }
 
-APPROVAL_TRANSITIONS: dict[ApprovalStatus, frozenset[ApprovalStatus]] = {
-    ApprovalStatus.PENDING: frozenset(
-        {
-            ApprovalStatus.APPROVED,
-            ApprovalStatus.REJECTED,
-            ApprovalStatus.CANCELLED,
-            ApprovalStatus.EXPIRED,
-        }
-    ),
-    ApprovalStatus.APPROVED: frozenset(),
-    ApprovalStatus.REJECTED: frozenset(),
-    ApprovalStatus.CANCELLED: frozenset(),
-    ApprovalStatus.EXPIRED: frozenset(),
-}
-
 
 def require_chat_transition(current: ChatStatus, target: ChatStatus) -> None:
     if target not in CHAT_TRANSITIONS[current]:
@@ -89,13 +73,4 @@ def require_ticket_transition(current: TicketStatus, target: TicketStatus) -> No
     if target not in TICKET_TRANSITIONS[current]:
         raise InvalidStateTransitionError(
             f"Illegal ticket status transition: {current.value} -> {target.value}."
-        )
-
-
-def require_approval_transition(
-    current: ApprovalStatus, target: ApprovalStatus
-) -> None:
-    if target not in APPROVAL_TRANSITIONS[current]:
-        raise InvalidStateTransitionError(
-            f"Illegal approval status transition: {current.value} -> {target.value}."
         )

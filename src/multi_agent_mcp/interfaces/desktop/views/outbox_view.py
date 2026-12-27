@@ -5,26 +5,30 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QComboBox,
     QHBoxLayout,
-    QHeaderView,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QTableWidget,
-    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
+from multi_agent_mcp.domain.model.delivery import InputEvidence
 from multi_agent_mcp.interfaces.desktop.api_client import DesktopApiClient
 from multi_agent_mcp.interfaces.desktop.sse_worker import (
     AsyncTaskDispatcher,
     format_client_error,
 )
 from multi_agent_mcp.interfaces.desktop.theme import (
+    apply_mono_style,
+    configure_table_columns,
     format_ts_ms,
+    make_status_item,
+    make_table_item,
     plain_label,
     style_table,
 )
@@ -47,9 +51,11 @@ class OutboxView(QWidget):
         self._tasks: list[dict[str, Any]] = []
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(14, 14, 14, 14)
+        root.setContentsMargins(16, 16, 16, 16)
+        root.setSpacing(10)
 
         top = QHBoxLayout()
+        top.setSpacing(8)
         top.addWidget(plain_label("投递 Outbox 与运行诊断", object_name="PageTitle"))
         top.addStretch(1)
 
@@ -101,12 +107,19 @@ class OutboxView(QWidget):
             ]
         )
         style_table(self._table)
-        for c in range(8):
-            self._table.horizontalHeader().setSectionResizeMode(
-                c, QHeaderView.ResizeMode.ResizeToContents
-            )
-        self._table.horizontalHeader().setSectionResizeMode(
-            8, QHeaderView.ResizeMode.Stretch
+        configure_table_columns(
+            self._table,
+            [
+                ("interactive", 148),
+                ("interactive", 172),
+                ("interactive", 148),
+                ("contents", None),
+                ("contents", None),
+                ("contents", None),
+                ("interactive", 125),
+                ("contents", None),
+                ("stretch", None),
+            ],
         )
         self._table.currentCellChanged.connect(self._on_row_changed)
         root.addWidget(self._table, 2)
@@ -116,7 +129,8 @@ class OutboxView(QWidget):
         )
         self.diagnostic_view = QPlainTextEdit()
         self.diagnostic_view.setReadOnly(True)
-        self.diagnostic_view.setMaximumHeight(180)
+        apply_mono_style(self.diagnostic_view, read_only=True)
+        self.diagnostic_view.setMaximumHeight(185)
         root.addWidget(self.diagnostic_view, 1)
 
     def refresh(self) -> None:
@@ -126,9 +140,28 @@ class OutboxView(QWidget):
             return self._api.list_delivery_tasks(status=st, limit=100)
 
         def _ok(res: dict[str, Any]) -> None:
+            _status_tones = {
+                "delivered": "ok",
+                "claimed": "info",
+                "pending": "warn",
+                "retry_wait": "warn",
+                "待核实": "warn",
+                "dead_letter": "danger",
+                "cancelled": "muted",
+            }
+            prev_row = self._table.currentRow()
+            prev_id = (
+                str(self._tasks[prev_row].get("delivery_id") or "")
+                if 0 <= prev_row < len(self._tasks)
+                else ""
+            )
             self._tasks = list(res.get("tasks") or [])
             self._table.setRowCount(len(self._tasks))
+            restore_row = -1
             for r, t in enumerate(self._tasks):
+                did = str(t.get("delivery_id") or "")
+                if prev_id and did == prev_id:
+                    restore_row = r
                 if t.get("from_sequence") is not None:
                     f_end = t.get("frozen_end_sequence")
                     seq = (
@@ -147,29 +180,67 @@ class OutboxView(QWidget):
                         else "-"
                     )
                 )
+                self._table.setItem(r, 0, make_table_item(did, tooltip=did, mono=True))
                 self._table.setItem(
-                    r, 0, QTableWidgetItem(str(t.get("delivery_id") or ""))
+                    r, 1, make_table_item(chat_or_req, tooltip=chat_or_req, mono=True)
                 )
-                self._table.setItem(r, 1, QTableWidgetItem(chat_or_req))
+                target_sid = str(t.get("target_session_id") or "")
                 self._table.setItem(
-                    r, 2, QTableWidgetItem(str(t.get("target_session_id") or ""))
+                    r, 2, make_table_item(target_sid, tooltip=target_sid, mono=True)
                 )
-                self._table.setItem(r, 3, QTableWidgetItem(str(t.get("status") or "")))
+                status = str(t.get("status") or "")
+                proof = (t.get("ack_payload") or {}).get("input_evidence")
+                if (
+                    status == "claimed"
+                    and proof == InputEvidence.AWAITING_CONFIRMATION.value
+                ):
+                    status = "待核实"
                 self._table.setItem(
-                    r, 4, QTableWidgetItem(str(t.get("delivery_timing") or "next"))
+                    r, 3, make_status_item(status, _status_tones.get(status, "muted"))
                 )
                 self._table.setItem(
-                    r, 5, QTableWidgetItem(str(t.get("dispatch_phase") or "-"))
+                    r,
+                    4,
+                    make_table_item(
+                        str(t.get("delivery_timing") or "next"),
+                        align=Qt.AlignmentFlag.AlignCenter,
+                    ),
                 )
                 self._table.setItem(
-                    r, 6, QTableWidgetItem(str(t.get("delivery_kind") or ""))
+                    r,
+                    5,
+                    make_table_item(
+                        str(t.get("dispatch_phase") or "-"),
+                        align=Qt.AlignmentFlag.AlignCenter,
+                    ),
                 )
-                self._table.setItem(r, 7, QTableWidgetItem(seq))
+                self._table.setItem(
+                    r,
+                    6,
+                    make_table_item(
+                        str(t.get("delivery_kind") or ""),
+                        mono=True,
+                    ),
+                )
+                self._table.setItem(
+                    r,
+                    7,
+                    make_table_item(
+                        seq, mono=seq != "-", align=Qt.AlignmentFlag.AlignCenter
+                    ),
+                )
                 self._table.setItem(
                     r,
                     8,
-                    QTableWidgetItem(f"{t.get('attempts')}/{t.get('max_attempts')}"),
+                    make_table_item(
+                        f"{t.get('attempts')}/{t.get('max_attempts')}",
+                        mono=True,
+                        align=Qt.AlignmentFlag.AlignCenter,
+                    ),
                 )
+            if self._tasks:
+                target_row = restore_row if restore_row >= 0 else 0
+                self._table.setCurrentCell(target_row, 0)
             self._on_row_changed(self._table.currentRow(), 0, -1, 0)
 
         def _err(exc: BaseException) -> None:

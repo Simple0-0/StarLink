@@ -1,24 +1,34 @@
-"""Collaboration REST Router & Continuous-Auth Signal SSE (`/api/v1/collaboration/*`, `/sessions/self`, `/chats/*`, `/invitations/*`, `/events/stream`)."""
+"""Collaboration REST Router & Continuous-Auth Signal SSE (`/api/v1/collaboration/*`, `/collaboration/agents/self`, `/chats/*`, `/invitations/*`, `/events/stream`)."""
 
 from __future__ import annotations
 
 import asyncio
 import json
 from collections.abc import AsyncIterator
+from functools import partial
 from typing import Any, Literal
 
+from anyio import from_thread
 from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, field_validator
 
 from multi_agent_mcp.application.chat.handlers import InitialMemberInput
 from multi_agent_mcp.application.common.caller import CallerContext
 from multi_agent_mcp.application.messaging.handlers import InlineAttachmentInput
 from multi_agent_mcp.application.registry.handlers import _UNSET
 from multi_agent_mcp.bootstrap.container import ApplicationContainer
-from multi_agent_mcp.domain.canonical import canonical_json_str, parse_entity_id
+from multi_agent_mcp.domain.canonical import (
+    canonical_json_str,
+    format_entity_id,
+    parse_entity_id,
+)
 from multi_agent_mcp.domain.errors import DomainError, ValidationError
 from multi_agent_mcp.domain.model.chat import ChatKind, MemberStatus, NotificationMode
+from multi_agent_mcp.domain.model.collaboration import (
+    collaboration_subject,
+    execution_environment,
+)
 from multi_agent_mcp.domain.model.common import NamedEntityRef
 from multi_agent_mcp.interfaces.http.event_broker import UiEventBroker, UiSignalEvent
 from multi_agent_mcp.interfaces.workspace_selection import WorkspaceSelectionSchema
@@ -36,23 +46,35 @@ class _CollabNamedRef(BaseModel):
 class _InstantiationBody(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     operation_id: str
-    agent: _CollabNamedRef
+    environment: _CollabNamedRef
     name: str
-    workspace: WorkspaceSelectionSchema
+    workspace: WorkspaceSelectionSchema | None = None
     model: str
-    description: str = ""
+    role_description: str = ""
+    initial_prompt: str = ""
     additional_workspaces: list[WorkspaceSelectionSchema] | None = None
     expected_workspaces_version: int | None = None
     permission_mode: str | None = None
     effort: str | None = None
     sandbox: bool | None = None
 
+    @field_validator("workspace")
+    @classmethod
+    def validate_explicit_workspace(
+        cls, value: WorkspaceSelectionSchema | None
+    ) -> WorkspaceSelectionSchema:
+        if value is None:
+            raise ValueError(
+                "Omit workspace to use the default, or provide a selection object."
+            )
+        return value
+
 
 class _SubmitApprovalRequestBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     operation_id: str
-    kind: Literal["register_agent", "add_workspace"]
-    target_agent: _CollabNamedRef | None = None
+    kind: Literal["register_agent", "add_workspace", "import_conversation"]
+    environment: _CollabNamedRef | None = None
     payload: dict[str, Any]
 
 
@@ -63,8 +85,7 @@ class _CancelApprovalRequestBody(BaseModel):
 
 class _InitialMemberBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    session: _CollabNamedRef
-    display_name: str | None = None
+    agent: _CollabNamedRef
     notification_mode: (
         Literal["all_messages", "mentions_only", "manual_only"] | None
     ) = None
@@ -73,8 +94,7 @@ class _InitialMemberBody(BaseModel):
 
     def to_input(self) -> InitialMemberInput:
         return InitialMemberInput(
-            session_ref=self.session.to_domain(),
-            display_name=self.display_name,
+            session_ref=collaboration_subject(self.agent.to_domain()),
             notification_mode=(
                 NotificationMode(self.notification_mode)
                 if self.notification_mode is not None
@@ -89,7 +109,6 @@ class _CreateChatBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     operation_id: str
     chat_kind: Literal["direct", "group"]
-    creator_display_name: str | None = None
     initial_members: list[_InitialMemberBody] = []
     title: str | None = None
     description: str = ""
@@ -148,7 +167,7 @@ class _UpdateSelfProfileBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     operation_id: str
     name: str | None = None
-    description: str | None = None
+    role_description: str | None = None
     workspace_root: str | None = None
     model: str | None = None
 
@@ -157,10 +176,7 @@ class _UpdateSelfMemberBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     operation_id: str
     name: str
-    notification_mode: (
-        Literal["all_messages", "mentions_only", "manual_only"] | None
-    ) = None
-    display_name: str | None = None
+    notification_mode: Literal["all_messages", "mentions_only", "manual_only"]
 
 
 class _LeaveChatBody(BaseModel):
@@ -183,8 +199,7 @@ class _SendInvitationBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     operation_id: str
     chat_name: str
-    target_session: _CollabNamedRef
-    proposed_display_name: str | None = None
+    target_agent: _CollabNamedRef
     suggested_notification_mode: Literal[
         "all_messages", "mentions_only", "manual_only"
     ] = "mentions_only"
@@ -197,7 +212,6 @@ class _RespondInvitationBody(BaseModel):
     operation_id: str
     chat: _CollabNamedRef
     decision: Literal["accept", "reject"]
-    display_name: str | None = None
     notification_mode: (
         Literal["all_messages", "mentions_only", "manual_only"] | None
     ) = None
@@ -236,8 +250,8 @@ def build_collab_router(
 
     # --- Peer Discovery, Managed Environments, Read-Only Models & Autonomous Requests ---
 
-    @router.get("/collaboration/peers")
-    def list_peers(
+    @router.get("/collaboration/agents")
+    def list_agents(
         request: Request,
         keyword: str | None = None,
         after_id: str | None = None,
@@ -245,35 +259,40 @@ def build_collab_router(
     ) -> dict[str, Any]:
         return {
             "ok": True,
-            **container.list_sessions.handle(
-                caller=_auth(request),
-                keyword=keyword,
-                after_id=after_id,
-                limit=limit,
+            **from_thread.run(
+                partial(
+                    container.list_sessions.handle,
+                    caller=_auth(request),
+                    keyword=keyword,
+                    after_id=after_id,
+                    limit=limit,
+                )
             ),
         }
 
-    @router.get("/collaboration/agents")
-    def available_agents(
+    @router.get("/collaboration/environments")
+    def available_environments(
         request: Request,
         keyword: str | None = None,
         after_id: str | None = None,
         limit: int = 50,
     ) -> dict[str, Any]:
-        data = container.instantiation.list_agents(
+        data = container.instantiation.list_environments(
             caller=_auth(request), keyword=keyword, after_id=after_id, limit=limit
         )
         return {"ok": True, **data}
 
-    @router.get("/collaboration/agents/{agent_id}/models")
+    @router.get("/collaboration/environments/{environment_id}/models")
     def read_agent_models(
         request: Request,
-        agent_id: str,
+        environment_id: str,
         name: str,
     ) -> dict[str, Any]:
         data = container.model_catalog.read_for_caller(
             caller=_auth(request),
-            agent_ref=NamedEntityRef(name=name, id=agent_id),
+            agent_ref=execution_environment(
+                NamedEntityRef(name=name, id=environment_id)
+            ),
         )
         return {"ok": True, **data}
 
@@ -282,11 +301,14 @@ def build_collab_router(
         data = container.instantiation.instantiate(
             caller=_auth(request),
             operation_id=body.operation_id,
-            agent_ref=body.agent.to_domain(),
+            agent_ref=execution_environment(body.environment.to_domain()),
             name=body.name,
-            workspace=body.workspace.to_domain(),
+            workspace=body.workspace.to_domain()
+            if body.workspace is not None
+            else None,
             model=body.model,
-            description=body.description,
+            description=body.role_description,
+            initial_prompt=body.initial_prompt,
             additional_workspaces=[
                 w.to_domain() for w in body.additional_workspaces or ()
             ],
@@ -305,24 +327,34 @@ def build_collab_router(
     ) -> dict[str, Any]:
         caller = _auth(request)
         if body.kind == "register_agent":
-            if body.target_agent is not None:
+            if body.environment is not None:
                 raise ValidationError(
-                    "target_agent must be omitted for register_agent requests."
+                    "environment must be omitted for register_agent requests."
                 )
+            draft = dict(body.payload)
+            if "max_live_sessions" in draft:
+                raise ValidationError(
+                    "Unknown environment parameter. Use max_live_agents."
+                )
+            if "max_live_agents" in draft:
+                draft["max_live_sessions"] = draft.pop("max_live_agents")
             res = container.submit_approval.submit_register_agent(
                 caller=caller,
                 operation_id=body.operation_id,
-                payload=body.payload,
+                payload=draft,
             )
             return {"ok": True, **res}
-        if body.target_agent is None:
-            raise ValidationError(
-                "target_agent is required for add_workspace requests."
-            )
-        res = container.submit_approval.submit_add_workspace(
+        if body.environment is None:
+            raise ValidationError(f"environment is required for {body.kind} requests.")
+        submit = (
+            container.submit_approval.submit_import_conversation
+            if body.kind == "import_conversation"
+            else container.submit_approval.submit_add_workspace
+        )
+        res = submit(
             caller=caller,
             operation_id=body.operation_id,
-            target_agent_ref=body.target_agent.to_domain(),
+            target_agent_ref=execution_environment(body.environment.to_domain()),
             payload=body.payload,
         )
         return {"ok": True, **res}
@@ -364,19 +396,21 @@ def build_collab_router(
 
     # --- Self Session Identity ---
 
-    @router.get("/sessions/self")
+    @router.get("/collaboration/agents/self")
     def get_self_session(request: Request) -> dict[str, Any]:
         caller = _auth(request)
         return {"ok": True, **container.get_self_session.handle(caller=caller)}
 
-    @router.patch("/sessions/self")
+    @router.patch("/collaboration/agents/self")
     def update_self_profile(
         request: Request, body: _UpdateSelfProfileBody
     ) -> dict[str, Any]:
         caller = _auth(request)
         name_arg: Any = body.name if "name" in body.model_fields_set else _UNSET
         desc_arg: Any = (
-            body.description if "description" in body.model_fields_set else _UNSET
+            body.role_description
+            if "role_description" in body.model_fields_set
+            else _UNSET
         )
         ws_arg: Any = (
             body.workspace_root if "workspace_root" in body.model_fields_set else _UNSET
@@ -422,7 +456,6 @@ def build_collab_router(
             caller=caller,
             operation_id=body.operation_id,
             chat_kind=body.chat_kind,
-            creator_display_name=body.creator_display_name,
             initial_members=[m.to_input() for m in body.initial_members],
             title=body.title,
             description=body.description,
@@ -436,7 +469,11 @@ def build_collab_router(
         if body.chat_kind == "group":
             event_broker.publish_directory_updated(chat_id=chat_int)
             event_broker.publish_workspace_group_updated(chat_int)
-            if res.get("invitations"):
+            for invitation in res["invitations"]:
+                event_broker.publish_invitation_updated(
+                    chat_id=chat_int, target_agent_id=invitation["target_agent"]["id"]
+                )
+            if res["invitations"]:
                 event_broker.publish_delivery_updated(chat_int)
         elif container.policy.allow_control_plane_direct_chat_audit:
             event_broker.publish_workspace_group_updated(chat_int)
@@ -591,7 +628,6 @@ def build_collab_router(
             operation_id=body.operation_id,
             chat_ref=NamedEntityRef(name=body.name, id=chat_id),
             notification_mode=body.notification_mode,
-            display_name=body.display_name,
         )
         chat_int = parse_entity_id(chat_id, entity_kind="chat")
         event_broker.publish_chat_updated(chat_int)
@@ -686,19 +722,15 @@ def build_collab_router(
             caller=caller,
             operation_id=body.operation_id,
             chat_ref=NamedEntityRef(name=body.chat_name, id=chat_id),
-            proposed_display_name=body.proposed_display_name,
-            target_session_ref=body.target_session.to_domain(),
+            target_session_ref=collaboration_subject(body.target_agent.to_domain()),
             suggested_notification_mode=body.suggested_notification_mode,
             member_prompt=body.member_prompt,
             invite_message=body.invite_message,
         )
         chat_int = parse_entity_id(chat_id, entity_kind="chat")
-        inv_target_key = res.get("invitation", {}).get("target_principal")
         event_broker.publish_invitation_updated(
             chat_id=chat_int,
-            target_principal_key=(
-                str(inv_target_key) if isinstance(inv_target_key, str) else None
-            ),
+            target_agent_id=res["invitation"].get("target_agent", {}).get("id"),
         )
         if _is_control_observable_chat(chat_int):
             event_broker.publish_delivery_updated(chat_int)
@@ -716,13 +748,15 @@ def build_collab_router(
             chat_ref=body.chat.to_domain(),
             invitation_id=invitation_id,
             decision=body.decision,
-            display_name=body.display_name,
             notification_mode=body.notification_mode,
             reason=body.reason,
         )
         chat_int = parse_entity_id(body.chat.id, entity_kind="chat")
         event_broker.publish_invitation_updated(
-            chat_id=chat_int, target_principal_key=caller.principal.key
+            chat_id=chat_int,
+            target_agent_id=format_entity_id(
+                caller.session.session_id, entity_kind="agent"
+            ),
         )
         event_broker.publish_chat_updated(chat_int)
         if _is_control_observable_chat(chat_int):
@@ -743,12 +777,9 @@ def build_collab_router(
             reason=body.reason,
         )
         chat_int = parse_entity_id(body.chat.id, entity_kind="chat")
-        inv_target_key = res.get("invitation", {}).get("target_principal")
         event_broker.publish_invitation_updated(
             chat_id=chat_int,
-            target_principal_key=(
-                str(inv_target_key) if isinstance(inv_target_key, str) else None
-            ),
+            target_agent_id=res["invitation"].get("target_agent", {}).get("id"),
         )
         if _is_control_observable_chat(chat_int):
             event_broker.publish_workspace_group_updated(chat_int)
@@ -771,7 +802,9 @@ def build_collab_router(
                 return True
             return _is_active_chat_member(ev.chat_id, live_caller)
         if ev.event_type == "invitation_updated":
-            if ev.target_principal_key == live_caller.principal.key:
+            if ev.target_agent_id == format_entity_id(
+                live_caller.session.session_id, entity_kind="agent"
+            ):
                 return True
             if ev.chat_id is not None and _is_active_chat_member(
                 ev.chat_id, live_caller

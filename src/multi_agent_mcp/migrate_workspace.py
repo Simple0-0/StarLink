@@ -1,0 +1,266 @@
+"""Offline v11, v12 or v13 -> v14 export. Explicit source and fresh candidate; never switches a live service."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+from typing import Any
+
+from multi_agent_mcp.domain.canonical import (
+    canonical_json_str,
+    canonical_sha256,
+    format_entity_id,
+    parse_entity_id,
+)
+from multi_agent_mcp.infrastructure.persistence.sqlite.connection import (
+    EXPECTED_TABLES,
+    SCHEMA_USER_VERSION,
+    verify_schema_integrity,
+)
+
+_V13_SCHEMA_SHA256 = "73725547ab9074eeca26fb088ba3aabb0c3e39f8efb67d6b2486d669f831e1a1"
+_V12_SCHEMA_SHA256 = "aeee9e1b42d517b48ae0df4ab147882f256bbcd25eb1685d1d5eb927067370db"
+_V11_SCHEMA_SHA256 = "9697aa0fde2ab37e240467b764a4f4655031c8b6083a7c8891b637badae504c5"
+
+
+def _source_version(source: sqlite3.Connection) -> int:
+    version = source.execute("PRAGMA user_version").fetchone()[0]
+    expected = {
+        11: _V11_SCHEMA_SHA256,
+        12: _V12_SCHEMA_SHA256,
+        13: _V13_SCHEMA_SHA256,
+    }.get(version)
+    if expected is None:
+        raise ValueError("Expected a v11, v12 or v13 backup")
+    ddl = list(
+        source.execute(
+            "SELECT type,name,sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name"
+        )
+    )
+    if hashlib.sha256(json.dumps(ddl).encode()).hexdigest() != expected:
+        raise ValueError(f"Unknown v{version} schema")
+    if version in (12, 13):
+        return version
+    if source.execute(
+        "SELECT 1 FROM session_runtime_lease UNION ALL SELECT 1 FROM delivery_task WHERE status IN ('claimed','retry_wait') LIMIT 1"
+    ).fetchone():
+        raise ValueError(
+            "Drain runtimes, claims and in-progress retries before exporting"
+        )
+    if source.execute(
+        "SELECT 1 FROM approval_request WHERE status='pending' AND json_type(original_payload_json,'$.session_creation') IS NOT NULL"
+    ).fetchone():
+        raise ValueError("Resolve outstanding creation approvals before exporting")
+    if source.execute("""SELECT 1 FROM member_delivery_state s WHERE s.member_prompt <> '' AND NOT EXISTS
+        (SELECT 1 FROM chat_invitation i WHERE i.chat_id=s.chat_id AND i.result_member_id=s.member_id
+        AND i.result_joined_after_sequence=s.joined_after_sequence AND i.member_prompt=s.member_prompt) LIMIT 1""").fetchone():
+        raise ValueError("Member instructions without corresponding invitation")
+    return version
+
+
+def _runtime_config(config: dict[str, Any]) -> None:
+    if config.pop("append_system_prompt", None):
+        raise ValueError(
+            "Resolve nonempty Claude system instructions explicitly before exporting"
+        )
+
+
+def _convert_approval(obj: dict[str, Any]) -> None:
+    for key in ("original_payload", "final_payload"):
+        body = obj.get(key)
+        if not body or "session_creation" not in body:
+            continue
+        if canonical_sha256(body) != obj[key + "_sha256"]:
+            raise ValueError("Creation approval digest mismatch")
+        intent = body["session_creation"]
+        _runtime_config(intent["runtime_config"])
+        intent["initial_prompt"] = ""
+        obj[key + "_sha256"] = canonical_sha256(body)
+
+
+def _agent_id(session_id: str) -> str:
+    return format_entity_id(
+        parse_entity_id(session_id, entity_kind="session"), entity_kind="agent"
+    )
+
+
+def _environment_id(agent_id: str) -> str:
+    return format_entity_id(
+        parse_entity_id(agent_id, entity_kind="agent"), entity_kind="environment"
+    )
+
+
+def _convert_receipt(command: str, receipt: dict[str, Any]) -> dict[str, Any]:
+    # Only typed receipt fields are converted. Message bodies and arbitrary JSON remain opaque.
+    if command == "agent_instantiate" and receipt.get("status") == "created":
+        env = receipt.pop("agent")
+        env["id"] = _environment_id(env["id"])
+        receipt["environment"] = env
+        subject = receipt.pop("session")
+        subject["id"] = _agent_id(subject["id"])
+        receipt["agent"] = subject
+    elif command == "self_profile":
+        subject = receipt["session"]
+        receipt = {
+            "id": _agent_id(subject["id"]),
+            "name": subject["name"],
+            "delivery_mode": "active_fetch"
+            if receipt["wakeup_mode"] == "pull_only"
+            else "auto_receive",
+            "role_description": receipt["description"],
+            "model": receipt["model"],
+            "workspace_root": receipt["workspace_root"],
+            "discoverable": receipt["discoverable"],
+        }
+    elif command == "chat_manage:create" or command.startswith("group_membership:"):
+        for inv in receipt.get("invitations", []) + (
+            [receipt["invitation"]] if "invitation" in receipt else []
+        ):
+            inv.pop("target_principal", None)
+            if "target_session" in inv:
+                ref = inv.pop("target_session")
+                inv["target_agent"] = {"id": _agent_id(ref["id"]), "name": ref["name"]}
+            if inv.get("status") != "pending":
+                inv.pop("member_prompt", None)
+    elif command.startswith("agent_request:"):
+        req = receipt["request"]
+        if "target_agent_id" in req:
+            req["target_environment_id"] = _environment_id(req.pop("target_agent_id"))
+        if "resulting_agent" in req:
+            env = req.pop("resulting_agent")
+            env["id"] = _environment_id(env["id"])
+            req["resulting_environment"] = env
+        if "resulting_session" in req:
+            ref = req.pop("resulting_session")
+            req["resulting_agent"] = {"id": _agent_id(ref["id"]), "name": ref["name"]}
+    if "approval" in receipt:
+        _convert_approval(receipt["approval"])
+    if "session_detail" in receipt and "runtime_config" in receipt["session_detail"]:
+        _runtime_config(receipt["session_detail"]["runtime_config"])
+    return receipt
+
+
+def _project(table: str, row: dict[str, Any]) -> dict[str, Any]:
+    if table == "agent_session":
+        cfg = json.loads(row["runtime_config_json"])
+        _runtime_config(cfg)
+        row["runtime_config_json"] = canonical_json_str(cfg)
+    elif table == "member_delivery_state":
+        del row["member_prompt"], row["last_delivered_prompt_sha256"]
+    elif table == "command_ledger":
+        row["receipt_json"] = canonical_json_str(
+            _convert_receipt(row["command_name"], json.loads(row["receipt_json"]))
+        )
+    elif table == "approval_request":
+        for key in ("original_payload", "final_payload"):
+            if row[key + "_json"] is not None:
+                row[key] = json.loads(row[key + "_json"])
+        _convert_approval(row)
+        for key in ("original_payload", "final_payload"):
+            if key in row:
+                row[key + "_json"] = canonical_json_str(row.pop(key))
+    return row
+
+
+def export_workspace(source_path: Path, destination: Path) -> dict[str, int]:
+    """Read a stopped backup under one snapshot and create a verified, independent database."""
+    if destination.exists() or not source_path.is_file():
+        raise ValueError("Supply an existing backup and an unused output path")
+    counts: dict[str, int] = {}
+    with closing(
+        sqlite3.connect(source_path.resolve().as_uri() + "?mode=ro", uri=True)
+    ) as src:
+        src.execute("BEGIN")
+        source_version = _source_version(src)
+        src.row_factory = sqlite3.Row
+        destination.touch(exist_ok=False, mode=0o600)
+        try:
+            with closing(sqlite3.connect(destination)) as dst:
+                dst.row_factory = sqlite3.Row
+                dst.executescript(
+                    Path(__file__)
+                    .with_name("infrastructure")
+                    .joinpath("persistence/sqlite/schema.sql")
+                    .read_text(encoding="utf-8")
+                )
+                with dst:
+                    dst.execute("BEGIN IMMEDIATE")
+                    dst.execute("PRAGMA defer_foreign_keys=ON")
+                    for table in sorted(EXPECTED_TABLES):
+                        count = 0
+                        for original in src.execute(f'SELECT * FROM "{table}"'):
+                            row = dict(original)
+                            if source_version == 11:
+                                row = _project(table, row)
+                            if table == "chat_member":
+                                del row["display_name"], row["active_display_name"]
+                            elif table == "chat_invitation":
+                                del row["proposed_display_name"]
+                            elif table == "command_ledger" and (
+                                row["command_name"] == "chat_manage:create"
+                                or row["command_name"].startswith("group_membership:")
+                            ):
+                                result = json.loads(row["receipt_json"])
+                                for invite in result.get("invitations", []) + (
+                                    [result["invitation"]]
+                                    if result.get("invitation")
+                                    else []
+                                ):
+                                    invite.pop("proposed_display_name", None)
+                                row["receipt_json"] = canonical_json_str(result)
+                            if (
+                                source_version < 13
+                                and table == "approval_request"
+                                and row["kind"] == "add_workspace"
+                                and row["status"] == "approved"
+                            ):
+                                body = json.loads(row["original_payload_json"])
+                                if "session_creation" in body:
+                                    if (
+                                        canonical_sha256(body)
+                                        != row["original_payload_sha256"]
+                                    ):
+                                        raise ValueError(
+                                            "Creation approval digest mismatch"
+                                        )
+                                    ref = body["session_creation"]["session"]
+                                    row["resulting_session_id"] = parse_entity_id(
+                                        ref["id"], entity_kind="session"
+                                    )
+                                    row["resulting_session_name_snapshot"] = ref["name"]
+                            fields = ",".join(row)
+                            placeholders = ",".join("?" for _ in row)
+                            dst.execute(
+                                f'INSERT INTO "{table}" ({fields}) VALUES ({placeholders})',
+                                tuple(row.values()),
+                            )
+                            count += 1
+                        if (
+                            dst.execute(f'SELECT count(*) FROM "{table}"').fetchone()[0]
+                            != count
+                        ):
+                            raise ValueError(f"Record count mismatch in {table}")
+                        counts[table] = count
+                    dst.execute(f"PRAGMA user_version={SCHEMA_USER_VERSION}")
+                    verify_schema_integrity(dst, db_path=destination)
+                    if (
+                        dst.execute("PRAGMA foreign_key_check").fetchone()
+                        or dst.execute("PRAGMA integrity_check").fetchone()[0] != "ok"
+                    ):
+                        raise ValueError("Invalid candidate database")
+        except BaseException:
+            destination.unlink(missing_ok=True)
+            raise
+    return counts
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", type=Path)
+    parser.add_argument("destination", type=Path)
+    args = parser.parse_args()
+    print(json.dumps(export_workspace(args.source, args.destination), sort_keys=True))

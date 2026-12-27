@@ -6,7 +6,6 @@ from dataclasses import dataclass
 from enum import Enum
 
 from multi_agent_mcp.domain.canonical import (
-    require_member_display_name,
     require_non_negative_int,
     require_positive_int,
     require_prompt_text,
@@ -38,7 +37,6 @@ class ChatInvitation:
     inviter_member_id: int
     inviter_name: str
     target_principal: Principal
-    proposed_display_name: str
     suggested_notification_mode: NotificationMode
     member_prompt: str
     invite_message: str
@@ -61,11 +59,6 @@ class ChatInvitation:
         )
         if not isinstance(self.target_principal, Principal):
             raise ValidationError("target_principal must be a Principal.")
-        require_member_display_name(
-            self.proposed_display_name,
-            field_name="proposed_display_name",
-            max_length=128,
-        )
         if not isinstance(self.suggested_notification_mode, NotificationMode):
             raise ValidationError(
                 "suggested_notification_mode must be a NotificationMode."

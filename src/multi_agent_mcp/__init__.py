@@ -1,4 +1,4 @@
-"""StarLink — Standalone Multi-Agent Collaboration MCP Service."""
+"""Standalone Multi-Agent Collaboration MCP Service."""
 
 __version__ = "0.2.0"
 

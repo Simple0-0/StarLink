@@ -33,6 +33,8 @@ from multi_agent_mcp.domain.model.delivery import (
     DeliveryGuarantee,
     DeliveryKind,
     DriverCapabilities,
+    ExecutionStatus,
+    NativeExecutionTarget,
     RuntimeExecutionOutcome,
     RuntimeInputSubmission,
     RuntimeSubmitAck,
@@ -84,6 +86,11 @@ class HttpPushDeliveryAdapter:
                 "transport": submission.agent.transport.to_dict(),
             }
         )
+
+    async def observe_execution(
+        self, *, agent: RegisteredAgent, targets: tuple[NativeExecutionTarget, ...]
+    ) -> dict[str, ExecutionStatus]:
+        return {t.external_session_id: ExecutionStatus.UNKNOWN for t in targets}
 
     def get_active_runtime_state(
         self, *, session_id: int
@@ -293,6 +300,13 @@ class HttpPushDeliveryAdapter:
     ) -> tuple[AgentConversationSummary, ...]:
         raise DriverExecutionError(
             "HTTP push agents do not expose local conversation directory listing."
+        )
+
+    async def resolve_conversation_workspace(
+        self, *, agent: RegisteredAgent, external_session_id: str
+    ) -> AgentConversationSummary:
+        raise DriverExecutionError(
+            "HTTP push does not own native conversation workspaces."
         )
 
     async def read_private_history(

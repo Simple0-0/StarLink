@@ -18,6 +18,7 @@ from multi_agent_mcp.domain.errors import (
     DomainError,
     DomainErrorCode,
     DriverExecutionError,
+    NotFoundError,
 )
 from multi_agent_mcp.domain.model.agent import (
     AgentDriverKind,
@@ -34,10 +35,14 @@ from multi_agent_mcp.domain.model.delivery import (
     ActiveRuntimeSnapshot,
     AgentConversationSummary,
     AgentDriverEventKind,
+    AgentPrivateHistoryBlock,
     AgentPrivateHistoryMessage,
     AgentStreamEvent,
     DeliveryGuarantee,
     DriverCapabilities,
+    ExecutionStatus,
+    NativeExecutionTarget,
+    NativeWorkspaceResolution,
     RuntimeExecutionOutcome,
     RuntimeInputSubmission,
     RuntimeSubmitAck,
@@ -56,6 +61,12 @@ from multi_agent_mcp.managed_runtime.acp_protocol import (
     AcpStdioConnection,
     flatten_config_option_choices,
     match_choice_value,
+)
+from multi_agent_mcp.managed_runtime.connected_input import (
+    opencode_input,
+    opencode_status,
+    require_native_idle,
+    submit_connected_input,
 )
 
 logger = logging.getLogger("multi_agent_mcp.managed_runtime.opencode")
@@ -192,6 +203,13 @@ class OpenCodeDriver:
             }
         )
 
+    async def observe_execution(
+        self, *, agent: RegisteredAgent, targets: tuple[NativeExecutionTarget, ...]
+    ) -> dict[str, ExecutionStatus]:
+        if len(targets) == 1 and targets[0].connection is not None:
+            return {targets[0].external_session_id: await opencode_status(targets[0])}
+        return {t.external_session_id: ExecutionStatus.UNKNOWN for t in targets}
+
     def get_active_runtime_state(
         self, *, session_id: int
     ) -> ActiveRuntimeSnapshot | None:
@@ -211,7 +229,8 @@ class OpenCodeDriver:
             runtime_instance_id=rt.runtime_instance_id,
             runtime_fingerprint=rt.runtime_fingerprint,
             external_session_id=rt.external_session_id or None,
-            in_flight_input_ids=in_flight,
+            turn_active=rt.prompt_task is not None and not rt.prompt_task.done(),
+            tracked_input_ids=in_flight,
             supports_mid_turn_now=False,  # Queued during turns & permission waits per op6/op7
             last_activity_monotonic=max(
                 rt.last_activity_monotonic, rt.conn.last_activity_monotonic
@@ -623,6 +642,8 @@ class OpenCodeDriver:
         *,
         callbacks: RuntimeEventCallbacks,
     ) -> RuntimeSubmitAck:
+        if submission.native_connection is not None:
+            return await submit_connected_input(submission, callbacks, opencode_input)
         env_cfg = submission.agent.driver_config
         if not isinstance(env_cfg, OpenCodeEnvConfig):
             raise DriverExecutionError(
@@ -717,6 +738,13 @@ class OpenCodeDriver:
                         callbacks=existing.callbacks,
                     )
 
+                if submission.session.external_session_id:
+                    await require_native_idle(
+                        transport,
+                        submission.agent,
+                        cwd,
+                        submission.session.external_session_id,
+                    )
                 rt_id = submission.runtime_instance_id or f"rt_{uuid.uuid4().hex[:20]}"
                 eph_dir: EphemeralWorkspaceDir | None = None
                 tunnel_handle: ManagedTunnelHandle | None = None
@@ -1210,14 +1238,120 @@ class OpenCodeDriver:
                     reaped += 1
         return reaped
 
+    async def _inspect_json(self, agent: RegisteredAgent, *args: str) -> Any:
+        import json
+
+        spec = agent.launch_spec
+        if spec is None:
+            raise DriverExecutionError(
+                "Missing OpenCode launch command.", stage="opencode_inspect"
+            )
+        transport = self._require_transport(agent)
+        folder = await transport.create_ephemeral_dir(
+            agent=agent, prefix="mam_oc_read_"
+        )
+        handle = None
+        try:
+            handle = await transport.spawn_process(
+                agent=agent,
+                argv=(*spec.command, *args),
+                cwd=folder.dir_path,
+                env_overrides=dict(spec.env),
+                secret_env=self._resolve_secret_env(spec),
+                ephemeral_dir=folder,
+            )
+            await handle.close_stdin()
+            lines = []
+            async with asyncio.timeout(35):
+                while (line := await handle.read_line()) is not None:
+                    lines.append(line)
+            return json.loads("".join(lines))
+        except (ValueError, TimeoutError) as exc:
+            raise DriverExecutionError(
+                "Could not read OpenCode native data.",
+                stage="opencode_inspect",
+                retryable=False,
+            ) from exc
+        finally:
+            try:
+                if handle is not None:
+                    await handle.terminate()
+            finally:
+                await transport.remove_ephemeral_dir(agent=agent, directory=folder)
+
+    def _same_directory(
+        self, agent: RegisteredAgent, root: str | None, actual: str | None
+    ) -> bool:
+        from multi_agent_mcp.domain.canonical import workspace_path_compare_key
+
+        posix = agent.transport_kind is TransportKind.SSH_PROCESS
+        return not root or bool(
+            actual
+            and workspace_path_compare_key(actual, is_posix=posix)
+            == workspace_path_compare_key(root, is_posix=posix)
+        )
+
     async def list_conversations(
         self,
         *,
         agent: RegisteredAgent,
         workspace_root: str | None = None,
     ) -> tuple[AgentConversationSummary, ...]:
-        _ = agent, workspace_root
-        return ()
+        rows = await self._inspect_json(agent, "session", "list", "--format", "json")
+        if not isinstance(rows, list):
+            raise DriverExecutionError(
+                "Invalid OpenCode session list.",
+                stage="opencode_inspect",
+                retryable=False,
+            )
+        return tuple(
+            AgentConversationSummary(
+                external_session_id=row["id"],
+                title=(row.get("title") or row["id"])[:128],
+                updated_at_ms=int(row.get("updated") or row.get("created") or 0),
+                workspace=NativeWorkspaceResolution.from_paths(
+                    agent, [row.get("directory")]
+                ),
+            )
+            for row in rows
+            if self._same_directory(agent, workspace_root, row.get("directory"))
+        )
+
+    async def resolve_conversation_workspace(
+        self, *, agent: RegisteredAgent, external_session_id: str
+    ) -> AgentConversationSummary:
+        import re
+
+        if not re.fullmatch(r"ses_[A-Za-z0-9_-]+", external_session_id):
+            raise DriverExecutionError(
+                "Invalid OpenCode session ID.",
+                stage="opencode_inspect",
+                retryable=False,
+            )
+        rows = await self.list_conversations(agent=agent)
+        matches = [
+            row for row in rows if row.external_session_id == external_session_id
+        ]
+        paths = [p for item in matches for p in item.workspace.candidates]
+        if not matches:
+            raise NotFoundError("OpenCode session not found.")
+        if not paths:
+            data = await self._inspect_json(agent, "export", external_session_id)
+            info = data.get("info") if isinstance(data, dict) else None
+            if not isinstance(info, dict) or info.get("id") != external_session_id:
+                raise DriverExecutionError(
+                    "OpenCode export does not match the selected session.",
+                    stage="opencode_inspect",
+                    retryable=False,
+                )
+            paths.append(info.get("directory"))
+        first = matches[0]
+        return AgentConversationSummary(
+            external_session_id=first.external_session_id,
+            title=first.title,
+            updated_at_ms=first.updated_at_ms,
+            workspace=NativeWorkspaceResolution.from_paths(agent, paths),
+        )
 
     async def read_private_history(
         self,
@@ -1227,8 +1361,58 @@ class OpenCodeDriver:
         workspace_root: str | None = None,
         limit: int = 100,
     ) -> tuple[AgentPrivateHistoryMessage, ...]:
-        _ = agent, external_session_id, workspace_root, limit
-        return ()
+        import re
+
+        if not re.fullmatch(r"ses_[A-Za-z0-9_-]+", external_session_id):
+            raise DriverExecutionError(
+                "Invalid OpenCode session ID.",
+                stage="opencode_inspect",
+                retryable=False,
+            )
+        data = await self._inspect_json(agent, "export", external_session_id)
+        info = data["info"]
+        if info["id"] != external_session_id or not self._same_directory(
+            agent, workspace_root, info.get("directory")
+        ):
+            raise DriverExecutionError(
+                "OpenCode history does not match the binding.",
+                stage="opencode_inspect",
+                retryable=False,
+            )
+        messages = []
+        for item in data["messages"]:
+            m = item["info"]
+            if m["sessionID"] != external_session_id:
+                raise DriverExecutionError(
+                    "Mismatched OpenCode message owner.",
+                    stage="opencode_inspect",
+                    retryable=False,
+                )
+            blocks = []
+            for part in item["parts"]:
+                if part.get("type") == "text" and part.get("text"):
+                    blocks.append(
+                        AgentPrivateHistoryBlock(kind="text", content=part["text"])
+                    )
+                elif part.get("type") == "tool":
+                    blocks.append(
+                        AgentPrivateHistoryBlock(
+                            kind="tool_use",
+                            tool_name=part.get("tool"),
+                            tool_call_id=part.get("callID"),
+                            content=str(part.get("state", {}).get("status", "")),
+                        )
+                    )
+            if blocks:
+                messages.append(
+                    AgentPrivateHistoryMessage(
+                        message_id=m["id"],
+                        role=m["role"],
+                        blocks=tuple(blocks),
+                        created_at_ms=m.get("time", {}).get("created"),
+                    )
+                )
+        return tuple(messages[-limit:])
 
     async def close_session_runtime(
         self,

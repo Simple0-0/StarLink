@@ -4,15 +4,14 @@ from __future__ import annotations
 
 from typing import Any
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QHBoxLayout,
-    QHeaderView,
     QMessageBox,
     QPushButton,
     QTableWidget,
-    QTableWidgetItem,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -35,7 +34,11 @@ from multi_agent_mcp.interfaces.desktop.sse_worker import (
     format_client_error,
 )
 from multi_agent_mcp.interfaces.desktop.theme import (
+    FlowLayout,
+    configure_table_columns,
     format_ts_ms,
+    make_status_item,
+    make_table_item,
     plain_label,
     style_table,
 )
@@ -63,10 +66,11 @@ class TicketsView(QWidget):
         self._sessions: list[dict[str, Any]] = []
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(14, 14, 14, 14)
+        root.setContentsMargins(16, 16, 16, 16)
         root.setSpacing(10)
 
         top = QHBoxLayout()
+        top.setSpacing(8)
         top.addWidget(
             plain_label("协作凭证管理（mae1. / mam1.）", object_name="PageTitle")
         )
@@ -84,10 +88,11 @@ class TicketsView(QWidget):
     def _build_enrollment_tab(self) -> QWidget:
         page = QWidget()
         lay = QVBoxLayout(page)
-        lay.setContentsMargins(10, 10, 10, 10)
-        lay.setSpacing(8)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(10)
 
         bar = QHBoxLayout()
+        bar.setSpacing(8)
         bar.addWidget(plain_label("状态筛选：", object_name="Muted"))
         self._enr_status = QComboBox()
         self._enr_status.addItem("全部状态", None)
@@ -103,7 +108,8 @@ class TicketsView(QWidget):
         bar.addWidget(btn_issue)
         lay.addLayout(bar)
 
-        act = QHBoxLayout()
+        act_wrap = QWidget()
+        act = FlowLayout(act_wrap, margin=0, h_spacing=8, v_spacing=6)
         act.addWidget(plain_label("选中项操作：", object_name="Muted"))
         btn_rot = QPushButton("轮换密钥（保留原会话身份）")
         btn_rot.clicked.connect(self._rotate_enrollment)
@@ -117,8 +123,7 @@ class TicketsView(QWidget):
         btn_del.setProperty("variant", "danger")
         btn_del.clicked.connect(self._delete_enrollment)
         act.addWidget(btn_del)
-        act.addStretch(1)
-        lay.addLayout(act)
+        lay.addWidget(act_wrap)
 
         self._enr_table = QTableWidget(0, 7)
         self._enr_table.setHorizontalHeaderLabels(
@@ -133,12 +138,17 @@ class TicketsView(QWidget):
             ]
         )
         style_table(self._enr_table)
-        for c in range(7):
-            self._enr_table.horizontalHeader().setSectionResizeMode(
-                c, QHeaderView.ResizeMode.ResizeToContents
-            )
-        self._enr_table.horizontalHeader().setSectionResizeMode(
-            2, QHeaderView.ResizeMode.Stretch
+        configure_table_columns(
+            self._enr_table,
+            [
+                ("interactive", 142),
+                ("interactive", 170),
+                ("stretch", None),
+                ("contents", None),
+                ("contents", None),
+                ("contents", None),
+                ("contents", None),
+            ],
         )
         lay.addWidget(self._enr_table, 1)
         return page
@@ -146,10 +156,11 @@ class TicketsView(QWidget):
     def _build_ticket_tab(self) -> QWidget:
         page = QWidget()
         lay = QVBoxLayout(page)
-        lay.setContentsMargins(10, 10, 10, 10)
-        lay.setSpacing(8)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(10)
 
         bar = QHBoxLayout()
+        bar.setSpacing(8)
         bar.addWidget(plain_label("状态筛选：", object_name="Muted"))
         self._status_filter = QComboBox()
         self._status_filter.addItem("全部状态", None)
@@ -165,8 +176,8 @@ class TicketsView(QWidget):
         bar.addWidget(self._btn_issue)
         lay.addLayout(bar)
 
-        actions = QHBoxLayout()
-        actions.setSpacing(8)
+        actions_wrap = QWidget()
+        actions = FlowLayout(actions_wrap, margin=0, h_spacing=8, v_spacing=6)
         actions.addWidget(plain_label("选中项操作：", object_name="Muted"))
 
         self._btn_revoke = QPushButton("吊销票据")
@@ -177,8 +188,7 @@ class TicketsView(QWidget):
         self._btn_delete.setProperty("variant", "danger")
         self._btn_delete.clicked.connect(self._delete_selected)
         actions.addWidget(self._btn_delete)
-        actions.addStretch(1)
-        lay.addLayout(actions)
+        lay.addWidget(actions_wrap)
 
         self._table = QTableWidget(0, 7)
         self._table.setHorizontalHeaderLabels(
@@ -193,14 +203,18 @@ class TicketsView(QWidget):
             ]
         )
         style_table(self._table)
-        th = self._table.horizontalHeader()
-        th.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
-        self._table.setColumnWidth(0, 185)
-        th.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
-        self._table.setColumnWidth(1, 215)
-        for c in range(2, 7):
-            th.setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
-        th.setStretchLastSection(True)
+        configure_table_columns(
+            self._table,
+            [
+                ("interactive", 155),
+                ("interactive", 195),
+                ("interactive", 170),
+                ("contents", None),
+                ("interactive", 155),
+                ("contents", None),
+                ("stretch", None),
+            ],
+        )
         lay.addWidget(self._table, 1)
         return page
 
@@ -256,28 +270,40 @@ class TicketsView(QWidget):
                 if max_live is not None
                 else str(active_leases)
             )
+            eid = str(item.get("enrollment_id") or "")
+            lbl = str(item.get("label") or "")
+            st = str(item.get("status") or "")
+            self._enr_table.setItem(r, 0, make_table_item(eid, tooltip=eid, mono=True))
+            self._enr_table.setItem(r, 1, make_table_item(ag_name, tooltip=ag_name))
+            self._enr_table.setItem(r, 2, make_table_item(lbl, tooltip=lbl))
             self._enr_table.setItem(
-                r, 0, QTableWidgetItem(str(item.get("enrollment_id") or ""))
-            )
-            self._enr_table.setItem(r, 1, QTableWidgetItem(ag_name))
-            self._enr_table.setItem(
-                r, 2, QTableWidgetItem(str(item.get("label") or ""))
+                r, 3, make_status_item(st, "ok" if st == "active" else "danger")
             )
             self._enr_table.setItem(
-                r, 3, QTableWidgetItem(str(item.get("status") or ""))
+                r,
+                4,
+                make_table_item(
+                    leases_str, mono=True, align=Qt.AlignmentFlag.AlignCenter
+                ),
             )
-            self._enr_table.setItem(r, 4, QTableWidgetItem(leases_str))
+            last_used = (
+                format_ts_ms(item.get("last_used_at_ms"))
+                if item.get("last_used_at_ms")
+                else "尚未使用"
+            )
             self._enr_table.setItem(
                 r,
                 5,
-                QTableWidgetItem(
-                    format_ts_ms(item.get("last_used_at_ms"))
-                    if item.get("last_used_at_ms")
-                    else "尚未使用"
+                make_table_item(
+                    last_used,
+                    mono=bool(item.get("last_used_at_ms")),
+                    muted=not bool(item.get("last_used_at_ms")),
                 ),
             )
             self._enr_table.setItem(
-                r, 6, QTableWidgetItem(format_ts_ms(item.get("created_at_ms")))
+                r,
+                6,
+                make_table_item(format_ts_ms(item.get("created_at_ms")), mono=True),
             )
 
     def _render_tickets(self) -> None:
@@ -300,22 +326,40 @@ class TicketsView(QWidget):
                 binding_ref = f"enrollment:{str(enr_id)[:16]}"
             else:
                 binding_ref = "-"
-            self._table.setItem(r, 0, QTableWidgetItem(tid))
-            self._table.setItem(r, 1, QTableWidgetItem(str(t.get("principal") or "")))
-            self._table.setItem(r, 2, QTableWidgetItem(origin_text))
-            self._table.setItem(r, 3, QTableWidgetItem(st))
-            self._table.setItem(r, 4, QTableWidgetItem(binding_ref))
+            principal = str(t.get("principal") or "")
+            self._table.setItem(r, 0, make_table_item(tid, tooltip=tid, mono=True))
+            self._table.setItem(
+                r, 1, make_table_item(principal, tooltip=principal, mono=True)
+            )
+            self._table.setItem(r, 2, make_table_item(origin_text, tooltip=origin_text))
+            self._table.setItem(
+                r, 3, make_status_item(st, "ok" if st == "active" else "danger")
+            )
+            self._table.setItem(
+                r,
+                4,
+                make_table_item(
+                    binding_ref, tooltip=binding_ref, mono=binding_ref != "-"
+                ),
+            )
+            exp_txt = (
+                format_ts_ms(t.get("expires_at_ms"))
+                if t.get("expires_at_ms")
+                else "永不过期"
+            )
             self._table.setItem(
                 r,
                 5,
-                QTableWidgetItem(
-                    format_ts_ms(t.get("expires_at_ms"))
-                    if t.get("expires_at_ms")
-                    else "永不过期"
+                make_table_item(
+                    exp_txt,
+                    mono=bool(t.get("expires_at_ms")),
+                    muted=not bool(t.get("expires_at_ms")),
                 ),
             )
             self._table.setItem(
-                r, 6, QTableWidgetItem(format_ts_ms(t.get("created_at_ms")))
+                r,
+                6,
+                make_table_item(format_ts_ms(t.get("created_at_ms")), mono=True),
             )
 
     def _selected_enrollment(self) -> dict[str, Any] | None:

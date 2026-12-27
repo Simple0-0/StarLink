@@ -1,4 +1,4 @@
-"""ApprovalRequest domain aggregate for autonomous register_agent & add_workspace requests with human one-click review."""
+"""ApprovalRequest domain aggregate for autonomous environment, workspace and native import requests with human one-click review."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from multi_agent_mcp.domain.canonical import (
     canonical_sha256,
     format_entity_id,
     normalize_workspace_path,
+    parse_entity_id,
     require_identity,
     require_non_empty_text,
     require_non_negative_int,
@@ -56,6 +57,7 @@ _MANAGED_DRIVER_KINDS: frozenset[AgentDriverKind] = frozenset(
 class ApprovalKind(str, Enum):
     REGISTER_AGENT = "register_agent"
     ADD_WORKSPACE = "add_workspace"
+    IMPORT_CONVERSATION = "import_conversation"
 
 
 class ApprovalStatus(str, Enum):
@@ -561,6 +563,9 @@ class ApprovalRequest:
     expires_at_ms: int
     decided_at_ms: int | None
     updated_at_ms: int
+    # Historical receipt, independent of later renames and deletion of the collaborator.
+    resulting_session_id: int | None = None
+    resulting_session_name_snapshot: str | None = None
 
     def __post_init__(self) -> None:
         require_identity(self.request_id, field_name="request_id", max_length=64)
@@ -603,7 +608,7 @@ class ApprovalRequest:
                 or self.target_agent_version_at_submit is None
             ):
                 raise ValidationError(
-                    "Pending add_workspace request requires target_agent_id and target_agent_version_at_submit."
+                    "Pending environment-specific request requires target_agent_id and target_agent_version_at_submit."
                 )
         if self.status is ApprovalStatus.PENDING:
             if (
@@ -636,6 +641,33 @@ class ApprovalRequest:
                 raise ValidationError(
                     f"{self.status.value} approval request must not set final_payload."
                 )
+        expects_session = self.status is ApprovalStatus.APPROVED and (
+            self.kind is ApprovalKind.IMPORT_CONVERSATION
+            or self.session_creation is not None
+        )
+        if expects_session:
+            require_positive_int(
+                self.resulting_session_id, field_name="resulting_session_id"
+            )
+            require_single_line_name(
+                self.resulting_session_name_snapshot,
+                field_name="resulting_session_name_snapshot",
+                max_length=128,
+            )
+            if (
+                self.session_creation is not None
+                and self.resulting_session != self.session_creation["session"]
+            ):
+                raise ValidationError(
+                    "The resulting session does not match the approved creation intent."
+                )
+        elif (
+            self.resulting_session_id is not None
+            or self.resulting_session_name_snapshot is not None
+        ):
+            raise ValidationError(
+                "Only approved imports and creations have a resulting session."
+            )
         require_non_negative_int(self.version, field_name="version")
         require_positive_int(self.created_at_ms, field_name="created_at_ms")
         require_positive_int(self.expires_at_ms, field_name="expires_at_ms")
@@ -651,13 +683,21 @@ class ApprovalRequest:
 
     @property
     def resulting_session(self) -> dict[str, str] | None:
-        if self.status is ApprovalStatus.APPROVED and self.session_creation is not None:
-            return dict(self.session_creation["session"])
+        if (
+            self.resulting_session_id is not None
+            and self.resulting_session_name_snapshot is not None
+        ):
+            return {
+                "name": self.resulting_session_name_snapshot,
+                "id": format_entity_id(
+                    self.resulting_session_id, entity_kind="session"
+                ),
+            }
         return None
 
     def sanitized_final_summary(self) -> dict[str, Any] | None:
         """Non-sensitive projection of operator-approved final payload for the original requester."""
-        if self.final_payload is None:
+        if self.final_payload is None or self.kind is ApprovalKind.IMPORT_CONVERSATION:
             return None
         if self.kind is ApprovalKind.REGISTER_AGENT:
             ws_public = [
@@ -705,23 +745,34 @@ class ApprovalRequest:
             "status": self.status.value,
         }
         if self.target_agent_id is not None:
-            out["target_agent_id"] = format_entity_id(
-                self.target_agent_id, entity_kind="agent"
+            out["target_environment_id"] = format_entity_id(
+                self.target_agent_id, entity_kind="environment"
             )
         if (
             self.resulting_agent_id is not None
             and self.resulting_agent_name_snapshot is not None
         ):
-            out["resulting_agent"] = {
-                "id": format_entity_id(self.resulting_agent_id, entity_kind="agent"),
+            out["resulting_environment"] = {
+                "id": format_entity_id(
+                    self.resulting_agent_id, entity_kind="environment"
+                ),
                 "name": self.resulting_agent_name_snapshot,
             }
         if self.resulting_session is not None:
-            out["resulting_session"] = self.resulting_session
+            ref = self.resulting_session
+            out["resulting_agent"] = {
+                "id": format_entity_id(
+                    parse_entity_id(ref["id"], entity_kind="session"),
+                    entity_kind="agent",
+                ),
+                "name": ref["name"],
+            }
         if self.resulting_workspace_name is not None:
             out["resulting_workspace_name"] = self.resulting_workspace_name
         summary = self.sanitized_final_summary()
         if summary is not None:
+            if "max_live_sessions" in summary:
+                summary["max_live_agents"] = summary.pop("max_live_sessions")
             out["final_summary"] = summary
         return out
 

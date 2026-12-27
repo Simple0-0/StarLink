@@ -1,4 +1,4 @@
-"""Read-only message attachment handler with uniform anti-oracle message_id lookup."""
+"""Read-only message attachment handler with anti-oracle message_id lookup."""
 
 from __future__ import annotations
 

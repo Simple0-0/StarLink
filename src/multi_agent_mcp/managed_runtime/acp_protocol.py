@@ -19,6 +19,8 @@ from multi_agent_mcp.domain.errors import (
 from multi_agent_mcp.domain.model.delivery import (
     AgentDriverEventKind,
     AgentStreamEvent,
+    InputEvidence,
+    RuntimeInputReceipt,
 )
 from multi_agent_mcp.domain.model.runtime_interaction import (
     MAX_INTERACTION_SUMMARY_CHARS,
@@ -480,6 +482,8 @@ class AcpStdioConnection:
         self._pending_ask_tool_calls: set[str] = set()
         self._turn_assistant_chunks: list[str] = []
         self._collecting_turn: bool = False
+        self._written_prompt: tuple[str, str] | None = None
+        self._confirmed_prompt = False
         self._reader_task: asyncio.Task[None] | None = None
 
     def start_reader(self) -> None:
@@ -498,16 +502,14 @@ class AcpStdioConnection:
     def pending_interaction_count(self) -> int:
         return len(self._pending_server_reqs)
 
-    @property
-    def has_pending_ask_tool_calls(self) -> bool:
-        return bool(self._pending_ask_tool_calls)
-
     def begin_turn_collection(self, input_id: str) -> None:
         self.active_input_id = input_id
         self.accepting_interactions = True
         self._turn_assistant_chunks.clear()
         self._pending_ask_tool_calls.clear()
         self._collecting_turn = True
+        self._confirmed_prompt = False
+        self._written_prompt = None
 
     def finish_turn_collection(self) -> tuple[str, bool]:
         """Returns `(assistant_text, has_dangling_ask_question)`."""
@@ -517,6 +519,7 @@ class AcpStdioConnection:
         if dangling_ask:
             self.tainted_unanswered_ask = True
         self._collecting_turn = False
+        self._written_prompt = None
         self.active_input_id = None
         return text, dangling_ask
 
@@ -564,6 +567,17 @@ class AcpStdioConnection:
                 retryable=True,
             ) from exc
 
+        if method == "session/prompt" and self.active_input_id and not fut.done():
+            self._written_prompt = key
+            await self.callbacks.on_input_receipt(
+                RuntimeInputReceipt(
+                    self.session_id,
+                    self.runtime_instance_id,
+                    self.active_input_id,
+                    InputEvidence.WRITTEN,
+                )
+            )
+
         try:
             if timeout is not None:
                 return await asyncio.wait_for(fut, timeout=timeout)
@@ -597,7 +611,7 @@ class AcpStdioConnection:
             pass
 
     async def cancel_active_turn(self, *, reason: str = "turn_cancelled") -> None:
-        """Send `session/cancel` once first, then respond cancelled to each pending request."""
+        """Send ACP `session/cancel` once first, then respond cancelled to each pending request."""
         if (
             self.external_session_id
             and self.handle.is_running
@@ -791,7 +805,43 @@ class AcpStdioConnection:
         upd = p_obj.get("update") if isinstance(p_obj, Mapping) else None
         if not isinstance(upd, Mapping):
             return
+        if (
+            p_obj.get("sessionId")
+            and self.external_session_id
+            and p_obj["sessionId"] != self.external_session_id
+        ):
+            return
         u_kind = str(upd.get("sessionUpdate") or "")
+        if (
+            not self._confirmed_prompt
+            and self.active_input_id
+            and self._written_prompt in self._pending_rpcs
+            and self.external_session_id
+            and p_obj.get("sessionId") == self.external_session_id
+        ):
+            # ACP permits one active prompt. Loading history, metadata changes, and
+            # tool updates from an older turn do not prove receipt of this input.
+            content = upd.get("content")
+            if (
+                u_kind == "agent_message_chunk"
+                and isinstance(content, Mapping)
+                and content.get("type") == "text"
+                and isinstance(content.get("text"), str)
+                and content["text"]
+            ) or (
+                u_kind == "tool_call"
+                and isinstance(upd.get("toolCallId"), str)
+                and upd["toolCallId"]
+                and upd.get("status") in ("pending", "in_progress", "completed")
+            ):
+                self._confirmed_prompt = await self.callbacks.on_input_receipt(
+                    RuntimeInputReceipt(
+                        self.session_id,
+                        self.runtime_instance_id,
+                        self.active_input_id,
+                        InputEvidence.ACP_TURN,
+                    )
+                )
         if u_kind == "agent_message_chunk":
             content = upd.get("content")
             if (
@@ -830,7 +880,7 @@ class AcpStdioConnection:
                     if upd.get(k) is not None:
                         merged[k] = upd.get(k)
                 self._tool_call_cache[tcall_id] = merged
-                # Early isolation: track formal ask_question immediately upon `pending`.
+                # Track pending ask_question immediately so unanswered prompts cannot contaminate the next turn.
                 is_ask_tool = (
                     tname.lower() == "ask_question"
                     or str(merged.get("name") or "").lower() == "ask_question"
@@ -989,7 +1039,7 @@ class AcpStdioConnection:
                 if parsed_form is None:
                     await self._write_cancel_reply_best_effort(pend)
                     return
-                # Formal elicitation/create received -> clear dangling ask_question flag for this toolCallId once answered.
+                # Formal elicitation/create received; clear pending ask_question tracking once answered.
                 tcall_id = parsed_form.request.tool_call_id
                 native_interaction = NativeInteraction(
                     key=pend.key,

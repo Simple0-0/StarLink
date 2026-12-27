@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import hmac
 import uuid
@@ -23,15 +24,22 @@ from multi_agent_mcp.application.registry.handlers import (
     serialize_agent,
 )
 from multi_agent_mcp.application.registry.instantiation import ManagedAgentInstantiation
+from multi_agent_mcp.application.registry.native_identity import NativeConversationIndex
+from multi_agent_mcp.application.registry.native_import import (
+    ImportConversationHandler,
+    VerifiedConversation,
+)
 from multi_agent_mcp.application.registry.probe_handler import ProbeAgentRuntimeHandler
-from multi_agent_mcp.application.registry.workspace_requests import (
-    insert_workspace_request,
+from multi_agent_mcp.application.registry.targeted_requests import (
+    insert_targeted_request,
 )
 from multi_agent_mcp.domain.canonical import (
+    canonical_sha256,
     now_ms,
     require_identity,
     require_non_empty_text,
     require_sha256,
+    require_single_line_name,
 )
 from multi_agent_mcp.domain.errors import (
     ConflictError,
@@ -48,6 +56,7 @@ from multi_agent_mcp.domain.model.agent import (
     RegisteredAgent,
     TransportKind,
     WorkspaceEntry,
+    canonical_native_id,
     driver_env_config_from_dict,
     launch_spec_from_dict,
     mcp_callback_from_dict,
@@ -210,7 +219,7 @@ def _build_ephemeral_agent_from_payload(
 
 
 class SubmitApprovalRequestHandler:
-    """`agent_request(action='register' | 'add_workspace')`: submits pending human-approval requests."""
+    """Receive requests for an environment, a workspace or an existing native conversation."""
 
     def __init__(
         self,
@@ -396,8 +405,9 @@ class SubmitApprovalRequestHandler:
                     code=DomainErrorCode.DUPLICATE_PENDING_APPROVAL,
                     details={"existing_request_id": dup.request_id},
                 )
-            req = insert_workspace_request(
+            req = insert_targeted_request(
                 uow,
+                kind=ApprovalKind.ADD_WORKSPACE,
                 caller=caller,
                 target_agent=target_agent,
                 display_name=canon["workspace_name"],
@@ -419,6 +429,125 @@ class SubmitApprovalRequestHandler:
         )
         if not replayed and created_id and self._on_approval_updated is not None:
             self._on_approval_updated(created_id[0])
+        return receipt
+
+    def submit_import_conversation(
+        self,
+        *,
+        caller: CallerContext,
+        operation_id: str,
+        target_agent_ref: NamedEntityRef,
+        payload: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Resolve an exact, public managed binding or queue a private review. Never run a driver here."""
+        action = "agent_request:import_conversation"
+        caller.require_tool(action)
+        if set(payload) - {"name", "external_session_id", "reason"}:
+            raise ValidationError("Provide external_session_id, name and reason only.")
+        raw = require_identity(
+            payload.get("external_session_id"), field_name="external_session_id"
+        )
+        if (
+            raw in {".", ".."}
+            or any(ch in raw for ch in "/\\=")
+            or raw.startswith(("agt_", "env_", "cht_"))
+        ):
+            raise ValidationError(
+                "Pass the native conversation ID only, without a path, prefix or conversation=."
+            )
+        suggested = require_single_line_name(
+            payload.get("name"), field_name="name", max_length=128
+        )
+        reason = require_non_empty_text(
+            payload.get("reason"), field_name="reason", max_length=2000
+        )
+        command = dict(
+            caller=caller,
+            operation_id=operation_id,
+            command_name=action,
+            fingerprint_payload={
+                "environment": target_agent_ref.to_dict(),
+                "external_session_id": raw,
+                "name": suggested,
+                "reason": reason,
+            },
+        )
+        replay = self._idempotency.lookup_replay(**command)
+        if replay is not None:
+            return replay
+        with self._tx.read() as uow:
+            env = EntityQualifier.qualify_agent(uow, target_agent_ref)
+        if env.wakeup_mode is not AgentWakeupMode.SDK_DRIVER:
+            raise ValidationError(
+                "Choose a managed environment from collab_query(environments)."
+            )
+        ns = env.native_conversation_namespace()
+        key = canonical_native_id(ns, raw)
+        dedup = canonical_sha256([ns, key])
+        kind = ApprovalKind.IMPORT_CONVERSATION
+        self._expire_stale_duplicate_if_needed(
+            requester_session_id=caller.session.session_id,
+            kind=kind,
+            dedup_key=dedup,
+            target_agent_id=env.agent_id,
+        )
+        created: list[str] = []
+
+        def submit(uow: UnitOfWork, t_now: int) -> dict[str, Any]:
+            target = EntityQualifier.qualify_agent(uow, target_agent_ref)
+            if target.version != env.version:
+                raise ConflictError(
+                    "Environment changed. Refresh environments before requesting import."
+                )
+            index = NativeConversationIndex(uow, ns, external_id=key)
+            state, owner = index.binding(key)
+            if (
+                state == "managed"
+                and owner is not None
+                and owner.discoverable
+                and owner.agent_id == target.agent_id
+            ):
+                return {
+                    "status": "existing",
+                    "agent": NamedEntityRef.of(
+                        owner.name, owner.session_id, entity_kind="agent"
+                    ).to_dict(),
+                }
+            duplicate = uow.approvals.find_pending_duplicate(
+                requester_session_id=caller.session.session_id,
+                kind=kind,
+                dedup_key=dedup,
+                target_agent_id=target.agent_id,
+            )
+            if duplicate:
+                return {
+                    "status": "pending_approval",
+                    "request_id": duplicate.request_id,
+                }
+            req = insert_targeted_request(
+                uow,
+                caller=caller,
+                kind=kind,
+                target_agent=target,
+                display_name=suggested,
+                dedup_key=dedup,
+                canon={
+                    "external_session_id": key,
+                    "name": suggested,
+                    "reason": reason,
+                    "binding": index.review(key),
+                },
+                t_now=t_now,
+                ttl_ms=self._policy.approval_request_ttl_ms,
+            )
+            created.append(req.request_id)
+            return {"status": "pending_approval", "request_id": req.request_id}
+
+        receipt, replayed = self._idempotency.execute(
+            **command, action=submit, required_tool=action
+        )
+        if not replayed and created and self._on_approval_updated is not None:
+            self._on_approval_updated(created[0])
         return receipt
 
     def _expire_stale_duplicate_if_needed(
@@ -669,10 +798,125 @@ class GetControlApprovalDetailHandler:
         return {
             "approval": req.to_operator_dict(requester_status=req_status),
             "available_secret_refs": sorted(self._secrets.keys()),
-            "scope_notice": "Approved environments and workspaces become shared resources across this instance (requester receives no exclusive privilege).",
+            "scope_notice": "导入后协作者将公开可见，可被其他协作者邀请或私聊。不会公开原生对话记录。已有隐藏身份不会因申请而公开。"
+            if req.kind is ApprovalKind.IMPORT_CONVERSATION
+            else "Approved environments and workspaces become shared resources across this instance (requester receives no exclusive privilege).",
             "target_agent": target_agent_detail,
             "target_agent_version_drifted": target_version_drifted,
         }
+
+
+def _validate_import_review(
+    req: ApprovalRequest, final_payload: Mapping[str, Any]
+) -> None:
+    if set(final_payload) - {
+        "name",
+        "workspace_root",
+        "workspace_revision",
+        "adopt_session_id",
+        "discoverable",
+        "runtime_config",
+        "model",
+    }:
+        raise ValidationError(
+            "Import review cannot change the environment or native ID."
+        )
+    if final_payload.get("discoverable") is not True:
+        raise ValidationError(
+            "Confirm that the collaborator may be discovered before approval."
+        )
+    require_single_line_name(
+        final_payload.get("name"), field_name="name", max_length=128
+    )
+    require_sha256(
+        final_payload.get("workspace_revision"), field_name="workspace_revision"
+    )
+    require_non_empty_text(
+        final_payload.get("workspace_root"),
+        field_name="workspace_root",
+        max_length=4096,
+    )
+    expected = req.original_payload["binding"]["session"]
+    if final_payload.get("adopt_session_id") != (
+        expected["id"] if expected else None
+    ) or (expected and final_payload["name"] != expected["name"]):
+        raise ConflictError(
+            "Explicitly confirm the exact enrolled identity. Its name cannot be changed."
+        )
+    if final_payload.get("runtime_config") is not None and not isinstance(
+        final_payload["runtime_config"], dict
+    ):
+        raise ValidationError("runtime_config must be an object.")
+    if final_payload.get("model") is not None:
+        require_identity(final_payload["model"], field_name="model")
+
+
+def _require_active_requester(uow: UnitOfWork, req: ApprovalRequest) -> None:
+    requester = uow.sessions.get_by_id(req.requester_session_id)
+    source = uow.agents.get_by_id(req.requester_agent_id)
+    if (
+        requester is None
+        or requester.status is not AgentSessionStatus.ACTIVE
+        or requester.agent_id != req.requester_agent_id
+        or source is None
+        or source.status is not AgentStatus.ACTIVE
+    ):
+        raise ConflictError(
+            "The requesting session or environment is no longer active."
+        )
+
+
+def _import_environment(
+    uow: UnitOfWork, req: ApprovalRequest, t_now: int
+) -> RegisteredAgent:
+    if req.status is not ApprovalStatus.PENDING or req.expires_at_ms <= t_now:
+        raise ConflictError("Only live import requests can be reviewed.")
+    if (
+        compute_approval_payload_sha256(req.original_payload)
+        != req.original_payload_sha256
+    ):
+        raise ConflictError(
+            "Import request changed.", code=DomainErrorCode.APPROVAL_DIGEST_MISMATCH
+        )
+    env = (
+        uow.agents.get_by_id(req.target_agent_id)
+        if req.target_agent_id is not None
+        else None
+    )
+    if (
+        env is None
+        or env.status is not AgentStatus.ACTIVE
+        or env.wakeup_mode is not AgentWakeupMode.SDK_DRIVER
+        or env.version != req.target_agent_version_at_submit
+    ):
+        raise ConflictError(
+            "Import environment changed. Resubmit the request.",
+            code=DomainErrorCode.TARGET_AGENT_VERSION_CONFLICT,
+        )
+    key = req.original_payload["external_session_id"]
+    index = NativeConversationIndex(
+        uow, env.native_conversation_namespace(), external_id=key
+    )
+    state, owner = index.binding(key)
+    if (
+        state not in ("new", "enrolled")
+        or index.review(key) != req.original_payload["binding"]
+    ):
+        raise ConflictError(
+            "原生对话已绑定、存在冲突或身份发生变化，请核实并重新申请。"
+        )
+    if owner is not None:
+        parent = uow.agents.get_by_id(owner.agent_id)
+        if (
+            not owner.discoverable
+            or parent is None
+            or parent.status is not AgentStatus.ACTIVE
+            or parent.wakeup_mode is not AgentWakeupMode.PULL_ONLY
+        ):
+            raise ConflictError(
+                "已有身份未公开或不允许托管，无法通过此申请更改其可见性。"
+            )
+    return env
 
 
 class ProbeApprovalDraftHandler:
@@ -684,10 +928,12 @@ class ProbeApprovalDraftHandler:
         tx: TransactionManager,
         policy: ServerSecurityPolicy,
         probe: ProbeAgentRuntimeHandler,
+        native_import: ImportConversationHandler,
     ) -> None:
         self._tx = tx
         self._policy = policy
         self._probe = probe
+        self._native_import = native_import
 
     async def handle(
         self,
@@ -702,12 +948,35 @@ class ProbeApprovalDraftHandler:
             req = uow.approvals.get_by_id(clean_id)
             if req is None:
                 raise NotFoundError(f"ApprovalRequest '{clean_id}' was not found.")
-            target_agent = (
-                uow.agents.get_by_id(req.target_agent_id)
-                if req.target_agent_id is not None
-                else None
-            )
+            if req.kind is ApprovalKind.IMPORT_CONVERSATION:
+                target_agent = _import_environment(uow, req, now_ms())
+            else:
+                target_agent = (
+                    uow.agents.get_by_id(req.target_agent_id)
+                    if req.target_agent_id is not None
+                    else None
+                )
 
+        if req.kind is ApprovalKind.IMPORT_CONVERSATION:
+            assert target_agent is not None
+            if draft_payload:
+                raise ValidationError(
+                    "Import lookup uses the immutable requested conversation ID only."
+                )
+            item = await self._native_import.inspect_target(
+                caller=caller,
+                env=target_agent,
+                key=req.original_payload["external_session_id"],
+            )
+            return {
+                "draft_sha256": item["workspace_revision"],
+                "request_id": clean_id,
+                "probe": {
+                    "reachable": True,
+                    "summary": "已核实原生对话记录。批准时会复核目录及当前身份。",
+                    "conversation": item,
+                },
+            }
         if req.kind is ApprovalKind.REGISTER_AGENT:
             canon = validate_register_agent_final_payload(draft_payload)
             ephemeral = _build_ephemeral_agent_from_payload(canon, t_now=now_ms())
@@ -776,6 +1045,7 @@ class ApproveRequestHandler:
         register_agent: RegisterAgentHandler,
         update_agent: UpdateAgentHandler,
         instantiation: ManagedAgentInstantiation,
+        native_import: ImportConversationHandler,
         on_approval_updated: Callable[[str], None] | None = None,
         on_outbox_enqueued: Callable[[], None] | None = None,
         on_post_approve_model_refresh: Callable[[int], None] | None = None,
@@ -786,6 +1056,7 @@ class ApproveRequestHandler:
         self._register_agent = register_agent
         self._update_agent = update_agent
         self._instantiation = instantiation
+        self._native_import = native_import
         self._on_approval_updated = on_approval_updated
         self._on_outbox_enqueued = on_outbox_enqueued
         self._on_post_approve_model_refresh = on_post_approve_model_refresh
@@ -801,7 +1072,7 @@ class ApproveRequestHandler:
         self._on_outbox_enqueued = on_outbox_enqueued
         self._on_post_approve_model_refresh = on_post_approve_model_refresh
 
-    def handle(
+    async def handle(
         self,
         *,
         caller: ControlActor,
@@ -824,12 +1095,32 @@ class ApproveRequestHandler:
         )
         if not isinstance(final_payload, Mapping):
             raise ValidationError("final_payload must be an object.")
+        final_payload = copy.deepcopy(dict(final_payload))
         raw_final_sha = compute_approval_payload_sha256(final_payload)
         reason_clean = (
             decision_reason.strip()
             if isinstance(decision_reason, str) and decision_reason.strip()
             else None
         )
+
+        fp_payload = {
+            "decision_reason": reason_clean,
+            "expected_final_sha256": exp_final,
+            "expected_original_sha256": exp_orig,
+            "expected_target_agent_version": expected_target_agent_version,
+            "final_payload_sha256": raw_final_sha,
+            "refresh_models_after_approve": bool(refresh_models_after_approve),
+            "request_id": clean_id,
+        }
+        command = dict(
+            caller=caller,
+            command_name="control_approval_approve",
+            operation_id=operation_id,
+            fingerprint_payload=fp_payload,
+        )
+        replay = self._idempotency.lookup_replay(**command)
+        if replay is not None:
+            return replay
 
         # Pre-flight inline expiration in its own dedicated short tx.
         t_check = now_ms()
@@ -849,15 +1140,36 @@ class ApproveRequestHandler:
                 if enqueued_exp and self._on_outbox_enqueued is not None:
                     self._on_outbox_enqueued()
 
-        fp_payload = {
-            "decision_reason": reason_clean,
-            "expected_final_sha256": exp_final,
-            "expected_original_sha256": exp_orig,
-            "expected_target_agent_version": expected_target_agent_version,
-            "final_payload_sha256": raw_final_sha,
-            "refresh_models_after_approve": bool(refresh_models_after_approve),
-            "request_id": clean_id,
-        }
+        verified: VerifiedConversation | None = None
+        if (
+            pre is not None
+            and pre.kind is ApprovalKind.IMPORT_CONVERSATION
+            and pre.status is ApprovalStatus.PENDING
+            and pre.expires_at_ms > t_check
+        ):
+            if pre.original_payload_sha256 != exp_orig or exp_final != raw_final_sha:
+                raise ConflictError(
+                    "Import request or review digest mismatch.",
+                    code=DomainErrorCode.APPROVAL_DIGEST_MISMATCH,
+                )
+            if refresh_models_after_approve:
+                raise ValidationError("Imports cannot refresh model catalogues.")
+            _validate_import_review(pre, final_payload)
+            if expected_target_agent_version != pre.target_agent_version_at_submit:
+                raise ConflictError(
+                    "Confirm the submitted environment version.",
+                    code=DomainErrorCode.TARGET_AGENT_VERSION_CONFLICT,
+                )
+            with self._tx.read() as uow:
+                env = _import_environment(uow, pre, t_check)
+            verified = await self._native_import.verify(
+                caller=caller,
+                env=env,
+                external_session_id=pre.original_payload["external_session_id"],
+                workspace_root=final_payload["workspace_root"],
+                workspace_revision=final_payload["workspace_revision"],
+            )
+
         enqueued_delivery = False
         refresh_agent_ids: list[int] = []
 
@@ -889,6 +1201,7 @@ class ApproveRequestHandler:
 
             resulting_agent: RegisteredAgent
             resulting_ws_name: str | None = None
+            session = None
 
             if req.kind is ApprovalKind.REGISTER_AGENT:
                 canon_final = validate_register_agent_final_payload(final_payload)
@@ -919,6 +1232,30 @@ class ApproveRequestHandler:
                 )
                 if refresh_models_after_approve:
                     refresh_agent_ids.append(resulting_agent.agent_id)
+            elif req.kind is ApprovalKind.IMPORT_CONVERSATION:
+                if (
+                    verified is None
+                    or pre is None
+                    or pre.version != req.version
+                    or verified.external_session_id
+                    != req.original_payload["external_session_id"]
+                ):
+                    raise ConflictError("Import request changed. Review again.")
+                resulting_agent = _import_environment(uow, req, t_now)
+                _require_active_requester(uow, req)
+                canon_final = dict(final_payload)
+                canon_final_sha = raw_final_sha
+                session, _ = self._native_import.commit(
+                    uow,
+                    t_now=t_now,
+                    agent=resulting_agent,
+                    verified=verified,
+                    name=canon_final["name"],
+                    discoverable=True,
+                    adopt_session_id=canon_final.get("adopt_session_id"),
+                    model=canon_final.get("model"),
+                    runtime_config=canon_final.get("runtime_config"),
+                )
             else:
                 if req.target_agent_id is None:
                     raise ConflictError(
@@ -957,18 +1294,7 @@ class ApproveRequestHandler:
                             "Session creation must be approved unchanged.",
                             code=DomainErrorCode.APPROVAL_DIGEST_MISMATCH,
                         )
-                    requester = uow.sessions.get_by_id(req.requester_session_id)
-                    source = uow.agents.get_by_id(req.requester_agent_id)
-                    if (
-                        requester is None
-                        or requester.status is not AgentSessionStatus.ACTIVE
-                        or requester.agent_id != req.requester_agent_id
-                        or source is None
-                        or source.status is not AgentStatus.ACTIVE
-                    ):
-                        raise ConflictError(
-                            "The requesting session or environment is no longer active."
-                        )
+                    _require_active_requester(uow, req)
                     session = self._instantiation.prepare_approved_session(
                         target_agent, intent, t_now=t_now
                     )
@@ -1016,6 +1342,8 @@ class ApproveRequestHandler:
                 resulting_agent_id=resulting_agent.agent_id,
                 resulting_agent_name_snapshot=resulting_agent.name,
                 resulting_workspace_name=resulting_ws_name,
+                resulting_session_id=session.session_id if session else None,
+                resulting_session_name_snapshot=session.name if session else None,
                 decided_at_ms=t_now,
                 version=req.version + 1,
                 updated_at_ms=t_now,
@@ -1034,10 +1362,7 @@ class ApproveRequestHandler:
             }
 
         receipt, replayed = self._idempotency.execute(
-            caller=caller,
-            command_name="control_approval_approve",
-            operation_id=operation_id,
-            fingerprint_payload=fp_payload,
+            **command,
             action=_exec,
         )
         if not replayed:

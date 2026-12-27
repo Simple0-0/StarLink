@@ -164,8 +164,8 @@ class ModelCatalogHandler:
             driver is not None and driver.capabilities.supports_managed_execution
         )
         return {
-            "agent": NamedEntityRef.of(
-                agent.name, agent.agent_id, entity_kind="agent"
+            "environment": NamedEntityRef.of(
+                agent.name, agent.agent_id, entity_kind="environment"
             ).to_dict(),
             "default_model": agent.default_model,
             "driver_kind": agent.driver_kind.value,

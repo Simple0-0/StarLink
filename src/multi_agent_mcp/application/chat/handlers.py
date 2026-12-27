@@ -16,6 +16,7 @@ from multi_agent_mcp.application.common.caller import (
 from multi_agent_mcp.application.common.entity_qualifier import (
     ChatEventAppender,
     EntityQualifier,
+    current_member_name,
 )
 from multi_agent_mcp.application.common.idempotency import IdempotencyExecutor
 from multi_agent_mcp.application.common.security_policy import ServerSecurityPolicy
@@ -28,11 +29,9 @@ from multi_agent_mcp.application.membership.handlers import (
 )
 from multi_agent_mcp.domain.canonical import (
     canonical_sha256,
-    derive_member_display_name,
     format_entity_id,
     now_ms,
     parse_entity_id,
-    require_member_display_name,
     require_prompt_text,
     require_single_line_name,
 )
@@ -42,7 +41,6 @@ from multi_agent_mcp.domain.errors import (
     PermissionDeniedError,
     ValidationError,
 )
-from multi_agent_mcp.domain.model.agent import AgentSession
 from multi_agent_mcp.domain.model.chat import (
     Chat,
     ChatFactory,
@@ -56,6 +54,7 @@ from multi_agent_mcp.domain.model.chat import (
     MemberRole,
     MemberStatus,
     NotificationMode,
+    default_direct_title,
     make_pair_participants_key,
 )
 from multi_agent_mcp.domain.model.common import (
@@ -69,37 +68,9 @@ from multi_agent_mcp.domain.ports.storage import BlobStorePort
 from multi_agent_mcp.domain.state.transitions import require_chat_transition
 
 
-def _resolve_display_name(
-    explicit: str | None,
-    *,
-    session: AgentSession,
-    field_name: str,
-) -> str:
-    if explicit is not None:
-        return require_member_display_name(
-            explicit, field_name=field_name, max_length=128
-        )
-    return derive_member_display_name(
-        session.name,
-        field_name=field_name,
-        fallback_prefix="session",
-        fallback_id=str(session.session_id),
-        max_length=128,
-    )
-
-
-def _build_default_direct_title(first_name: str, second_name: str) -> str:
-    """Build default DirectChat title guaranteed to fit within Chat.title <= 255 chars."""
-    raw = f"Direct: {first_name} <-> {second_name}"
-    if len(raw) <= 255:
-        return raw
-    return f"Direct: {first_name[:119]}… <-> {second_name[:119]}…"
-
-
 @dataclass(frozen=True)
 class InitialMemberInput:
     session_ref: NamedEntityRef
-    display_name: str | None = None
     notification_mode: NotificationMode | None = None
     member_prompt: str = ""
     invite_message: str = ""
@@ -133,7 +104,6 @@ class CreateChatHandler:
         operation_id: str,
         chat_kind: str,
         initial_members: list[InitialMemberInput],
-        creator_display_name: str | None = None,
         title: str | None = None,
         description: str = "",
         history_visibility: str | None = None,
@@ -148,13 +118,6 @@ class CreateChatHandler:
             if history_visibility is not None
             else None
         )
-        explicit_creator_name = (
-            require_member_display_name(
-                creator_display_name, field_name="creator_display_name", max_length=128
-            )
-            if creator_display_name is not None
-            else None
-        )
         creator_notif = (
             NotificationMode(creator_notification_mode)
             if creator_notification_mode is not None
@@ -165,15 +128,11 @@ class CreateChatHandler:
             "allow_member_invites": allow_member_invites,
             "allow_member_mention_all": allow_member_mention_all,
             "chat_kind": kind_enum.value,
-            "creator_display_name": explicit_creator_name,
             "creator_notification_mode": creator_notif.value if creator_notif else None,
             "description": description,
             "history_visibility": vis_enum.value if vis_enum else None,
             "initial_members": [
                 {
-                    "display_name": (
-                        m.display_name.strip() if m.display_name is not None else None
-                    ),
                     "invite_message": m.invite_message,
                     "member_prompt": m.member_prompt,
                     "notification_mode": (
@@ -193,7 +152,7 @@ class CreateChatHandler:
             if live_creator_sess is None:
                 raise PermissionDeniedError("Caller AgentSession is unavailable.")
 
-            # === Branch A: DirectChat (strictly 2 peers, pair reuse BEFORE nickname conflict check) ===
+            # === Branch A: DirectChat (strictly 2 peers, reuse by participant IDs) ===
             if kind_enum is ChatKind.DIRECT:
                 if len(initial_members) != 1:
                     raise ValidationError(
@@ -225,7 +184,9 @@ class CreateChatHandler:
                         "members": [
                             {
                                 "member": NamedEntityRef.of(
-                                    m.display_name, m.member_id, entity_kind="member"
+                                    current_member_name(uow, m),
+                                    m.member_id,
+                                    entity_kind="member",
                                 ).to_dict(),
                                 "role": m.role.value,
                             }
@@ -234,32 +195,17 @@ class CreateChatHandler:
                         "reused": True,
                     }
 
-                creator_name = _resolve_display_name(
-                    explicit_creator_name,
-                    session=live_creator_sess,
-                    field_name="creator_display_name",
-                )
-                peer_disp = _resolve_display_name(
-                    item.display_name,
-                    session=peer_sess,
-                    field_name="display_name",
-                )
-                if peer_disp == creator_name:
-                    raise ValidationError(
-                        f"Initial member display names collided ('{creator_name}'). "
-                        "Provide distinct explicit `display_name` values."
-                    )
-
                 resolved_title = (
                     title.strip()
                     if title and title.strip()
-                    else _build_default_direct_title(creator_name, peer_disp)
+                    else default_direct_title(live_creator_sess.name, peer_sess.name)
                 )
                 new_chat_id = self._ids.next_id()
                 chat = ChatFactory.create_new(
                     chat_id=new_chat_id,
                     chat_kind=ChatKind.DIRECT,
                     title=resolved_title,
+                    uses_member_title=not (title and title.strip()),
                     description=description,
                     participants=participants,
                     history_visibility=vis_enum,
@@ -285,7 +231,7 @@ class CreateChatHandler:
                             "members": [
                                 {
                                     "member": NamedEntityRef.of(
-                                        m.display_name,
+                                        current_member_name(uow, m),
                                         m.member_id,
                                         entity_kind="member",
                                     ).to_dict(),
@@ -300,14 +246,12 @@ class CreateChatHandler:
                 resolved_entries = [
                     (
                         caller.principal,
-                        creator_name,
                         live_creator_sess,
                         creator_notif,
                         True,
                     ),
                     (
                         peer_principal,
-                        peer_disp,
                         peer_sess,
                         item.notification_mode,
                         False,
@@ -317,7 +261,6 @@ class CreateChatHandler:
                 creator_member_id: int | None = None
                 for (
                     principal,
-                    disp,
                     sess,
                     notif_opt,
                     is_creator,
@@ -330,7 +273,6 @@ class CreateChatHandler:
                         member_id=member_id,
                         chat_id=new_chat_id,
                         principal=principal,
-                        display_name=disp,
                         role=role,
                         can_speak=True,
                         status=MemberStatus.ACTIVE,
@@ -350,7 +292,6 @@ class CreateChatHandler:
                             session_id=sess.session_id,
                             binding_status=MemberDeliveryBindingStatus.ACTIVE,
                             notification_mode=effective_notif,
-                            member_prompt="",
                             delivered_through_sequence=1,
                             notified_scan_sequence=1,
                             version=0,
@@ -362,7 +303,7 @@ class CreateChatHandler:
                     created_members.append(
                         {
                             "member": NamedEntityRef.of(
-                                disp, member_id, entity_kind="member"
+                                sess.name, member_id, entity_kind="member"
                             ).to_dict(),
                             "notification_mode": effective_notif.value,
                             "role": role.value,
@@ -399,41 +340,9 @@ class CreateChatHandler:
             if not resolved_title:
                 raise ValidationError("`title` is required when creating a GroupChat.")
 
-            creator_name = _resolve_display_name(
-                explicit_creator_name,
-                session=live_creator_sess,
-                field_name="creator_display_name",
-            )
-
-            validated_invites: list[tuple[InitialMemberInput, str]] = []
-            seen_names: set[str] = {creator_name}
             for item in initial_members:
                 require_prompt_text(item.member_prompt, field_name="member_prompt")
                 require_prompt_text(item.invite_message, field_name="invite_message")
-                if item.display_name is not None:
-                    disp = require_member_display_name(
-                        item.display_name, field_name="display_name", max_length=128
-                    )
-                else:
-                    inv_sess, _ = self._qualifier.qualify_session(
-                        uow,
-                        item.session_ref,
-                        caller=caller,
-                        require_active=True,
-                        require_discoverable_for_caller=True,
-                    )
-                    disp = _resolve_display_name(
-                        None,
-                        session=inv_sess,
-                        field_name="display_name",
-                    )
-                if disp in seen_names:
-                    raise ValidationError(
-                        f"Initial member display names collided ('{disp}'). "
-                        "Provide distinct explicit `display_name` values."
-                    )
-                seen_names.add(disp)
-                validated_invites.append((item, disp))
 
             new_chat_id = self._ids.next_id()
             chat = ChatFactory.create_new(
@@ -454,7 +363,6 @@ class CreateChatHandler:
                 member_id=owner_member_id,
                 chat_id=new_chat_id,
                 principal=caller.principal,
-                display_name=creator_name,
                 role=chat.initial_member_role(is_creator=True),
                 can_speak=True,
                 status=MemberStatus.ACTIVE,
@@ -474,7 +382,6 @@ class CreateChatHandler:
                     session_id=live_creator_sess.session_id,
                     binding_status=MemberDeliveryBindingStatus.ACTIVE,
                     notification_mode=owner_notif,
-                    member_prompt="",
                     delivered_through_sequence=1,
                     notified_scan_sequence=1,
                     version=0,
@@ -503,7 +410,7 @@ class CreateChatHandler:
 
             current_chat: Chat = chat
             invitations_out: list[dict[str, Any]] = []
-            for item, disp in validated_invites:
+            for item in initial_members:
                 created = create_pending_invitation_in_tx(
                     uow,
                     ids=self._ids,
@@ -513,7 +420,6 @@ class CreateChatHandler:
                     chat=current_chat,
                     inviter=owner_member,
                     target_session_ref=item.session_ref,
-                    proposed_display_name=disp,
                     suggested_notification_mode=(
                         item.notification_mode
                         or current_chat.default_notification_mode()
@@ -542,7 +448,9 @@ class CreateChatHandler:
                 "members": [
                     {
                         "member": NamedEntityRef.of(
-                            creator_name, owner_member_id, entity_kind="member"
+                            live_creator_sess.name,
+                            owner_member_id,
+                            entity_kind="member",
                         ).to_dict(),
                         "notification_mode": owner_notif.value,
                         "role": owner_member.role.value,
@@ -892,7 +800,9 @@ class ControlPlaneGroupGovernanceHandler:
                     updated_chat.title, updated_chat.chat_id, entity_kind="chat"
                 ).to_dict(),
                 "new_owner": NamedEntityRef.of(
-                    promoted.display_name, promoted.member_id, entity_kind="member"
+                    current_member_name(uow, promoted),
+                    promoted.member_id,
+                    entity_kind="member",
                 ).to_dict(),
             }
 

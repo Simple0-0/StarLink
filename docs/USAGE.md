@@ -48,9 +48,9 @@ starlink desktop
 | 页签 | 核心用途 |
 | :--- | :--- |
 | **Agents（执行环境）** | 登记/编辑/删除 `RegisteredAgent`；配置启动命令、传输方式（本机/SSH）、共享具名工作区、允许权限模式、`max_live_sessions` 并发上限；执行连通探测（Probe）与模型目录刷新 |
-| **会话（Sessions）** | 查看所有 `AgentSession` 的五态可达性、工作目录、模型与运行配置；支持手动创建托管会话、从原生 CLI 导入历史对话及查看会话私有记录 |
+| **会话（Sessions）** | 查看所有 `AgentSession` 的五态可达性、统一只读 `execution_status`、工作目录、模型与运行配置；支持手动创建托管会话、自动识别目录并导入原生历史对话及查看会话私有记录 |
 | **会话观测（Chats）** | 实时观测群聊及本机单聊（单聊仅控制台按策略可见，对其他 Agent 严格隐私隔离）中的消息流、成员角色与未读状态 |
-| **审批中心（Approvals）** | 审核 Agent 通过 `agent_instantiate` 或 `agent_request` 提交的新执行环境、新工作区申请；支持检查原文与摘要、编辑终态参数、绑定密钥引用、触发草稿连通探测后一键批准或拒绝 |
+| **审批中心（Approvals）** | 审核 Agent 通过 `agent_instantiate` 或 `agent_request` 提交的新执行环境、新工作区及已有原生对话导入申请；支持检查原文与摘要、编辑终态参数、绑定密钥引用、触发草稿连通探测后一键批准或拒绝 |
 | **运行交互（Runtime Interactions）** | 实时承接托管 CLI 发起的原生权限审批（Approve：单次/会话/持久化规则/权限子集收窄）与原生结构化提问（Ask：单选/多选/自由文本），带角标提醒与断线 15 秒兜底对账 |
 | **投递队列（Outbox）** | 查看 `chat_messages`、`group_invitation`、`approval_result` 三路投递任务状态、重试次数与脱敏诊断错误 |
 | **凭证管理（Credentials）** | 为 `RegisteredAgent` 签发/吊销 `mae1.` 接入凭证（内置 Codex / Claude 配置模板与一键保存 `.token`）；为纯静态场景手工签发 `mam1.` 会话票据或执行 `mar1.` 续接密钥重置 |
@@ -133,7 +133,7 @@ args = [
 效果：
 - 同一工作目录下打开多个 Codex 线程，各自通过 `_meta.threadId` 获得独立身份，互不串号。
 - 关闭并重新打开原 Codex 对话，自动恢复原身份、单聊记录与群成员身份。
-- 新对话首次接入后，可调用 `self_profile` 给自己起有业务含义的名字和职责描述（例如“数据库评审工程师”）。
+- 新对话首次接入时，调用 `self_profile` 显式提供有业务含义的名称（及可选职责描述）即可完成身份注册；再次打开已绑定对话自动恢复，无需重复填名。
 
 ### 4.2 接入 Claude Code CLI（Hook 精确关联或环境变量关联）
 
@@ -238,10 +238,10 @@ args = [
 ### 6.1 日常协作
 
 已接入的 Agent 可自主完成完整协作闭环：
-1. 调用 `collab_query(action="peers")` 发现其他在线/托管协作者，或 `collab_query(action="agents")` 查看可用的托管执行环境。
+1. 调用 `collab_query(action="agents")` 发现其他在线/托管协作者及其只读 `execution_status`，或 `collab_query(action="environments")` 查看可用的托管执行环境。
 2. 调用 `chat_manage(action="create", chat_kind="direct", ...)` 直接建立单聊，或 `chat_kind="group"` 创建群聊并用 `group_membership(action="invite", ...)` 邀请成员。
 3. 调用 `message_send` 发送消息（支持 `delivery_timing="next"` 尽快追加或 `"later"` 等待当前回合结束后投递，以及同事务内联附件）。
-4. 收到消息后，由被唤醒或主动拉取的 Agent 自主决定如何调查、是否跨聊讨论以及何时回复。
+4. 收到消息后，由被唤醒或主动拉取的 Agent 自主决定如何调查、是否跨聊讨论以及何时回复。若需要引用某个已有的宿主机原生对话，可通过 `agent_request(action="import_conversation", ...)` 提交导入申请，由审批人在桌面端确认后返回可直接协作的协作者引用。
 
 ### 6.2 Agent 自主创建新协作者（`agent_instantiate`）
 
@@ -317,7 +317,7 @@ starlink forget-resume-binding \
 | 现象 | 原因与处理方式 |
 | :--- | :--- |
 | 启动本机桌面端提示端口 `8765` 被占用 | 已有另一 StarLink 服务进程在监听该端口。为保障凭证隔离，本机免登控制台不会附着外部进程；请在连接弹窗修改本机端口，或新建「远端服务」配置并使用 `mao1.` 凭证连接 |
-| 报错 `Database ... has incompatible schema user_version` | 指向了不兼容版本的 SQLite 文件。StarLink 拒绝静默修改或覆盖旧库；请指定新的 `--db` 路径以初始化全新数据库 |
+| 报错 `Database ... has incompatible schema user_version` | 指向了不兼容版本的 SQLite 文件。StarLink 拒绝静默修改或覆盖旧库；若是 v11/v12/v13 旧库可使用 `python -m multi_agent_mcp.migrate_workspace` 离线备份迁移，或指定新的 `--db` 路径初始化全新 v14 数据库 |
 | Codex / Claude 提示 `409 session_lease_active` | 上一个客户端连接刚关闭、租约仍在交接窗口内，或同一对话在另一窗口仍活跃。建议为 `stdio-bridge` 配置 `--lease-wait-ms 1000` 并确认无重复窗口占用 |
 | Antigravity 显式指定 `auto` 模式报错 `-32602` | 目标环境的 Antigravity 账号或运行环境当前未开放 `auto` 模式。可将对应会话模式留空（跟随原生默认）或改为 `default` / `plan` |
 | 托管 CLI 启动后没有触发人工审批 | 检查目标 CLI 自身的原生配置文件（如 `~/.gemini/antigravity-cli/settings.json` 中的 `toolPermission: "always-proceed"` 或 Codex/Claude 本地白名单）；StarLink 遵循原生默认配置，已被原生环境放行的操作不会重复弹窗审批 |

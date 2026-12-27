@@ -137,7 +137,11 @@ class AgentSessionRepository(Protocol):
     def insert(self, session: AgentSession) -> None: ...
     def update(self, session: AgentSession, *, expected_version: int) -> None: ...
     def delete(self, session_id: int) -> None: ...
+    def record_identity(self, session: AgentSession, digest: str) -> None: ...
     def get_by_id(self, session_id: int) -> AgentSession | None: ...
+    def native_candidates(
+        self, external_id: str | None, *, now_ms: int
+    ) -> list[AgentSession]: ...
     def find_by_enrollment_request(
         self, *, enrollment_id: str, request_id: str
     ) -> AgentSession | None: ...
@@ -294,6 +298,8 @@ class MemberRepository(Protocol):
     def get_by_principal(
         self, *, chat_id: int, principal: Principal
     ) -> ChatMember | None: ...
+    def current_names(self, *, chat_id: int) -> dict[int, str]: ...
+
     def list_by_chat(
         self, *, chat_id: int, active_only: bool = True
     ) -> tuple[ChatMember, ...]: ...
@@ -520,6 +526,7 @@ class DeliveryTaskRepository(Protocol):
         self,
         *,
         delivery_id: str,
+        introduction_json: str | None,
         worker_id: str,
         claimed_by_runtime_id: str | None,
         expected_version: int,
@@ -534,6 +541,7 @@ class DeliveryTaskRepository(Protocol):
         input_uuid: str,
         expected_version: int,
         now_ms: int,
+        available_at_ms: int | None = None,
     ) -> bool: ...
     def renew_lease(
         self,
@@ -544,6 +552,10 @@ class DeliveryTaskRepository(Protocol):
         new_lease_expires_at_ms: int,
         now_ms: int,
     ) -> bool: ...
+    def record_input_receipt(
+        self, *, task: DeliveryTask, ack_payload: dict[str, object], now_ms: int
+    ) -> None: ...
+
     def mark_delivered(
         self,
         *,

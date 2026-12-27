@@ -19,10 +19,12 @@ from multi_agent_mcp.domain.model.delivery import (
     AgentPrivateHistoryMessage,
     AgentStreamEvent,
     DriverCapabilities,
+    ExecutionStatus,
+    NativeExecutionTarget,
     RuntimeExecutionOutcome,
+    RuntimeInputReceipt,
     RuntimeInputSubmission,
     RuntimeSubmitAck,
-    ScannedFileEntry,
 )
 from multi_agent_mcp.domain.model.runtime_interaction import (
     InputResponse,
@@ -90,6 +92,16 @@ class ExecutionTransportPort(Protocol):
     def transport_kind(self) -> TransportKind: ...
 
     async def resolve_home_dir(self, *, agent: RegisteredAgent) -> str: ...
+    async def native_occupied(
+        self, *, agent: RegisteredAgent, root: str, external_session_id: str
+    ) -> bool: ...
+    async def native_execution_records(
+        self, *, agent: RegisteredAgent, root: str, ids: tuple[str, ...]
+    ) -> dict[str, dict[str, object]]: ...
+
+    async def native_workspace_records(
+        self, *, agent: RegisteredAgent, root: str, external_session_id: str | None
+    ) -> list[dict[str, Any]]: ...
 
     async def create_ephemeral_dir(
         self, *, agent: RegisteredAgent, prefix: str = "mam_"
@@ -148,25 +160,6 @@ class ExecutionTransportPort(Protocol):
         agent: RegisteredAgent,
         path: str,
     ) -> str: ...
-
-    async def list_files(
-        self,
-        *,
-        agent: RegisteredAgent,
-        directory: str,
-        suffix: str = ".jsonl",
-    ) -> tuple[tuple[str, int], ...]: ...
-
-    async def scan_files(
-        self,
-        *,
-        agent: RegisteredAgent,
-        directory: str,
-        suffix: str = ".jsonl",
-        max_depth: int = 1,
-        max_files: int = 200,
-        read_head_bytes: int = 0,
-    ) -> tuple[ScannedFileEntry, ...]: ...
 
 
 @runtime_checkable
@@ -237,6 +230,10 @@ class RuntimeEventCallbacks(Protocol):
         event: AgentStreamEvent,
     ) -> None: ...
 
+    async def on_input_receipt(self, receipt: RuntimeInputReceipt) -> bool:
+        """Persist independent transport or native input evidence without ending the turn."""
+        ...
+
     async def on_execution_outcome(
         self,
         outcome: RuntimeExecutionOutcome,
@@ -266,6 +263,10 @@ class AgentDriverPort(Protocol):
         *,
         submission: RuntimeInputSubmission,
     ) -> str: ...
+
+    async def observe_execution(
+        self, *, agent: RegisteredAgent, targets: tuple[NativeExecutionTarget, ...]
+    ) -> dict[str, ExecutionStatus]: ...
 
     def get_active_runtime_state(
         self, *, session_id: int
@@ -299,6 +300,10 @@ class AgentDriverPort(Protocol):
         agent: RegisteredAgent,
         workspace_root: str | None = None,
     ) -> tuple[AgentConversationSummary, ...]: ...
+
+    async def resolve_conversation_workspace(
+        self, *, agent: RegisteredAgent, external_session_id: str
+    ) -> AgentConversationSummary: ...
 
     async def read_private_history(
         self,

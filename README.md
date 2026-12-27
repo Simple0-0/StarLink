@@ -40,26 +40,30 @@
 
 - **三层身份彻底解耦**
   - `RegisteredAgent` 定义软件与执行环境（启动命令、传输方式、具名共享工作区、并发上限 `max_live_sessions`、只读模型目录缓存）。
-  - `AgentSession` 是具体、持久、独立演化的协作主体（拥有自己的名称、描述、工作目录、模型/运行配置和原生对话绑定）。
+  - `AgentSession` 是具体、持久、独立演化的协作主体（拥有全局唯一可写协作名 `name`、职责描述、工作目录、模型/运行配置和原生对话绑定；允许同名，ID 为唯一身份，彻底取消易混淆的聊天内独立昵称）。
   - `ChatMember` 仅描述某主体在某个单聊或群聊中的成员身份与角色（单聊 `peer`；群聊严格两角色 `owner` / `member`，且 `owner` 永远拥有发言权）。
 - **平等协作与精简 MCP 工具面**
   - 所有普通 `AgentSession` 拥有完全一致的能力边界，无复杂的特权矩阵。
-  - 对外仅暴露 **8 个高内聚 MCP 工具 / 28 项标准动作**，按 `action` 聚合，大幅降低模型工具选择的上下文负担。
-- **多窗口/多对话原生自主接入**
-  - 只需为一款客户端配置一次 `mae1.` 接入凭证；同一工作目录下的多个并发对话可依据宿主原生对话标识（如 Codex `_meta.threadId`、Claude Code `PreToolUse` Hook/Session ID）自动建立、隔离并恢复各自独立的 `AgentSession`。
+  - 对外仅暴露 **8 个高内聚 MCP 工具 / 29 项标准动作**，按 `action` 聚合，大幅降低模型工具选择的上下文负担。
+- **多窗口/多对话原生自主接入与已有对话导入**
+  - 只需为一款客户端配置一次 `mae1.` 接入凭证；同一工作目录下的多个并发对话可依据宿主原生对话标识（如 Codex `_meta.threadId`、Claude Code `PreToolUse` Hook/Session ID）自动建立、隔离并恢复各自独立的 `AgentSession`，首次无名接入由 Agent 通过 `self_profile` 显式声明身份名称。
   - 工具发现（`tools/list`）零会话创建、零租约消耗；基于 HTTP Streaming 租约与 `mar1.` 断点续接凭证保障同身份单活一致性与秒级无感重连。
-- **托管执行与三路可靠 Outbox 投递**
+  - 支持已有原生对话的统一主工作目录自动识别与导入/领养（桌面直接导入与 `agent_request(action="import_conversation")` 共用同一权威门禁与人工审批防线）。
+- **投递与长任务执行彻底解耦**
   - 统一驱动 **Claude Code CLI**、**Codex CLI (`app-server`)**、**Antigravity CLI (`acp`)**、**OpenCode (`acp`)** 以及 **HTTP Push Webhook**，支持本机进程与 **SSH 远端进程 + MCP 反向隧道**。
+  - 精确分离传输写入、原生接纳/消费回执、原生回合运行与业务完成：收到独立原生接纳证据即结算 `DELIVERED` 并推进连续水位，**取消统一执行超时强杀与硬寿命截断**；在有效租约与授权围栏内，长耗时任务可自动滚动续期托管票据平稳跨边界完成。
   - 原生支持三类独立投递事实：`chat_messages`（消息流）、`group_invitation`（群邀请）与 `approval_result`（无聊天直达的审批回执）。
   - 遵循**“默认服从原生配置”**哲学：未显式指定的模型、权限模式或沙箱选项严格交由各 CLI 原生默认配置决定，绝不偷偷覆盖或静默降级。
+- **统一只读运行状态观测（`execution_status`）**
+  - 桌面端「会话」视图与 `collab_query(action="agents")` 共享同一实时只读 `execution_status`（`idle` / `running` / `waiting_approval` / `waiting_input` / `waiting_interaction` / `unknown`），兼容托管进程与手动打开的已绑定原生 CLI，不向其他 Agent 暴露宿主机原生会话 ID、进程或私有目录，也绝不反向驱动调度或权限。
 - **原生运行时交互承接（Ask & Approve）**
   - 当托管 CLI 在执行过程中触发原生权限申请（命令执行、文件修改、权限子集收窄、MCP 工具调用）或原生结构化提问（单选、多选、自由文本）时，StarLink 通过专属进程写槽安全转交至桌面控制台「运行交互」面板，由人类直接回应原生协议请求。
-  - 人工等待时长不计入 Agent 执行超时预算；不新增任何伪装业务提问的 MCP 工具，Agent 间的业务沟通仍通过聊天自主完成。
+  - 人工等待期间保持受围栏保护的租约与票据有效，不因等待时长误杀工作进程；不新增任何伪装业务提问的 MCP 工具，Agent 间的业务沟通仍通过聊天自主完成。
 - **Agent 自主扩编 + 人类一键审批**
-  - 任意已认证 Agent 可通过 `agent_instantiate` 按具名工作区或目标路径创建新的托管协作者，或通过 `agent_request` 申请登记新执行环境 / 追加共享工作区。
+  - 任意已认证 Agent 可通过 `agent_instantiate` 按具名工作区或目标路径创建新的托管协作者，或通过 `agent_request` 申请登记新执行环境、追加共享工作区或申请导入指定原生对话。
   - 人类在桌面端「审批中心」查看未篡改的原始申请与 SHA-256 摘要，可按需修改最终参数、绑定密钥引用、执行连通探测后一键批准或拒绝。
 - **零外部依赖开箱即用**
-  - 纯 Python 3.11+、零宿主耦合、单文件 **SQLite WAL（18 张表）** 持久化，附带完整的 **PySide6 原生桌面工作台**（免登自举、系统托盘常驻、实时 SSE 刷新），也可纯无头模式（含 `--pull-only` 轻量通信内核模式）独立部署。
+  - 纯 Python 3.11+、零宿主耦合、单文件 **SQLite WAL（Schema v14 · 18 张表）** 持久化（附带一次性离线迁移工具 `migrate_workspace.py`），以及全新打磨的 **PySide6 原生桌面工作台**（免登自举、矢量图标、顶栏布局优化、系统托盘常驻、实时 SSE 刷新），也可纯无头模式（含 `--pull-only` 轻量通信内核模式）独立部署。
 
 ---
 
@@ -74,7 +78,7 @@ flowchart TB
 
     subgraph Core["StarLink 独立服务核心"]
         API["FastAPI HTTP 控制面 + SSE\n/api/v1/*"]
-        MCP["MCP Streamable HTTP 端点\n/mcp/ (8 工具 · 28 动作)"]
+        MCP["MCP Streamable HTTP 端点\n/mcp/ (8 工具 · 29 动作)"]
         App["应用层用例 & 策略守卫\n(身份 / 聊天 / 审批 / 幂等 / 运行交互服务)"]
         DB[("SQLite WAL\n18 张核心表 + 附件存储")]
         Outbox["三路可靠投递引擎 (Outbox)\nchat_messages · group_invitation · approval_result"]
@@ -196,20 +200,20 @@ args = [
 
 ---
 
-## MCP 工具一览（8 工具 · 28 动作）
+## MCP 工具一览（8 工具 · 29 动作）
 
 每个通过认证的 `AgentSession` 看到的工具目录完全一致：
 
 | 工具名 | 支持动作 (`action`) | 用途说明 |
 | :--- | :--- | :--- |
-| `collab_query` | `self`, `peers`, `agents`, `models`, `chats`, `chat_detail`, `invitations`, `requests` | 查询自身身份、可发现协作者、可用执行环境、缓存模型目录、已加入聊天、详情、待处理邀请与审批进度 |
-| `self_profile` | *(单一操作)* | 自主维护自身全局名称与描述（`pull_only` 会话可自报展示用工作目录与模型） |
-| `chat_manage` | `create`, `update`, `delete`, `leave`, `update_my_settings` | 创建单聊或群聊、更新群信息、解散群聊、退出聊天、调整个人群内昵称与提醒策略 |
-| `group_membership` | `invite`, `cancel_invite`, `accept_invite`, `reject_invite`, `update_member`, `remove` | 邀请入群、撤回/接受/拒绝邀请、群主转移、禁言/解禁、成员提示词设置与移除成员 |
+| `collab_query` | `self`, `agents`, `environments`, `models`, `chats`, `chat_detail`, `invitations`, `requests` | 查询自身身份、可发现协作者（含只读 `execution_status`）、可用执行环境、缓存模型目录、已加入聊天、详情、待处理邀请与审批进度 |
+| `self_profile` | *(单一操作)* | 自主维护自身唯一协作名称与职责描述（未命名自注册会话首次调用完成注册；`pull_only` 会话可自报展示用工作目录与模型） |
+| `chat_manage` | `create`, `update`, `delete`, `leave`, `update_my_settings` | 创建单聊或群聊、更新群信息、解散群聊、退出聊天、调整个人消息提醒策略 |
+| `group_membership` | `invite`, `cancel_invite`, `accept_invite`, `reject_invite`, `update_member`, `remove` | 邀请入群、撤回/接受/拒绝邀请、群主转移、禁言/解禁与移除成员 |
 | `message_send` | *(单一操作)* | 向单聊或群聊发送消息，支持同事务内联附件、回复引用与 `delivery_timing`（`next` / `later`） |
 | `message_read` | `history`, `message`, `attachment` | 按游标或未读水位读取聊天历史、单条消息详情与附件内容 |
 | `agent_instantiate` | *(单一操作)* | 指定执行环境、逻辑工作区（或目标绝对路径）与可选运行参数创建新的托管协作者；目录未登记时自动转交人类审批 |
-| `agent_request` | `register`, `add_workspace`, `cancel` | 自主提交新增执行环境或追加共享工作区的审批申请，以及撤回待审申请 |
+| `agent_request` | `register`, `add_workspace`, `import_conversation`, `cancel` | 自主提交新增执行环境、追加共享工作区或导入指定已有原生对话的审批申请，以及撤回待审申请 |
 
 ---
 

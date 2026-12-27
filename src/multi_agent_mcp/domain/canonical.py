@@ -24,8 +24,6 @@ from multi_agent_mcp.domain.identity_canonical import (
 
 _MAX_INT64 = (1 << 63) - 1
 _FORBIDDEN_NAME_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs"})
-_FORBIDDEN_DISPLAY_SYNTAX_CHARS = frozenset({"@", "[", "]", "(", ")"})
-_RESERVED_DISPLAY_NAMES = frozenset({"all", "everyone", "所有人", "全体成员"})
 _MIME_TYPE_RE = re.compile(
     r"^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,63}/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,63}"
     r"(?:\s*;\s*[A-Za-z0-9-]+=[A-Za-z0-9._-]+)*$"
@@ -33,6 +31,7 @@ _MIME_TYPE_RE = re.compile(
 _ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 ENTITY_ID_PREFIXES: dict[str, str] = {
     "agent": "agt_",
+    "environment": "env_",
     "attachment": "att_",
     "chat": "cht_",
     "invitation": "inv_",
@@ -162,88 +161,6 @@ def require_single_line_name(
                 f"{field_name} must not contain control, format, line/paragraph separator, or surrogate characters (U+{ord(ch):04X})."
             )
     return cleaned
-
-
-def require_member_display_name(
-    value: Any,
-    *,
-    field_name: str = "display_name",
-    max_length: int = 128,
-) -> str:
-    """Validate member display name: single-line, no mention syntax chars (incl. fullwidth), no reserved @all aliases."""
-    cleaned = require_single_line_name(
-        value, field_name=field_name, max_length=max_length
-    )
-    nfkc = unicodedata.normalize("NFKC", cleaned)
-    for ch in nfkc:
-        if ch in _FORBIDDEN_DISPLAY_SYNTAX_CHARS:
-            raise ValidationError(
-                f"{field_name} must not contain mention syntax characters ('@', '[', ']', '(', ')' or fullwidth equivalents)."
-            )
-    if nfkc.casefold() in _RESERVED_DISPLAY_NAMES:
-        raise ValidationError(
-            f"{field_name} '{cleaned}' is a reserved broadcast alias and cannot be used as a member display name."
-        )
-    return cleaned
-
-
-def derive_member_display_name(
-    raw_name: str,
-    *,
-    field_name: str = "display_name",
-    fallback_prefix: str = "session",
-    fallback_id: str | None = None,
-    max_length: int = 128,
-) -> str:
-    """Deterministically derive a valid ChatMember display_name from a general single-line name (e.g. AgentSession.name).
-
-    If `raw_name` already satisfies `require_member_display_name`, it is returned verbatim.
-    Otherwise mention-syntax characters (`@[]()`, incl. fullwidth equivalents) are deterministically
-    stripped/normalized; if the result is empty or hits a reserved broadcast alias and `fallback_id`
-    is provided, falls back to `{fallback_prefix}-{tail}`.
-    """
-    cleaned = require_single_line_name(
-        raw_name, field_name=field_name, max_length=max_length
-    )
-    try:
-        return require_member_display_name(
-            cleaned, field_name=field_name, max_length=max_length
-        )
-    except ValidationError:
-        pass
-
-    pieces: list[str] = []
-    for ch in cleaned:
-        norm_ch = unicodedata.normalize("NFKC", ch)
-        if any(c in _FORBIDDEN_DISPLAY_SYNTAX_CHARS for c in norm_ch):
-            if norm_ch in {"(", "[", "@"}:
-                pieces.append("-")
-            # Closing delimiters ')' / ']' are dropped cleanly
-            continue
-        pieces.append(ch)
-    candidate = re.sub(r"\s+", " ", "".join(pieces)).strip()
-    candidate = re.sub(r"\s*-\s*", "-", candidate)
-    candidate = re.sub(r"-{2,}", "-", candidate).strip("- ").strip()
-    if len(candidate) > max_length:
-        candidate = candidate[:max_length].rstrip("- ").strip()
-    if candidate:
-        try:
-            return require_member_display_name(
-                candidate, field_name=field_name, max_length=max_length
-            )
-        except ValidationError:
-            pass
-
-    if fallback_id:
-        safe_tail = re.sub(r"[^A-Za-z0-9_-]", "", fallback_id)[-8:] or "member"
-        safe_prefix = re.sub(r"[^A-Za-z0-9_-]", "", fallback_prefix) or "session"
-        fallback = f"{safe_prefix}-{safe_tail}"[:max_length]
-        return require_member_display_name(
-            fallback, field_name=field_name, max_length=max_length
-        )
-    raise ValidationError(
-        f"Cannot derive a valid {field_name} from '{raw_name}'; please specify an explicit {field_name}."
-    )
 
 
 def require_mime_type(

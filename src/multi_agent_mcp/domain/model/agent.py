@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from types import MappingProxyType
 from typing import Any, Literal, Mapping, TypeAlias
@@ -20,6 +20,7 @@ from multi_agent_mcp.domain.canonical import (
     require_non_empty_text,
     require_non_negative_int,
     require_positive_int,
+    require_prompt_text,
     require_session_description,
     require_sha256,
     require_single_line_name,
@@ -682,8 +683,11 @@ class WorkspaceEntry:
     name: str
     path: str
     description: str = ""
+    is_default: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.is_default) is not bool:
+            raise ValidationError("workspace.is_default must be a boolean.")
         cleaned_name = require_single_line_name(
             self.name, field_name="workspace.name", max_length=64
         )
@@ -705,11 +709,12 @@ class WorkspaceEntry:
     def canonical_name_key(self) -> str:
         return self.name.strip().casefold()
 
-    def to_dict(self) -> dict[str, str]:
+    def to_dict(self) -> dict[str, str | bool]:
         return {
             "description": self.description,
             "name": self.name,
             "path": self.path,
+            **({"is_default": True} if self.is_default else {}),
         }
 
     def to_public_dict(self) -> dict[str, str]:
@@ -723,7 +728,7 @@ class WorkspaceEntry:
     def from_dict(cls, data: Mapping[str, Any]) -> WorkspaceEntry:
         if not isinstance(data, Mapping):
             raise ValidationError("workspace entry must be an object.")
-        allowed = {"name", "path", "description"}
+        allowed = {"name", "path", "description", "is_default"}
         unknown = set(data.keys()) - allowed
         if unknown:
             raise ValidationError(f"Unknown workspace fields: {sorted(unknown)}.")
@@ -731,6 +736,7 @@ class WorkspaceEntry:
             name=str(data.get("name", "")),
             path=str(data.get("path", "")),
             description=str(data.get("description", "") or ""),
+            is_default=data.get("is_default", False),
         )
 
 
@@ -1094,7 +1100,6 @@ class EmptySessionRuntimeConfig:
 class ClaudeSessionRuntimeConfig:
     permission_mode: ClaudePermissionMode | None = None
     effort: str | None = None
-    append_system_prompt: str | None = None
 
     def __post_init__(self) -> None:
         if self.permission_mode is not None and not isinstance(
@@ -1105,12 +1110,6 @@ class ClaudeSessionRuntimeConfig:
             )
         if self.effort is not None:
             require_identity(self.effort, field_name="claude.effort", max_length=64)
-        if self.append_system_prompt is not None:
-            require_non_empty_text(
-                self.append_system_prompt,
-                field_name="claude.append_system_prompt",
-                max_length=16384,
-            )
 
     @property
     def driver_kind(self) -> AgentDriverKind:
@@ -1126,7 +1125,6 @@ class ClaudeSessionRuntimeConfig:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "append_system_prompt": self.append_system_prompt,
             "driver_kind": self.driver_kind.value,
             "effort": self.effort,
             "permission_mode": (
@@ -1282,7 +1280,7 @@ def session_runtime_config_from_dict(
             )
         return EmptySessionRuntimeConfig()
     if driver_kind is AgentDriverKind.CLAUDE_CODE:
-        allowed = {"driver_kind", "permission_mode", "effort", "append_system_prompt"}
+        allowed = {"driver_kind", "permission_mode", "effort"}
         unknown = set(raw.keys()) - allowed
         if unknown:
             raise ValidationError(
@@ -1298,15 +1296,9 @@ def session_runtime_config_from_dict(
                     f"Invalid claude permission_mode '{pm}'."
                 ) from exc
         eff = raw.get("effort")
-        prompt = raw.get("append_system_prompt")
         return ClaudeSessionRuntimeConfig(
             permission_mode=pm_enum,
             effort=(str(eff).strip() if isinstance(eff, str) and eff.strip() else None),
-            append_system_prompt=(
-                str(prompt).strip()
-                if isinstance(prompt, str) and prompt.strip()
-                else None
-            ),
         )
     if driver_kind is AgentDriverKind.ANTIGRAVITY_CLI:
         allowed = {
@@ -1590,11 +1582,16 @@ class RegisteredAgent:
             is_posix = tk is TransportKind.SSH_PROCESS
             seen_names: set[str] = set()
             normalized_ws: list[WorkspaceEntry] = []
+            has_default = False
             for entry in self.workspaces:
                 if not isinstance(entry, WorkspaceEntry):
                     raise ValidationError(
                         "agent.workspaces must contain WorkspaceEntry instances."
                     )
+                if entry.is_default:
+                    if has_default:
+                        raise ValidationError("Only one workspace can be the default.")
+                    has_default = True
                 ckey = entry.canonical_name_key
                 if ckey in seen_names:
                     raise ValidationError(
@@ -1608,7 +1605,10 @@ class RegisteredAgent:
                 )
                 normalized_ws.append(
                     WorkspaceEntry(
-                        name=entry.name, path=norm_p, description=entry.description
+                        name=entry.name,
+                        path=norm_p,
+                        description=entry.description,
+                        is_default=entry.is_default,
                     )
                 )
             object.__setattr__(self, "workspaces", tuple(normalized_ws))
@@ -1649,6 +1649,24 @@ class RegisteredAgent:
     @property
     def transport_kind(self) -> TransportKind:
         return self.transport.kind
+
+    @property
+    def default_workspace(self) -> WorkspaceEntry | None:
+        if len(self.workspaces) == 1:
+            return self.workspaces[0]
+        return next((entry for entry in self.workspaces if entry.is_default), None)
+
+    def require_default_workspace(self) -> WorkspaceEntry:
+        default = self.default_workspace
+        if default is not None:
+            return default
+        if not self.workspaces:
+            raise ValidationError(
+                "No registered workspace. Specify an absolute path in workspace to request approval."
+            )
+        raise ValidationError(
+            "Multiple workspaces have no default. Choose a workspace by name or path."
+        )
 
     def find_workspace(self, name: str) -> WorkspaceEntry | None:
         key = name.strip().casefold()
@@ -1755,11 +1773,20 @@ class ModelCatalogMatch(str, Enum):
     NOT_APPLICABLE = "not_applicable"
 
 
+def canonical_native_id(namespace: str, external_session_id: str) -> str:
+    from multi_agent_mcp.domain.identity_canonical import (
+        normalize_native_conversation_id,
+    )
+
+    driver = namespace.partition(":")[2].partition(":")[0]
+    return normalize_native_conversation_id(
+        driver, require_identity(external_session_id, field_name="external_session_id")
+    )
+
+
 def make_active_external_binding_key(namespace: str, external_session_id: str) -> str:
     cleaned_ns = require_identity(namespace, field_name="native_conversation_namespace")
-    cleaned_ext = require_identity(
-        external_session_id, field_name="external_session_id"
-    )
+    cleaned_ext = canonical_native_id(cleaned_ns, external_session_id)
     return f"{cleaned_ns}:{cleaned_ext}"
 
 
@@ -1873,13 +1900,21 @@ class AgentSession:
     enrollment_conversation_key_sha256: str | None = None
     pending_enroll_claim_sha256: str | None = None
     pending_enroll_claim_expires_at_ms: int | None = None
+    initial_prompt: str = field(default="", repr=False)
+    presented_identity_sha256: str | None = None
 
     def __post_init__(self) -> None:
         require_positive_int(self.session_id, field_name="session_id")
         require_positive_int(self.agent_id, field_name="agent_id")
         require_single_line_name(self.name, field_name="session.name", max_length=128)
-        if not isinstance(self.description, str) or "\x00" in self.description:
-            raise ValidationError("session.description must be a valid string.")
+        require_session_description(
+            self.description, field_name="role_description", max_length=512
+        )
+        require_prompt_text(self.initial_prompt, field_name="initial_prompt")
+        if self.presented_identity_sha256 is not None:
+            require_sha256(
+                self.presented_identity_sha256, field_name="presented_identity_sha256"
+            )
         if type(self.discoverable) is not bool:
             raise ValidationError("session.discoverable must be a bool.")
         if not isinstance(self.status, AgentSessionStatus):

@@ -10,6 +10,7 @@ from multi_agent_mcp.application.common.caller import (
     LocalConsoleContext,
     OperatorContext,
 )
+from multi_agent_mcp.application.common.entity_qualifier import member_identity
 from multi_agent_mcp.application.common.security_policy import ServerSecurityPolicy
 from multi_agent_mcp.application.messaging.projector import VisibleMessageProjector
 from multi_agent_mcp.domain.canonical import (
@@ -172,9 +173,7 @@ class ControlPlaneGroupAuditHandler:
                     participants_out.append(
                         {
                             "agent": aref,
-                            "member": NamedEntityRef.of(
-                                m.display_name, m.member_id, entity_kind="member"
-                            ).to_dict(),
+                            "member": member_identity(m, (sref or {}).get("name")),
                             "principal": m.principal.key,
                             "principal_kind": m.principal.kind.value,
                             "role": m.role.value,
@@ -214,14 +213,19 @@ class ControlPlaneGroupAuditHandler:
                             latest.content_text[:120] if latest else None
                         ),
                         "member_count": len(active_members),
-                        "member_names": [m.display_name for m in active_members],
+                        "member_names": [
+                            p["member"]["name"]
+                            for p in participants_out
+                            if p["status"] == "active"
+                            and p["member"]["name"] is not None
+                        ],
                         "message_count": msg_count,
                         "owner": (
-                            NamedEntityRef.of(
-                                owner.display_name,
-                                owner.member_id,
-                                entity_kind="member",
-                            ).to_dict()
+                            next(
+                                p["member"]
+                                for p in participants_out
+                                if p["role"] == "owner" and p["status"] == "active"
+                            )
                             if owner is not None
                             else None
                         ),
@@ -281,10 +285,9 @@ class ControlPlaneGroupAuditHandler:
                             d_state.delivered_through_sequence if d_state else 0
                         ),
                         "joined_after_sequence": m.joined_after_sequence,
-                        "member": NamedEntityRef.of(
-                            m.display_name, m.member_id, entity_kind="member"
-                        ).to_dict(),
-                        "member_prompt": d_state.member_prompt if d_state else "",
+                        "member": member_identity(
+                            m, (session_ref_dict or {}).get("name")
+                        ),
                         "notification_mode": (
                             d_state.notification_mode.value if d_state else None
                         ),
@@ -326,7 +329,6 @@ class ControlPlaneGroupAuditHandler:
                         ),
                         "invite_message": inv.invite_message,
                         "inviter_name": inv.inviter_name,
-                        "proposed_display_name": inv.proposed_display_name,
                         "status": inv.status.value,
                         "suggested_notification_mode": inv.suggested_notification_mode.value,
                         "target_agent": target_agent_ref,

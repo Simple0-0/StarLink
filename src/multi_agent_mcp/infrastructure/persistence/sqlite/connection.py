@@ -1,4 +1,4 @@
-"""SQLite connection factory, strict structural integrity verification, WAL/FK pragmas, and Unit-of-Work."""
+"""SQLite v14 connection factory, strict structural integrity verification, WAL/FK pragmas, and Unit-of-Work."""
 
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ from multi_agent_mcp.infrastructure.persistence.sqlite.repositories import (
 
 logger = logging.getLogger(__name__)
 _SCHEMA_PATH = Path(__file__).with_name("schema.sql")
-SCHEMA_USER_VERSION = 11
+SCHEMA_USER_VERSION = 14
 
 EXPECTED_TABLES: frozenset[str] = frozenset(
     {
@@ -81,6 +81,8 @@ _REQUIRED_COLUMNS: dict[str, frozenset[str]] = {
             "model",
             "model_catalog_match",
             "model_verified_refresh_id",
+            "initial_prompt",
+            "presented_identity_sha256",
             "runtime_config_json",
             "config_version",
         }
@@ -99,6 +101,8 @@ _REQUIRED_COLUMNS: dict[str, frozenset[str]] = {
             "kind",
             "requester_session_id",
             "dedup_key",
+            "resulting_session_id",
+            "resulting_session_name_snapshot",
             "original_payload_sha256",
             "final_payload_sha256",
             "status",
@@ -119,12 +123,14 @@ _REQUIRED_INDEXES: frozenset[str] = frozenset(
         "uq_agent_session_active_enrollment_identity",
         "uq_approval_pending_register",
         "uq_approval_pending_add_ws",
+        "uq_approval_pending_import",
         "uq_delivery_task_approval_request",
         "idx_chat_attachment_message",
     }
 )
 
 _REQUIRED_DDL_SNIPPETS: dict[str, tuple[str, ...]] = {
+    "approval_request": ("import_conversation",),
     "chat_member": (
         "role <> 'owner' OR can_speak = 1",
         "role IN ('owner', 'member', 'peer')",
@@ -179,14 +185,14 @@ class SqliteUnitOfWork:
             self._conn.execute(f"RELEASE SAVEPOINT {sp_name}")
 
 
-def verify_v11_schema_integrity(conn: sqlite3.Connection, *, db_path: Path) -> None:
-    """Strictly verify user_version=11, exact 18 tables, required columns, unique indexes, and key CHECK constraints."""
+def verify_schema_integrity(conn: sqlite3.Connection, *, db_path: Path) -> None:
+    """Strictly verify user_version=14, exact 18 tables, required columns, unique indexes, and key CHECK constraints."""
     row = conn.execute("PRAGMA user_version").fetchone()
     current_ver = int(row[0]) if row is not None else 0
     if current_ver != SCHEMA_USER_VERSION:
         raise SchemaVersionError(
             f"Database '{db_path}' has incompatible schema user_version={current_ver} "
-            f"(expected {SCHEMA_USER_VERSION}). Incompatible schemas are refused without auto-migration or deletion."
+            f"(expected {SCHEMA_USER_VERSION}). Use the offline workspace export for v14. No automatic migration or deletion."
         )
 
     table_rows = conn.execute(
@@ -201,14 +207,52 @@ def verify_v11_schema_integrity(conn: sqlite3.Connection, *, db_path: Path) -> N
             f"(missing={missing}, extra={extra})."
         )
 
+    state_cols = {
+        r["name"] for r in conn.execute("PRAGMA table_info(member_delivery_state)")
+    }
+    if state_cols != {
+        "member_id",
+        "joined_after_sequence",
+        "chat_id",
+        "session_id",
+        "binding_status",
+        "notification_mode",
+        "delivered_through_sequence",
+        "notified_scan_sequence",
+        "version",
+        "created_at_ms",
+        "updated_at_ms",
+        "released_at_ms",
+    }:
+        raise SchemaVersionError("Invalid member_delivery_state columns.")
+    if "introduction_json" not in {
+        r["name"] for r in conn.execute("PRAGMA table_info(delivery_task)")
+    }:
+        raise SchemaVersionError("Missing delivery_task.introduction_json.")
     for tbl, req_cols in _REQUIRED_COLUMNS.items():
         col_rows = conn.execute(f"PRAGMA table_info({tbl})").fetchall()
         actual_cols = {str(c["name"]) for c in col_rows}
         missing_cols = sorted(req_cols - actual_cols)
         if missing_cols:
             raise SchemaVersionError(
-                f"Database '{db_path}' table '{tbl}' is missing required schema columns: {missing_cols}."
+                f"Database '{db_path}' table '{tbl}' is missing required v14 columns: {missing_cols}."
             )
+
+    for table, retired in (
+        ("chat_member", {"display_name", "active_display_name"}),
+        ("chat_invitation", {"proposed_display_name"}),
+    ):
+        if retired.intersection(
+            r["name"] for r in conn.execute(f"PRAGMA table_info({table})")
+        ):
+            raise SchemaVersionError("Unexpected chat-specific nickname columns.")
+    if any(
+        r["name"] == "title" and r["notnull"]
+        for r in conn.execute("PRAGMA table_info(chat)")
+    ):
+        raise SchemaVersionError(
+            "Automatic direct chat titles require a nullable title."
+        )
 
     idx_rows = conn.execute(
         "SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%'"
@@ -217,7 +261,7 @@ def verify_v11_schema_integrity(conn: sqlite3.Connection, *, db_path: Path) -> N
     missing_idx = sorted(_REQUIRED_INDEXES - actual_indexes)
     if missing_idx:
         raise SchemaVersionError(
-            f"Database '{db_path}' is missing required schema indexes: {missing_idx}."
+            f"Database '{db_path}' is missing required v14 indexes: {missing_idx}."
         )
 
     for tbl, snippets in _REQUIRED_DDL_SNIPPETS.items():
@@ -225,7 +269,7 @@ def verify_v11_schema_integrity(conn: sqlite3.Connection, *, db_path: Path) -> N
         for snippet in snippets:
             if snippet not in ddl_sql:
                 raise SchemaVersionError(
-                    f"Database '{db_path}' table '{tbl}' is missing required schema constraint '{snippet}'."
+                    f"Database '{db_path}' table '{tbl}' is missing required v14 constraint '{snippet}'."
                 )
 
 
@@ -254,9 +298,9 @@ class SqliteTransactionManager:
     def _initialize_schema(self) -> None:
         ddl = _SCHEMA_PATH.read_text(encoding="utf-8")
         db_path = self._config.database_path
-        # If a non-empty database file already exists, verify schema integrity via a
-        # strictly READ-ONLY connection BEFORE enabling WAL mode so incompatible or
-        # corrupted databases are refused with zero bytes modified.
+        # If a non-empty database file already exists, verify v14 schema integrity
+        # via a strictly READ-ONLY connection BEFORE enabling WAL mode so
+        # incompatible or corrupted databases are refused with ZERO bytes modified!
         if db_path.exists() and db_path.stat().st_size > 0:
             ro_conn = sqlite3.connect(
                 f"{db_path.resolve().as_uri()}?mode=ro",
@@ -271,7 +315,7 @@ class SqliteTransactionManager:
                     "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
                 ).fetchall()
                 if existing_tables:
-                    verify_v11_schema_integrity(ro_conn, db_path=db_path)
+                    verify_schema_integrity(ro_conn, db_path=db_path)
                 else:
                     row = ro_conn.execute("PRAGMA user_version").fetchone()
                     current_ver = int(row[0]) if row is not None else 0
@@ -296,9 +340,9 @@ class SqliteTransactionManager:
                     )
                 conn.executescript(ddl)
                 conn.execute(f"PRAGMA user_version = {SCHEMA_USER_VERSION}")
-                verify_v11_schema_integrity(conn, db_path=db_path)
+                verify_schema_integrity(conn, db_path=db_path)
                 return
-            verify_v11_schema_integrity(conn, db_path=db_path)
+            verify_schema_integrity(conn, db_path=db_path)
         finally:
             conn.close()
 

@@ -1,4 +1,4 @@
-"""RegisteredAgent configuration dialog: named workspaces catalog, allowed permission modes, max_live_sessions, and model catalog preview."""
+"""RegisteredAgent dialog: named workspaces catalog, allowed permission modes, max_live_sessions, and model catalog preview."""
 
 from __future__ import annotations
 
@@ -39,7 +39,7 @@ from multi_agent_mcp.interfaces.desktop.api_client import generate_operation_id
 from multi_agent_mcp.interfaces.desktop.dialogs.driver_options_widget import (
     PERMISSION_MODE_LABELS,
 )
-from multi_agent_mcp.interfaces.desktop.theme import plain_label
+from multi_agent_mcp.interfaces.desktop.theme import apply_mono_style, plain_label
 
 
 def _parse_kv_lines(text: str) -> dict[str, str]:
@@ -87,7 +87,7 @@ def _format_driver_capability_suffix(caps: dict[str, Any] | None) -> str:
 
 
 class AgentFormDialog(QDialog):
-    """Registers or updates a RegisteredAgent execution environment (named workspaces, allowed permission modes, single max_live_sessions)."""
+    """Registers or updates a RegisteredAgent execution environment (named workspaces, allowed permission modes, max_live_sessions)."""
 
     def __init__(
         self,
@@ -111,11 +111,14 @@ class AgentFormDialog(QDialog):
         self.setMinimumSize(700, 620)
 
         outer = QVBoxLayout(self)
+        outer.setContentsMargins(16, 16, 16, 16)
+        outer.setSpacing(12)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         body_widget = QWidget()
         body = QVBoxLayout(body_widget)
+        body.setContentsMargins(0, 0, 6, 0)
         body.setSpacing(12)
 
         def _compact_combo(combo: QComboBox) -> QComboBox:
@@ -217,7 +220,9 @@ class AgentFormDialog(QDialog):
         sf.addRow("CLI 驱动协议 *", self._driver_combo)
 
         cmd_row = QHBoxLayout()
+        cmd_row.setSpacing(8)
         self._cmd_edit = QPlainTextEdit()
+        apply_mono_style(self._cmd_edit)
         self._cmd_edit.setPlaceholderText(_DRIVER_CMD_HINTS["claude_code"])
         self._cmd_edit.setMaximumHeight(64)
         btn_exe = QPushButton("选择文件...")
@@ -227,6 +232,7 @@ class AgentFormDialog(QDialog):
         sf.addRow("启动命令 *", cmd_row)
 
         self._extra_args_edit = QPlainTextEdit()
+        apply_mono_style(self._extra_args_edit)
         self._extra_args_edit.setPlaceholderText(
             "可选：附加参数 extra_args（每行一个，禁止写入 --model / --effort / --permission-mode 等保留标志）"
         )
@@ -234,6 +240,7 @@ class AgentFormDialog(QDialog):
         sf.addRow("附加参数", self._extra_args_edit)
 
         self._env_edit = QPlainTextEdit()
+        apply_mono_style(self._env_edit)
         self._env_edit.setPlaceholderText(
             "可选：非密环境变量（每行 KEY=VALUE；禁止放密钥或危险加载器变量）"
         )
@@ -241,6 +248,7 @@ class AgentFormDialog(QDialog):
         sf.addRow("普通环境变量", self._env_edit)
 
         self._env_secret_edit = QPlainTextEdit()
+        apply_mono_style(self._env_secret_edit)
         loaded_hint = (
             ", ".join(secret_reference_names)
             if secret_reference_names
@@ -260,24 +268,29 @@ class AgentFormDialog(QDialog):
         wv = QVBoxLayout(self._ws_box)
         wv.addWidget(
             plain_label(
-                "向所有普通 Agent 共享的逻辑工作区名映射（例如 name='backend' → path='C:\\workspace\\my-project'）。"
-                "其他 Agent 只需按逻辑名创建会话，无需知晓本机/WSL/远端路径格式。可留空稍后补充或由 Agent 提交申请。",
+                "只有一个工作区时自动使用。多个工作区可勾选一个默认值，留空则创建时需选择。"
+                "更改默认值只影响新建会话。",
                 object_name="Muted",
                 word_wrap=True,
             )
         )
-        self._ws_table = QTableWidget(0, 3)
+        self._ws_table = QTableWidget(0, 4)
         self._ws_table.setHorizontalHeaderLabels(
-            ["逻辑名称 (name)", "目标绝对路径 (path)", "用途说明 (description)"]
+            ["逻辑名称 (name)", "目标绝对路径 (path)", "用途说明 (description)", "默认"]
         )
+        self._ws_table.itemChanged.connect(self._on_workspace_default_changed)
         self._ws_table.verticalHeader().setVisible(False)
-        self._ws_table.setMaximumHeight(160)
+        self._ws_table.verticalHeader().setDefaultSectionSize(36)
+        self._ws_table.setAlternatingRowColors(True)
+        self._ws_table.setShowGrid(False)
+        self._ws_table.setMaximumHeight(168)
         wh = self._ws_table.horizontalHeader()
         wh.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
         self._ws_table.setColumnWidth(0, 140)
         wh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         wh.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
         self._ws_table.setColumnWidth(2, 180)
+        wh.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         wv.addWidget(self._ws_table)
 
         ws_btns = QHBoxLayout()
@@ -411,12 +424,31 @@ class AgentFormDialog(QDialog):
     def payload(self) -> dict[str, Any] | None:
         return self._payload
 
-    def _add_workspace_row(self, name: str, path: str, desc: str) -> None:
+    def _add_workspace_row(
+        self, name: str, path: str, desc: str, *, is_default: bool = False
+    ) -> None:
         r = self._ws_table.rowCount()
         self._ws_table.insertRow(r)
         self._ws_table.setItem(r, 0, QTableWidgetItem(name))
         self._ws_table.setItem(r, 1, QTableWidgetItem(path))
         self._ws_table.setItem(r, 2, QTableWidgetItem(desc))
+        marker = QTableWidgetItem()
+        marker.setFlags(
+            Qt.ItemFlag.ItemIsEnabled
+            | Qt.ItemFlag.ItemIsUserCheckable
+            | Qt.ItemFlag.ItemIsSelectable
+        )
+        marker.setCheckState(
+            Qt.CheckState.Checked if is_default else Qt.CheckState.Unchecked
+        )
+        self._ws_table.setItem(r, 3, marker)
+
+    def _on_workspace_default_changed(self, item: QTableWidgetItem) -> None:
+        if item.column() != 3 or item.checkState() != Qt.CheckState.Checked:
+            return
+        for row in range(self._ws_table.rowCount()):
+            if row != item.row():
+                self._ws_table.item(row, 3).setCheckState(Qt.CheckState.Unchecked)
 
     def _browse_add_workspace(self) -> None:
         d = QFileDialog.getExistingDirectory(self, "选择本机工作区目录")
@@ -497,6 +529,7 @@ class AgentFormDialog(QDialog):
                 str(ws.get("name") or ""),
                 str(ws.get("path") or ""),
                 str(ws.get("description") or ""),
+                is_default=ws.get("is_default", False),
             )
 
         self._default_model_edit.setText(str(item.get("default_model") or ""))
@@ -609,8 +642,8 @@ class AgentFormDialog(QDialog):
         if p:
             self._ssh_kh_path.setText(p)
 
-    def _collect_workspaces(self) -> list[dict[str, str]]:
-        rows: list[dict[str, str]] = []
+    def _collect_workspaces(self) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
         for r in range(self._ws_table.rowCount()):
             n_item = self._ws_table.item(r, 0)
             p_item = self._ws_table.item(r, 1)
@@ -618,13 +651,17 @@ class AgentFormDialog(QDialog):
             wname = n_item.text().strip() if n_item else ""
             wpath = p_item.text().strip() if p_item else ""
             wdesc = d_item.text().strip() if d_item else ""
-            if not wname and not wpath and not wdesc:
+            is_default = self._ws_table.item(r, 3).checkState() == Qt.CheckState.Checked
+            if not wname and not wpath and not wdesc and not is_default:
                 continue
             if not wname or not wpath:
                 raise ValueError(
                     f"工作区第 {r + 1} 行必须同时填写逻辑名称与目标绝对路径。"
                 )
-            rows.append({"name": wname, "path": wpath, "description": wdesc})
+            entry: dict[str, Any] = {"name": wname, "path": wpath, "description": wdesc}
+            if is_default:
+                entry["is_default"] = True
+            rows.append(entry)
         return rows
 
     def _on_submit(self) -> None:
@@ -638,7 +675,7 @@ class AgentFormDialog(QDialog):
         driver_config: dict[str, Any] | None = None
         launch_spec: dict[str, Any] | None = None
         mcp_callback: dict[str, Any] | None = None
-        workspaces: list[dict[str, str]] | None = None
+        workspaces: list[dict[str, Any]] | None = None
         allowed_modes: list[str] | None = None
         default_model: str | None = None
         max_live: int | None = None

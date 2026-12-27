@@ -7,7 +7,11 @@ import sqlite3
 from typing import Any
 
 from multi_agent_mcp.domain.canonical import canonical_json_str
-from multi_agent_mcp.domain.errors import ConflictError, DomainErrorCode
+from multi_agent_mcp.domain.errors import (
+    ConflictError,
+    DomainErrorCode,
+    PersistenceError,
+)
 from multi_agent_mcp.domain.model.agent import (
     AgentDriverKind,
     AgentSession,
@@ -45,6 +49,7 @@ from multi_agent_mcp.domain.model.chat import (
     MemberRole,
     MemberStatus,
     NotificationMode,
+    default_direct_title,
 )
 from multi_agent_mcp.domain.model.common import (
     DeliveryTiming,
@@ -58,6 +63,7 @@ from multi_agent_mcp.domain.model.delivery import (
     DeliveryStatus,
     DeliveryTask,
     DispatchPhase,
+    InputEvidence,
     RuntimeLeaseState,
     SessionRuntimeLease,
 )
@@ -107,6 +113,7 @@ def _translate_integrity_error(
     if (
         "uq_approval_pending_register" in msg
         or "uq_approval_pending_add_ws" in msg
+        or "uq_approval_pending_import" in msg
         or "approval_request.requester_session_id" in msg
     ):
         return ConflictError(
@@ -356,6 +363,8 @@ class SqliteApprovalRepository:
             ),
             resulting_agent_name_snapshot=row["resulting_agent_name_snapshot"],
             resulting_workspace_name=row["resulting_workspace_name"],
+            resulting_session_id=row["resulting_session_id"],
+            resulting_session_name_snapshot=row["resulting_session_name_snapshot"],
             version=int(row["version"]),
             created_at_ms=int(row["created_at_ms"]),
             expires_at_ms=int(row["expires_at_ms"]),
@@ -378,8 +387,9 @@ class SqliteApprovalRepository:
                     final_payload_json, final_payload_sha256, decision_reason,
                     decided_by_actor, resulting_agent_id,
                     resulting_agent_name_snapshot, resulting_workspace_name,
+                    resulting_session_id, resulting_session_name_snapshot,
                     version, created_at_ms, expires_at_ms, decided_at_ms, updated_at_ms
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     req.request_id,
@@ -406,6 +416,8 @@ class SqliteApprovalRepository:
                     req.resulting_agent_id,
                     req.resulting_agent_name_snapshot,
                     req.resulting_workspace_name,
+                    req.resulting_session_id,
+                    req.resulting_session_name_snapshot,
                     req.version,
                     req.created_at_ms,
                     req.expires_at_ms,
@@ -426,7 +438,7 @@ class SqliteApprovalRepository:
                 SET status = ?, final_payload_json = ?, final_payload_sha256 = ?,
                     decision_reason = ?, decided_by_actor = ?,
                     resulting_agent_id = ?, resulting_agent_name_snapshot = ?,
-                    resulting_workspace_name = ?,
+                    resulting_workspace_name = ?, resulting_session_id = ?, resulting_session_name_snapshot = ?,
                     version = ?, decided_at_ms = ?, updated_at_ms = ?
                 WHERE request_id = ? AND version = ?
                 """,
@@ -443,6 +455,8 @@ class SqliteApprovalRepository:
                     req.resulting_agent_id,
                     req.resulting_agent_name_snapshot,
                     req.resulting_workspace_name,
+                    req.resulting_session_id,
+                    req.resulting_session_name_snapshot,
                     req.version,
                     req.decided_at_ms,
                     req.updated_at_ms,
@@ -488,13 +502,13 @@ class SqliteApprovalRepository:
                 """
                 SELECT * FROM approval_request
                 WHERE status = 'pending'
-                  AND kind = 'add_workspace'
+                  AND kind = ?
                   AND requester_session_id = ?
                   AND target_agent_id = ?
                   AND dedup_key = ?
                 LIMIT 1
                 """,
-                (requester_session_id, target_agent_id, dedup_key),
+                (kind.value, requester_session_id, target_agent_id, dedup_key),
             ).fetchone()
         return self._row_to_model(row) if row is not None else None
 
@@ -804,6 +818,8 @@ class SqliteAgentSessionRepository:
             agent_id=int(row["agent_id"]),
             name=str(row["name"]),
             description=str(row["description"]),
+            initial_prompt=row["initial_prompt"],
+            presented_identity_sha256=row["presented_identity_sha256"],
             discoverable=bool(int(row["discoverable"])),
             status=AgentSessionStatus(str(row["status"])),
             binding_status=SessionBindingStatus(str(row["binding_status"])),
@@ -862,7 +878,7 @@ class SqliteAgentSessionRepository:
             self._conn.execute(
                 """
                 INSERT INTO agent_session (
-                    session_id, agent_id, name, description, discoverable,
+                    session_id, agent_id, name, description, initial_prompt,presented_identity_sha256,discoverable,
                     status, binding_status, external_session_id,
                     active_external_binding_key, workspace_root,
                     additional_workspaces_json, model, model_catalog_match,
@@ -873,13 +889,15 @@ class SqliteAgentSessionRepository:
                     enrollment_identity_kind, enrollment_conversation_key_sha256,
                     pending_enroll_claim_sha256, pending_enroll_claim_expires_at_ms,
                     version, created_at_ms, updated_at_ms
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     session.session_id,
                     session.agent_id,
                     session.name,
                     session.description,
+                    session.initial_prompt,
+                    session.presented_identity_sha256,
                     1 if session.discoverable else 0,
                     session.status.value,
                     session.binding_status.value,
@@ -922,7 +940,7 @@ class SqliteAgentSessionRepository:
             cur = self._conn.execute(
                 """
                 UPDATE agent_session
-                SET name = ?, description = ?, discoverable = ?, status = ?,
+                SET agent_id = ?, name = ?, description = ?, discoverable = ?, status = ?,
                     binding_status = ?, external_session_id = ?,
                     active_external_binding_key = ?, workspace_root = ?,
                     additional_workspaces_json = ?, model = ?,
@@ -937,6 +955,7 @@ class SqliteAgentSessionRepository:
                 WHERE session_id = ? AND version = ?
                 """,
                 (
+                    session.agent_id,
                     session.name,
                     session.description,
                     1 if session.discoverable else 0,
@@ -984,12 +1003,44 @@ class SqliteAgentSessionRepository:
         )
         _require_updated(cur, entity="agent_session")
 
+    def record_identity(self, session: AgentSession, digest: str) -> None:
+        # Receipt is independent of profile/config edits. Only this method can advance it.
+        result = self._conn.execute(
+            """UPDATE agent_session SET presented_identity_sha256=?
+               WHERE session_id=? AND version=? AND presented_identity_sha256 IS ?""",
+            (
+                digest,
+                session.session_id,
+                session.version,
+                session.presented_identity_sha256,
+            ),
+        )
+        if result.rowcount != 1:
+            raise ConflictError("Agent identity changed during introduction.")
+
     def get_by_id(self, session_id: int) -> AgentSession | None:
         row = self._conn.execute(
             "SELECT * FROM agent_session WHERE session_id = ?",
             (session_id,),
         ).fetchone()
         return self._row_to_model(row) if row is not None else None
+
+    def native_candidates(
+        self, external_id: str | None, *, now_ms: int
+    ) -> list[AgentSession]:
+        rows = self._conn.execute(
+            """SELECT s.* FROM agent_session s
+                WHERE (s.external_session_id IS NOT NULL
+                    AND (? IS NULL OR s.external_session_id = ? COLLATE NOCASE)
+                    AND (s.status='active' OR EXISTS (
+                       SELECT 1 FROM session_runtime_lease l
+                       WHERE l.session_id=s.session_id AND l.lease_expires_at_ms>?
+                   )))
+                   OR (s.status='active' AND s.enrollment_identity_kind='conversation'
+                       AND s.external_session_id IS NULL)""",
+            (external_id, external_id, now_ms),
+        )
+        return [self._row_to_model(row) for row in rows]
 
     def find_by_enrollment_request(
         self, *, enrollment_id: str, request_id: str
@@ -1571,9 +1622,16 @@ class SqliteTicketRepository:
               AND version = ?
               AND ticket_origin = 'managed_runtime'
               AND status = 'active'
-              AND (expires_at_ms IS NULL OR expires_at_ms > ?)
+              AND expires_at_ms > ? AND expires_at_ms < ?
             """,
-            (new_expires_at_ms, now_ms, ticket_id, expected_version, now_ms),
+            (
+                new_expires_at_ms,
+                now_ms,
+                ticket_id,
+                expected_version,
+                now_ms,
+                new_expires_at_ms,
+            ),
         )
         return cur.rowcount == 1
 
@@ -1683,13 +1741,24 @@ class SqliteChatRepository:
     def __init__(self, conn: sqlite3.Connection) -> None:
         self._conn = conn
 
-    @staticmethod
-    def _row_to_model(row: sqlite3.Row) -> Chat:
+    def _row_to_model(self, row: sqlite3.Row) -> Chat:
         kind = ChatKind(str(row["chat_kind"]))
         if kind is ChatKind.DIRECT:
+            title = row["title"]
+            if title is None:
+                peers = self._conn.execute(
+                    "SELECT s.name FROM chat_member m LEFT JOIN agent_session s ON s.session_id=m.session_id WHERE m.chat_id=? ORDER BY m.member_id",
+                    (row["chat_id"],),
+                ).fetchall()
+                if len(peers) != 2:
+                    raise PersistenceError(
+                        "Direct chat must contain two peer identities."
+                    )
+                title = default_direct_title(*(peer[0] or "已删除" for peer in peers))
             return DirectChat(
                 chat_id=int(row["chat_id"]),
-                title=str(row["title"]),
+                title=title,
+                uses_member_title=row["title"] is None,
                 description=str(row["description"]),
                 status=ChatStatus(str(row["status"])),
                 history_visibility=HistoryVisibility(str(row["history_visibility"])),
@@ -1738,7 +1807,9 @@ class SqliteChatRepository:
                 (
                     chat.chat_id,
                     chat.chat_kind.value,
-                    chat.title,
+                    None
+                    if isinstance(chat, DirectChat) and chat.uses_member_title
+                    else chat.title,
                     chat.description,
                     chat.status.value,
                     chat.history_visibility.value,
@@ -1776,7 +1847,9 @@ class SqliteChatRepository:
                 WHERE chat_id = ? AND version = ?
                 """,
                 (
-                    chat.title,
+                    None
+                    if isinstance(chat, DirectChat) and chat.uses_member_title
+                    else chat.title,
                     chat.description,
                     chat.status.value,
                     chat.history_visibility.value,
@@ -1836,8 +1909,10 @@ class SqliteChatRepository:
             clauses.append("status IN ('active', 'closed')")
         if keyword and keyword.strip():
             like = f"%{keyword.strip()}%"
-            clauses.append("(title LIKE ? OR description LIKE ?)")
-            params.extend([like, like])
+            clauses.append(
+                "(title LIKE ? OR description LIKE ? OR (title IS NULL AND EXISTS(SELECT 1 FROM chat_member cm JOIN agent_session s ON s.session_id=cm.session_id WHERE cm.chat_id=chat.chat_id AND s.name LIKE ?)))"
+            )
+            params.extend([like, like, like])
         params.append(limit)
         rows = self._conn.execute(
             f"SELECT * FROM chat WHERE {' AND '.join(clauses)} "
@@ -1867,8 +1942,10 @@ class SqliteChatRepository:
             params.append(chat_kind.value)
         if keyword and keyword.strip():
             like = f"%{keyword.strip()}%"
-            clauses.append("(c.title LIKE ? OR c.description LIKE ?)")
-            params.extend([like, like])
+            clauses.append(
+                "(c.title LIKE ? OR c.description LIKE ? OR (c.title IS NULL AND EXISTS(SELECT 1 FROM chat_member cm JOIN agent_session s ON s.session_id=cm.session_id WHERE cm.chat_id=c.chat_id AND s.name LIKE ?)))"
+            )
+            params.extend([like, like, like])
         params.append(limit)
         rows = self._conn.execute(
             "SELECT c.* FROM chat c "
@@ -1890,7 +1967,6 @@ class SqliteMemberRepository:
             member_id=int(row["member_id"]),
             chat_id=int(row["chat_id"]),
             principal=Principal.agent_session(int(row["session_id"])),
-            display_name=str(row["display_name"]),
             role=MemberRole(str(row["role"])),
             can_speak=bool(int(row["can_speak"])),
             status=MemberStatus(str(row["status"])),
@@ -1909,17 +1985,15 @@ class SqliteMemberRepository:
                 """
                 INSERT INTO chat_member (
                     member_id, chat_id, session_id,
-                    display_name, active_display_name, role, can_speak,
+                    role, can_speak,
                     status, joined_after_sequence, read_through_sequence,
                     joined_at_ms, left_at_ms, version
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     member.member_id,
                     member.chat_id,
                     member.session_id,
-                    member.display_name,
-                    member.active_display_name,
                     member.role.value,
                     1 if member.can_speak else 0,
                     member.status.value,
@@ -1938,15 +2012,13 @@ class SqliteMemberRepository:
             cur = self._conn.execute(
                 """
                 UPDATE chat_member
-                SET display_name = ?, active_display_name = ?, role = ?,
+                SET role = ?,
                     can_speak = ?, status = ?, joined_after_sequence = ?,
                     read_through_sequence = ?, joined_at_ms = ?,
                     left_at_ms = ?, version = ?
                 WHERE member_id = ? AND version = ?
                 """,
                 (
-                    member.display_name,
-                    member.active_display_name,
                     member.role.value,
                     1 if member.can_speak else 0,
                     member.status.value,
@@ -1978,6 +2050,15 @@ class SqliteMemberRepository:
             (chat_id, principal.session_id_int),
         ).fetchone()
         return self._row_to_model(row) if row is not None else None
+
+    def current_names(self, *, chat_id: int) -> dict[int, str]:
+        """Read names in the same transaction as membership and send authorization."""
+        return dict(
+            self._conn.execute(
+                "SELECT m.member_id, s.name FROM chat_member m JOIN agent_session s ON s.session_id=m.session_id WHERE m.chat_id=? AND m.status='active' ORDER BY m.member_id",
+                (chat_id,),
+            )
+        )
 
     def list_by_chat(
         self, *, chat_id: int, active_only: bool = True
@@ -2025,7 +2106,7 @@ class SqliteMemberRepository:
             """,
             (principal.session_id_int,),
         ).fetchall()
-        return tuple(SqliteChatRepository._row_to_model(r) for r in rows)
+        return tuple(SqliteChatRepository(self._conn)._row_to_model(r) for r in rows)
 
     def has_any_direct_chat_membership(self, principal: Principal) -> bool:
         row = self._conn.execute(
@@ -2057,7 +2138,6 @@ class SqliteDeliveryStateRepository:
             ),
             binding_status=MemberDeliveryBindingStatus(str(row["binding_status"])),
             notification_mode=NotificationMode(str(row["notification_mode"])),
-            member_prompt=str(row["member_prompt"]),
             delivered_through_sequence=int(row["delivered_through_sequence"]),
             notified_scan_sequence=int(row["notified_scan_sequence"]),
             version=int(row["version"]),
@@ -2068,11 +2148,6 @@ class SqliteDeliveryStateRepository:
                 if row["released_at_ms"] is not None
                 else None
             ),
-            last_delivered_prompt_sha256=(
-                str(row["last_delivered_prompt_sha256"])
-                if row["last_delivered_prompt_sha256"] is not None
-                else None
-            ),
         )
 
     def insert(self, state: MemberDeliveryState) -> None:
@@ -2081,11 +2156,10 @@ class SqliteDeliveryStateRepository:
                 """
                 INSERT INTO member_delivery_state (
                     member_id, joined_after_sequence, chat_id, session_id,
-                    binding_status, notification_mode, member_prompt,
-                    last_delivered_prompt_sha256,
+                    binding_status, notification_mode,
                     delivered_through_sequence, notified_scan_sequence,
                     version, created_at_ms, updated_at_ms, released_at_ms
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     state.member_id,
@@ -2094,8 +2168,6 @@ class SqliteDeliveryStateRepository:
                     state.session_id,
                     state.binding_status.value,
                     state.notification_mode.value,
-                    state.member_prompt,
-                    state.last_delivered_prompt_sha256,
                     state.delivered_through_sequence,
                     state.notified_scan_sequence,
                     state.version,
@@ -2113,8 +2185,7 @@ class SqliteDeliveryStateRepository:
         cur = self._conn.execute(
             """
             UPDATE member_delivery_state
-            SET binding_status = ?, notification_mode = ?, member_prompt = ?,
-                last_delivered_prompt_sha256 = ?,
+            SET binding_status = ?, notification_mode = ?,
                 delivered_through_sequence = ?, notified_scan_sequence = ?,
                 version = ?, updated_at_ms = ?, released_at_ms = ?
             WHERE member_id = ? AND joined_after_sequence = ? AND version = ?
@@ -2122,8 +2193,6 @@ class SqliteDeliveryStateRepository:
             (
                 state.binding_status.value,
                 state.notification_mode.value,
-                state.member_prompt,
-                state.last_delivered_prompt_sha256,
                 state.delivered_through_sequence,
                 state.notified_scan_sequence,
                 state.version,
@@ -2200,6 +2269,14 @@ class SqliteDeliveryStateRepository:
 
 
 class SqliteInvitationRepository:
+    # Pending invitations identify the live inviter. A settled invitation records the sender at issuance.
+    _READ = """
+        SELECT i.*, CASE WHEN i.status='pending' THEN (
+            SELECT s.name FROM chat_member m JOIN agent_session s ON s.session_id=m.session_id
+            WHERE m.member_id=i.inviter_member_id AND m.chat_id=i.chat_id
+        ) END AS current_inviter_name FROM chat_invitation i
+    """
+
     def __init__(self, conn: sqlite3.Connection) -> None:
         self._conn = conn
 
@@ -2209,9 +2286,8 @@ class SqliteInvitationRepository:
             invitation_id=int(row["invitation_id"]),
             chat_id=int(row["chat_id"]),
             inviter_member_id=int(row["inviter_member_id"]),
-            inviter_name=str(row["inviter_name"]),
+            inviter_name=str(row["current_inviter_name"] or row["inviter_name"]),
             target_principal=Principal.agent_session(int(row["target_session_id"])),
-            proposed_display_name=str(row["proposed_display_name"]),
             suggested_notification_mode=NotificationMode(
                 str(row["suggested_notification_mode"])
             ),
@@ -2247,12 +2323,12 @@ class SqliteInvitationRepository:
                 INSERT INTO chat_invitation (
                     invitation_id, chat_id, inviter_member_id, inviter_name,
                     target_session_id,
-                    proposed_display_name, suggested_notification_mode,
+                    suggested_notification_mode,
                     member_prompt, invite_message, status, pending_target_key,
                     decision_reason, result_member_id, result_joined_after_sequence,
                     created_event_sequence, settled_event_sequence,
                     version, created_at_ms, updated_at_ms
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     invitation.invitation_id,
@@ -2260,7 +2336,6 @@ class SqliteInvitationRepository:
                     invitation.inviter_member_id,
                     invitation.inviter_name,
                     invitation.target_principal.session_id_int,
-                    invitation.proposed_display_name,
                     invitation.suggested_notification_mode.value,
                     invitation.member_prompt,
                     invitation.invite_message,
@@ -2312,7 +2387,7 @@ class SqliteInvitationRepository:
 
     def get_by_id(self, invitation_id: int) -> ChatInvitation | None:
         row = self._conn.execute(
-            "SELECT * FROM chat_invitation WHERE invitation_id = ?",
+            self._READ + " WHERE invitation_id = ?",
             (invitation_id,),
         ).fetchone()
         return self._row_to_model(row) if row is not None else None
@@ -2339,7 +2414,7 @@ class SqliteInvitationRepository:
             params.append(status.value)
         params.append(limit)
         rows = self._conn.execute(
-            f"SELECT * FROM chat_invitation WHERE {' AND '.join(clauses)} "
+            self._READ + f" WHERE {' AND '.join(clauses)} "
             "ORDER BY invitation_id ASC LIMIT ?",
             params,
         ).fetchall()
@@ -2882,6 +2957,9 @@ class SqliteCommandLedgerRepository:
 
 
 class SqliteDeliveryTaskRepository:
+    # A claim awaiting late proof protects its frozen range, not an execution slot.
+    _OCCUPIES_SLOT = f"json_extract(ack_json,'$.input_evidence') IS NOT '{InputEvidence.AWAITING_CONFIRMATION.value}'"
+
     def __init__(self, conn: sqlite3.Connection) -> None:
         self._conn = conn
 
@@ -2889,6 +2967,7 @@ class SqliteDeliveryTaskRepository:
     def _row_to_model(row: sqlite3.Row) -> DeliveryTask:
         return DeliveryTask(
             delivery_id=str(row["delivery_id"]),
+            introduction_json=row["introduction_json"],
             delivery_kind=DeliveryKind(str(row["delivery_kind"])),
             delivery_timing=DeliveryTiming(str(row["delivery_timing"])),
             chat_id=(int(row["chat_id"]) if row["chat_id"] is not None else None),
@@ -3159,10 +3238,11 @@ class SqliteDeliveryTaskRepository:
 
     def count_active_claimed_for_session(self, *, session_id: int, now_ms: int) -> int:
         row = self._conn.execute(
-            """
+            f"""
             SELECT COUNT(*) AS cnt FROM delivery_task
             WHERE target_session_id = ?
               AND status = 'claimed'
+              AND {self._OCCUPIES_SLOT}
               AND lease_expires_at_ms IS NOT NULL
               AND lease_expires_at_ms > ?
             """,
@@ -3239,7 +3319,7 @@ class SqliteDeliveryTaskRepository:
 
         if not allow_mid_turn_append:
             row = self._conn.execute(
-                """
+                f"""
                 SELECT 1 FROM delivery_task
                 WHERE chat_id = ?
                   AND delivery_kind = 'chat_messages'
@@ -3247,6 +3327,7 @@ class SqliteDeliveryTaskRepository:
                   AND joined_after_sequence = ?
                   AND delivery_id <> ?
                   AND status = 'claimed'
+                  AND {self._OCCUPIES_SLOT}
                 LIMIT 1
                 """,
                 base_params,
@@ -3262,6 +3343,7 @@ class SqliteDeliveryTaskRepository:
               AND joined_after_sequence = ?
               AND delivery_id <> ?
               AND status = 'claimed'
+              AND {self._OCCUPIES_SLOT}
               AND (
                     dispatch_phase = 'not_started'
                  OR frozen_has_more_pages = 1
@@ -3539,6 +3621,7 @@ class SqliteDeliveryTaskRepository:
         self,
         *,
         delivery_id: str,
+        introduction_json: str | None,
         worker_id: str,
         claimed_by_runtime_id: str | None,
         expected_version: int,
@@ -3547,7 +3630,7 @@ class SqliteDeliveryTaskRepository:
         cur = self._conn.execute(
             """
             UPDATE delivery_task
-            SET dispatch_phase = 'dispatching',
+            SET dispatch_phase = 'dispatching', introduction_json=COALESCE(introduction_json,?),
                 dispatch_started_at_ms = ?,
                 claimed_by_runtime_id = COALESCE(?, claimed_by_runtime_id),
                 version = version + 1,
@@ -3559,6 +3642,7 @@ class SqliteDeliveryTaskRepository:
               AND dispatch_phase = 'not_started'
             """,
             (
+                introduction_json,
                 now_ms,
                 claimed_by_runtime_id,
                 now_ms,
@@ -3580,6 +3664,7 @@ class SqliteDeliveryTaskRepository:
         input_uuid: str,
         expected_version: int,
         now_ms: int,
+        available_at_ms: int | None = None,
     ) -> bool:
         """Atomically release a `claimed + not_started` task when mid-turn appendability closes before dispatch.
 
@@ -3591,6 +3676,7 @@ class SqliteDeliveryTaskRepository:
             UPDATE delivery_task
             SET status = CASE WHEN attempts > 1 THEN 'retry_wait' ELSE 'pending' END,
                 attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END,
+                available_at_ms = ?,
                 claimed_by_worker_id = NULL,
                 claimed_by_runtime_id = NULL,
                 input_uuid = NULL,
@@ -3606,6 +3692,7 @@ class SqliteDeliveryTaskRepository:
               AND (? IS NULL OR claimed_by_runtime_id = ?)
             """,
             (
+                available_at_ms,
                 now_ms,
                 delivery_id,
                 expected_version,
@@ -3647,6 +3734,31 @@ class SqliteDeliveryTaskRepository:
             ),
         )
         return cur.rowcount == 1
+
+    def record_input_receipt(
+        self, *, task: DeliveryTask, ack_payload: dict[str, object], now_ms: int
+    ) -> None:
+        """Append receipt facts without changing ownership, delivery status or watermarks."""
+        cur = self._conn.execute(
+            """
+            UPDATE delivery_task SET ack_json=?, version=version+1, updated_at_ms=?
+            WHERE delivery_id=? AND input_uuid=? AND target_session_id=?
+              AND claimed_by_runtime_id=? AND version=? AND status=?
+              AND ((status='claimed' AND dispatch_phase='dispatching')
+                OR (status='delivered' AND dispatch_phase='confirmed'))
+            """,
+            (
+                canonical_json_str(ack_payload),
+                now_ms,
+                task.delivery_id,
+                task.input_uuid,
+                task.target_session_id,
+                task.claimed_by_runtime_id,
+                task.version,
+                task.status.value,
+            ),
+        )
+        _require_updated(cur, entity="delivery_task")
 
     def mark_delivered(
         self,

@@ -8,10 +8,11 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QSignalBlocker, Qt, QTimer, Signal
-from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtCore import QPoint, QSignalBlocker, Qt, QTimer, Signal
+from PySide6.QtGui import QAction, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QComboBox,
+    QDialog,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -19,6 +20,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMenu,
     QMessageBox,
     QPushButton,
     QScrollArea,
@@ -28,8 +30,13 @@ from PySide6.QtWidgets import (
 )
 
 from multi_agent_mcp.interfaces.desktop.api_client import (
+    ApiClientError,
     DesktopApiClient,
     generate_operation_id,
+)
+from multi_agent_mcp.interfaces.desktop.dialogs.project_dialogs import (
+    AssignToProjectDialog,
+    ManageMembershipsDialog,
 )
 from multi_agent_mcp.interfaces.desktop.sse_worker import (
     AsyncTaskDispatcher,
@@ -44,6 +51,21 @@ from multi_agent_mcp.interfaces.desktop.views.collab_widgets import (
     AttachmentPreviewDialog,
     CollabInspectorDrawer,
     CollabMessageRow,
+)
+from multi_agent_mcp.interfaces.desktop.views.project_scope_picker import (
+    BatchCheckClickCoordinator,
+    DirBatchBar,
+    DirectoryPagerBar,
+    ProjectScopeNoticeBar,
+    ProjectScopePicker,
+)
+from multi_agent_mcp.interfaces.desktop.views.project_state import (
+    ProjectScope,
+    ProjectsSnapshot,
+    eligible_group_members_for_project,
+    fetch_all_control_groups,
+    format_project_hint,
+    parse_project_refs,
 )
 from multi_agent_mcp.interfaces.desktop.views.reader_primitives import (
     READING_MAX_WIDTH_PX,
@@ -61,8 +83,7 @@ from multi_agent_mcp.interfaces.desktop.views.session_presentation import (
     format_lifecycle_status,
 )
 
-_DIRECTORY_FETCH_LIMIT = 200
-_DIRECTORY_BATCH_STEP = 30
+_DIRECTORY_PAGE_SIZE = 50
 _INCREMENTAL_FETCH_BATCH = 50
 
 
@@ -82,6 +103,10 @@ class GroupsMonitorView(QWidget):
         capabilities: dict[str, bool],
         on_return_to_workbench: Callable[[], None] | None = None,
         on_open_native_conversation: Callable[[str, str], None] | None = None,
+        on_project_scope_changed: Callable[[ProjectScope], None] | None = None,
+        on_create_project_requested: Callable[[], None] | None = None,
+        on_manage_projects_requested: Callable[[], None] | None = None,
+        on_projects_mutated: Callable[[str | None], None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -93,18 +118,33 @@ class GroupsMonitorView(QWidget):
         self._can_inspect_private = bool(
             capabilities.get("can_inspect_private_history")
         )
+        self._can_manage_projects = bool(capabilities.get("can_manage_projects"))
+        self._on_project_scope_changed = on_project_scope_changed
+        self._on_create_project_requested = on_create_project_requested
+        self._on_manage_projects_requested = on_manage_projects_requested
+        self._on_projects_mutated = on_projects_mutated
 
         if on_return_to_workbench is not None:
             self.return_to_workbench_requested.connect(on_return_to_workbench)
         if on_open_native_conversation is not None:
             self.open_native_conversation_requested.connect(on_open_native_conversation)
 
-        # Directory state (single limit=200 fetch + batch display; NEVER uses /control/groups after_id!)
+        # Directory & project scope state (full cursor traversal via before_id -> client pagination)
         self._has_loaded_once: bool = False
         self._groups: list[dict[str, Any]] = []
-        self._visible_batch_size: int = _DIRECTORY_BATCH_STEP
+        self._dir_page_index: int = 0
         self._chat_kind_filter: str = "all" if self._can_observe_direct else "group"
         self._unread_chats: set[str] = set()
+        self._project_scope: ProjectScope = ProjectScope.all_items()
+        self._projects_snapshot: ProjectsSnapshot = ProjectsSnapshot()
+        self._batch_mode: bool = False
+        self._selected_chat_ids: set[str] = set()
+        self._external_notice_active: bool = False
+
+        self._dir_search_timer = QTimer(self)
+        self._dir_search_timer.setSingleShot(True)
+        self._dir_search_timer.setInterval(250)
+        self._dir_search_timer.timeout.connect(self._on_dir_filter_changed)
 
         # Active chat & timeline state
         self._active_chat_id: str | None = None
@@ -149,6 +189,7 @@ class GroupsMonitorView(QWidget):
         self._drawer = CollabInspectorDrawer(
             can_operate_runtime=self._can_operate,
             can_inspect_private_history=self._can_inspect_private,
+            can_manage_projects=self._can_manage_projects,
             parent=self,
         )
         self._drawer.close_requested.connect(lambda: self._shell.set_drawer_open(False))
@@ -156,6 +197,12 @@ class GroupsMonitorView(QWidget):
         self._drawer.transfer_owner_requested.connect(self._emergency_transfer_owner)
         self._drawer.reset_wakeup_requested.connect(self._reset_wakeup_guard)
         self._drawer.dissolve_group_requested.connect(self._emergency_dissolve)
+        self._drawer.manage_projects_requested.connect(
+            self._open_manage_projects_for_active
+        )
+        self._drawer.join_group_with_members_requested.connect(
+            self._open_join_active_group_with_members
+        )
 
         # === Compose Responsive 3-Region Shell ===
         self._shell = ResponsiveDrawerShell(
@@ -252,7 +299,27 @@ class GroupsMonitorView(QWidget):
         title_row.addStretch(1)
         self._dir_count_lbl = plain_label("", object_name="Muted")
         title_row.addWidget(self._dir_count_lbl)
+        self._btn_batch_mode = QPushButton("整理", body)
+        self._btn_batch_mode.setProperty("variant", "ghost")
+        self._btn_batch_mode.setProperty("compact", "true")
+        self._btn_batch_mode.setToolTip("批量勾选会话进行项目分组整理")
+        self._btn_batch_mode.clicked.connect(self._toggle_batch_mode)
+        title_row.addWidget(self._btn_batch_mode)
+        self._btn_batch_mode.setVisible(self._can_manage_projects)
         bl.addLayout(title_row)
+
+        self._project_picker = ProjectScopePicker(
+            count_kind="chat",
+            can_manage_projects=self._can_manage_projects,
+            parent=body,
+        )
+        self._project_picker.scope_changed.connect(self._emit_project_scope_change)
+        self._project_picker.create_project_requested.connect(self._emit_create_project)
+        self._project_picker.manage_projects_requested.connect(
+            self._emit_manage_projects
+        )
+        bl.addWidget(self._project_picker)
+        self._project_picker.setVisible(self._can_manage_projects)
 
         if not self._can_observe_direct:
             bl.addWidget(
@@ -263,12 +330,15 @@ class GroupsMonitorView(QWidget):
                 )
             )
 
-        self._search_edit = QLineEdit()
+        self._search_edit = QLineEdit(body)
         self._search_edit.setPlaceholderText(
-            "搜索聊天名称..." if self._can_observe_direct else "搜索群名称..."
+            "搜索聊天名称、描述、成员或 ID..."
+            if self._can_observe_direct
+            else "搜索群名称、描述、成员或 ID..."
         )
         self._search_edit.setClearButtonEnabled(True)
-        self._search_edit.returnPressed.connect(self.refresh_all)
+        self._search_edit.textChanged.connect(lambda _t: self._dir_search_timer.start())
+        self._search_edit.returnPressed.connect(self._on_dir_filter_changed)
         bl.addWidget(self._search_edit)
 
         self._kind_seg_row = QWidget(body)
@@ -289,35 +359,49 @@ class GroupsMonitorView(QWidget):
         bl.addWidget(self._kind_seg_row)
         self._kind_seg_row.setVisible(self._can_observe_direct)
 
-        self._status_combo = QComboBox()
+        self._status_combo = QComboBox(body)
         self._status_combo.addItem("全部状态", None)
         self._status_combo.addItem("活跃", "active")
         self._status_combo.addItem("已关闭", "closed")
-        self._status_combo.currentIndexChanged.connect(lambda _i: self.refresh_all())
+        self._status_combo.currentIndexChanged.connect(
+            lambda _i: self._on_dir_filter_changed()
+        )
         bl.addWidget(self._status_combo)
 
-        self._group_list = QListWidget()
+        self._group_list = QListWidget(body)
         self._group_list.setWordWrap(True)
         self._group_list.setHorizontalScrollBarPolicy(
             Qt.ScrollBarPolicy.ScrollBarAlwaysOff
         )
         self._group_list.setTextElideMode(Qt.TextElideMode.ElideRight)
         self._group_list.currentRowChanged.connect(self._on_group_selected)
+        self._group_list.itemChanged.connect(self._on_group_item_changed)
+        self._group_list.itemClicked.connect(self._on_group_item_clicked)
+        self._batch_click = BatchCheckClickCoordinator(
+            self._group_list.viewport(), self
+        )
+        if self._can_manage_projects:
+            self._group_list.setContextMenuPolicy(
+                Qt.ContextMenuPolicy.CustomContextMenu
+            )
+            self._group_list.customContextMenuRequested.connect(
+                self._show_group_context_menu
+            )
         bl.addWidget(self._group_list, 1)
 
-        self._btn_more_groups = QPushButton("显示更多会话")
-        self._btn_more_groups.setProperty("variant", "subtle")
-        self._btn_more_groups.setVisible(False)
-        self._btn_more_groups.clicked.connect(self._reveal_more_groups)
-        bl.addWidget(self._btn_more_groups)
+        self._dir_batch_bar = DirBatchBar(parent=body)
+        self._dir_batch_bar.select_page_clicked.connect(self._select_current_dir_page)
+        self._dir_batch_bar.clear_selection_clicked.connect(self._clear_batch_selection)
+        self._dir_batch_bar.join_clicked.connect(self._batch_join_selected)
+        self._dir_batch_bar.move_clicked.connect(self._batch_move_selected)
+        self._dir_batch_bar.remove_clicked.connect(self._batch_remove_selected)
+        self._dir_batch_bar.done_clicked.connect(lambda: self.set_batch_mode(False))
+        bl.addWidget(self._dir_batch_bar)
 
-        self._ceiling_lbl = plain_label(
-            "已达单次服务端检索上限 200 条；如需查找更早会话，请使用搜索或类型/状态筛选。",
-            object_name="WarningBanner",
-            word_wrap=True,
-        )
-        self._ceiling_lbl.setVisible(False)
-        bl.addWidget(self._ceiling_lbl)
+        self._dir_pager = DirectoryPagerBar(body)
+        self._dir_pager.prev_clicked.connect(self._dir_prev_page)
+        self._dir_pager.next_clicked.connect(self._dir_next_page)
+        bl.addWidget(self._dir_pager)
 
         lay.addWidget(body, 1)
         return pane
@@ -399,6 +483,9 @@ class GroupsMonitorView(QWidget):
         )
         hl.addWidget(self._chat_meta_lbl)
         lay.addWidget(hdr)
+
+        self._scope_notice_bar = ProjectScopeNoticeBar(stage)
+        lay.addWidget(self._scope_notice_bar)
 
         # Collapsible In-Chat Search Bar
         self._search_bar = QFrame()
@@ -538,6 +625,82 @@ class GroupsMonitorView(QWidget):
     def inspector_drawer(self) -> CollabInspectorDrawer:
         return self._drawer
 
+    @property
+    def project_picker(self) -> ProjectScopePicker:
+        return self._project_picker
+
+    @property
+    def project_scope(self) -> ProjectScope:
+        return self._project_scope
+
+    @property
+    def batch_mode(self) -> bool:
+        return self._batch_mode
+
+    @property
+    def selected_chat_ids(self) -> set[str]:
+        return set(self._selected_chat_ids)
+
+    def set_project_context(
+        self,
+        scope: ProjectScope,
+        snapshot: ProjectsSnapshot,
+        *,
+        refresh: bool = True,
+        notice: str | None = None,
+    ) -> None:
+        scope_changed = scope != self._project_scope
+        self._project_scope = scope
+        self._projects_snapshot = snapshot
+        self._project_picker.set_state(snapshot=snapshot, scope=scope)
+        if scope_changed:
+            self._dir_page_index = 0
+            self._selected_chat_ids.clear()
+            self._sync_batch_bar()
+        if notice:
+            self._external_notice_active = True
+            self._scope_notice_bar.show_notice(notice, tone="info")
+        elif scope_changed:
+            self._external_notice_active = False
+            self._scope_notice_bar.clear_notice()
+
+        if refresh and (self._has_loaded_once or self.isVisible()):
+            if not self._has_loaded_once:
+                self.refresh_all()
+            else:
+                self._fetch_directory(silent=True, preserve_out_of_scope=True)
+                if self._active_chat_id:
+                    self._refresh_detail_only(self._active_chat_id)
+        else:
+            self._rebuild_directory_items(preserve_id=self._active_chat_id)
+            self._update_out_of_scope_notice()
+
+    def _emit_project_scope_change(self, scope: ProjectScope) -> None:
+        if self._on_project_scope_changed is not None:
+            self._on_project_scope_changed(scope)
+        else:
+            self.set_project_context(scope, self._projects_snapshot, refresh=True)
+
+    def _emit_create_project(self) -> None:
+        if self._on_create_project_requested is not None:
+            self._on_create_project_requested()
+
+    def _emit_manage_projects(self) -> None:
+        if self._on_manage_projects_requested is not None:
+            self._on_manage_projects_requested()
+
+    def _notify_projects_mutated(self, switch_to_project_id: str | None = None) -> None:
+        if self._on_projects_mutated is not None:
+            self._on_projects_mutated(switch_to_project_id)
+        else:
+            self._fetch_directory(silent=True, preserve_out_of_scope=True)
+            if self._active_chat_id:
+                self._refresh_detail_only(self._active_chat_id)
+
+    def _on_dir_filter_changed(self) -> None:
+        self._dir_page_index = 0
+        self.refresh_all()
+
     def set_urgent_badge(self, approval_count: int, interaction_count: int) -> None:
         total = max(0, approval_count) + max(0, interaction_count)
         if total > 0:
@@ -561,6 +724,7 @@ class GroupsMonitorView(QWidget):
             btn.setProperty("selected", "true" if k_val == kind else "false")
             btn.style().unpolish(btn)
             btn.style().polish(btn)
+        self._dir_page_index = 0
         self.refresh_all()
 
     def on_activated(self) -> None:
@@ -572,7 +736,7 @@ class GroupsMonitorView(QWidget):
         if not self._has_loaded_once or self._active_chat_id is None:
             self.refresh_all()
             return
-        self._fetch_directory(silent=True)
+        self._fetch_directory(silent=True, preserve_out_of_scope=True)
         self._refresh_detail_only(self._active_chat_id)
         if self._latest_known_message_id:
             self._check_incremental_new_messages(self._active_chat_id)
@@ -604,11 +768,13 @@ class GroupsMonitorView(QWidget):
             return False
         if isinstance(scroll_val, int):
             self._pending_restore_scroll = scroll_val
-        if idx >= self._visible_batch_size:
-            self._visible_batch_size = idx + 1
+        if idx >= 0:
+            self._dir_page_index = idx // _DIRECTORY_PAGE_SIZE
             self._rebuild_directory_items(preserve_id=str(target_cid))
-        self._group_list.setCurrentRow(idx)
-        return True
+            local_row = idx - self._dir_page_index * _DIRECTORY_PAGE_SIZE
+            self._group_list.setCurrentRow(local_row)
+            return True
+        return False
 
     def clear_state(self) -> None:
         self._has_loaded_once = False
@@ -618,6 +784,16 @@ class GroupsMonitorView(QWidget):
         self._incr_seq += 1
         self._scroll_tracker.cancel()
         self._groups = []
+        self._dir_page_index = 0
+        self._selected_chat_ids.clear()
+        self.set_batch_mode(False)
+        self._project_scope = ProjectScope.all_items()
+        self._projects_snapshot = ProjectsSnapshot()
+        self._project_picker.set_state(
+            snapshot=self._projects_snapshot, scope=self._project_scope
+        )
+        self._external_notice_active = False
+        self._scope_notice_bar.clear_notice()
         self._active_chat_id = None
         self._active_detail = None
         self._messages = []
@@ -656,28 +832,34 @@ class GroupsMonitorView(QWidget):
         self._check_incremental_new_messages(self._active_chat_id)
 
     # ------------------------------------------------------------------
-    # Directory Loading & Batch Reveal (Single limit=200 Fetch, NO after_id)
+    # Directory Loading & Full Cursor Pagination (before_id -> next_before_id)
     # ------------------------------------------------------------------
 
-    def _fetch_directory(self, *, silent: bool) -> None:
+    def _fetch_directory(
+        self, *, silent: bool, preserve_out_of_scope: bool = False
+    ) -> None:
         self._list_seq += 1
         seq = self._list_seq
         kind_val = self._chat_kind_filter if self._can_observe_direct else "group"
         status_val = self._status_combo.currentData()
         keyword = self._search_edit.text().strip() or None
+        scope_kwargs = self._project_scope.to_api_kwargs()
 
-        def _work() -> dict[str, Any]:
-            return self._api.list_control_groups(
+        def _work() -> list[dict[str, Any]]:
+            return fetch_all_control_groups(
+                self._api,
                 chat_kind=kind_val,
                 status=status_val,
                 keyword=keyword,
-                limit=_DIRECTORY_FETCH_LIMIT,
+                **scope_kwargs,
             )
 
-        def _ok(res: dict[str, Any]) -> None:
+        def _ok(groups: list[dict[str, Any]]) -> None:
             if seq != self._list_seq:
                 return
-            self._apply_groups_list(res, silent=silent)
+            self._apply_groups_list(
+                groups, silent=silent, preserve_out_of_scope=preserve_out_of_scope
+            )
 
         def _err(exc: BaseException) -> None:
             if seq != self._list_seq:
@@ -689,13 +871,19 @@ class GroupsMonitorView(QWidget):
 
         self._dispatcher.submit(_work, on_success=_ok, on_error=_err)
 
-    def _apply_groups_list(self, res: dict[str, Any], *, silent: bool = False) -> None:
+    def _apply_groups_list(
+        self,
+        groups: list[dict[str, Any]],
+        *,
+        silent: bool = False,
+        preserve_out_of_scope: bool = False,
+    ) -> None:
         self._has_loaded_once = True
         if silent:
             previous = {
                 item["chat"]["id"]: item.get("message_count") for item in self._groups
             }
-            for item in res["groups"]:
+            for item in groups:
                 cid = item["chat"]["id"]
                 prior_count = previous.get(cid)
                 if (
@@ -704,50 +892,68 @@ class GroupsMonitorView(QWidget):
                     and item["message_count"] > prior_count
                 ):
                     self._unread_chats.add(cid)
-        self._groups = list(res.get("groups") or [])
-        if not silent:
-            self._visible_batch_size = max(
-                _DIRECTORY_BATCH_STEP, self._visible_batch_size
-            )
+        self._groups = list(groups)
+        default_kind = "all" if self._can_observe_direct else "group"
+        if (
+            self._batch_mode
+            and self._selected_chat_ids
+            and not self._search_edit.text().strip()
+            and self._status_combo.currentData() is None
+            and self._chat_kind_filter == default_kind
+        ):
+            valid_cids = {str(g["chat"]["id"]) for g in self._groups}
+            self._selected_chat_ids &= valid_cids
         prev_id = self._active_chat_id
+        prev_in_groups = bool(prev_id and self._find_group_index(prev_id) >= 0)
         restore_row = self._rebuild_directory_items(preserve_id=prev_id)
 
-        fetched_count = len(self._groups)
-        self._dir_count_lbl.setText(
-            f"{fetched_count}+"
-            if fetched_count >= _DIRECTORY_FETCH_LIMIT
-            else f"{fetched_count} 项"
-        )
-        self._ceiling_lbl.setVisible(fetched_count >= _DIRECTORY_FETCH_LIMIT)
+        self._dir_count_lbl.setText(f"{len(self._groups)} 项")
+        self._update_out_of_scope_notice()
+
+        if preserve_out_of_scope:
+            # Project switch / deletion: NEVER auto-select an unrelated chat or drop active reading position!
+            if prev_id is None and not self._groups:
+                self._handle_empty_directory()
+            return
 
         if silent:
-            if prev_id and restore_row < 0:
-                # Active chat disappeared (e.g. dissolved or filtered out)
-                if self._groups:
-                    self._group_list.setCurrentRow(0)
-                else:
-                    self._handle_empty_directory()
+            if prev_id and not prev_in_groups:
+                # Active chat may live outside current project/filter or have been deleted;
+                # NEVER hijack reading pane with page 2's row 0 — re-verify authority via detail!
+                self._refresh_detail_only(prev_id)
             elif prev_id is None and self._groups:
                 # Previously empty directory now has a newly created chat -> enter it cleanly!
                 self._group_list.setCurrentRow(0)
             return
 
-        if restore_row >= 0:
-            self._group_list.setCurrentRow(restore_row)
+        if prev_in_groups:
+            if restore_row >= 0 and not self._batch_mode:
+                self._group_list.setCurrentRow(restore_row)
             self._reload_active_group_latest()
-        elif self._groups:
+        elif self._groups and prev_id is None:
             self._group_list.setCurrentRow(0)
-        else:
+        elif self._groups and self._project_scope.kind == "all":
+            self._group_list.setCurrentRow(0)
+        elif not self._groups and prev_id is None:
             self._handle_empty_directory()
 
+    def _dir_total_pages(self) -> int:
+        if not self._groups:
+            return 1
+        return (len(self._groups) + _DIRECTORY_PAGE_SIZE - 1) // _DIRECTORY_PAGE_SIZE
+
+    def _current_dir_page_slice(self) -> list[dict[str, Any]]:
+        total_pages = self._dir_total_pages()
+        self._dir_page_index = max(0, min(self._dir_page_index, total_pages - 1))
+        start = self._dir_page_index * _DIRECTORY_PAGE_SIZE
+        end = min(len(self._groups), start + _DIRECTORY_PAGE_SIZE)
+        return self._groups[start:end]
+
     def _rebuild_directory_items(self, *, preserve_id: str | None) -> int:
-        shown = self._groups[: self._visible_batch_size]
+        total_pages = self._dir_total_pages()
+        self._dir_page_index = max(0, min(self._dir_page_index, total_pages - 1))
+        shown = self._current_dir_page_slice()
         restore_row = -1
-        if preserve_id:
-            full_idx = self._find_group_index(preserve_id)
-            if full_idx >= len(shown) and full_idx >= 0:
-                self._visible_batch_size = full_idx + 1
-                shown = self._groups[: self._visible_batch_size]
 
         self._group_list.blockSignals(True)
         self._group_list.clear()
@@ -756,23 +962,36 @@ class GroupsMonitorView(QWidget):
             self._group_list.addItem(item)
             if preserve_id and cid == preserve_id:
                 restore_row = idx
-        if restore_row >= 0:
+        if restore_row >= 0 and not self._batch_mode:
             self._group_list.setCurrentRow(restore_row)
         self._group_list.blockSignals(False)
 
-        remaining = len(self._groups) - len(shown)
-        if remaining > 0:
-            self._btn_more_groups.setText(
-                f"显示更多会话（已显示 {len(shown)} / 已取 {len(self._groups)}）"
-            )
-            self._btn_more_groups.setVisible(True)
+        total = len(self._groups)
+        if total == 0:
+            info = "0 项"
         else:
-            self._btn_more_groups.setVisible(False)
+            start = self._dir_page_index * _DIRECTORY_PAGE_SIZE + 1
+            end = min(total, start + len(shown) - 1)
+            info = (
+                f"{start}–{end} / {total}（{self._dir_page_index + 1}/{total_pages}）"
+            )
+        self._dir_pager.set_state(
+            info_text=info,
+            can_prev=self._dir_page_index > 0,
+            can_next=self._dir_page_index < total_pages - 1,
+        )
+        self._sync_batch_bar()
         return restore_row
 
-    def _reveal_more_groups(self) -> None:
-        self._visible_batch_size += _DIRECTORY_BATCH_STEP
-        self._rebuild_directory_items(preserve_id=self._active_chat_id)
+    def _dir_prev_page(self) -> None:
+        if self._dir_page_index > 0:
+            self._dir_page_index -= 1
+            self._rebuild_directory_items(preserve_id=self._active_chat_id)
+
+    def _dir_next_page(self) -> None:
+        if self._dir_page_index < self._dir_total_pages() - 1:
+            self._dir_page_index += 1
+            self._rebuild_directory_items(preserve_id=self._active_chat_id)
 
     def _find_group_index(self, chat_id: str) -> int:
         for idx, g in enumerate(self._groups):
@@ -780,6 +999,12 @@ class GroupsMonitorView(QWidget):
             if cid == chat_id:
                 return idx
         return -1
+
+    def _find_group_record(self, chat_id: str) -> dict[str, Any] | None:
+        for g in self._groups:
+            if str((g.get("chat") or {}).get("id") or "") == chat_id:
+                return g
+        return None
 
     def _format_group_list_item(self, g: dict[str, Any]) -> tuple[QListWidgetItem, str]:
         chat = g.get("chat") or {}
@@ -801,6 +1026,9 @@ class GroupsMonitorView(QWidget):
             preview = preview[:42] + "…"
         preview_line = f"\n{preview}" if preview else ""
 
+        proj_refs = parse_project_refs(g, context=f"协作目录记录 ({cid})")
+        proj_hint, proj_full_tip = format_project_hint(proj_refs, self._project_scope)
+        proj_tag = f" · {proj_hint}" if proj_hint else ""
         if is_direct and g.get("participants"):
             parts = list(g.get("participants") or [])
             raw_names: list[str] = []
@@ -834,17 +1062,24 @@ class GroupsMonitorView(QWidget):
             agents_line = " · ".join(agent_labels)
             line = (
                 f"{unread_dot}{kind_badge} {disp_title}{ts_suffix}\n"
-                f"{agents_line} · {msg_cnt} 消息{status_tag}{cool}{preview_line}"
+                f"{agents_line} · {msg_cnt} 消息{proj_tag}{status_tag}{cool}{preview_line}"
             )
         else:
             line = (
                 f"{unread_dot}{kind_badge} {title}{ts_suffix}\n"
-                f"{m_cnt} 成员 · {msg_cnt} 消息{inv_tag}{status_tag}{cool}{preview_line}"
+                f"{m_cnt} 成员 · {msg_cnt} 消息{inv_tag}{proj_tag}{status_tag}{cool}{preview_line}"
             )
 
         item = QListWidgetItem(line)
-        item.setToolTip(f"{title} ({cid})")
+        item.setToolTip(f"{title} ({cid})\n{proj_full_tip}")
         item.setData(Qt.ItemDataRole.UserRole, cid)
+        if self._batch_mode:
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(
+                Qt.CheckState.Checked
+                if cid in self._selected_chat_ids
+                else Qt.CheckState.Unchecked
+            )
         return item, cid
 
     def _handle_empty_directory(self) -> None:
@@ -889,46 +1124,50 @@ class GroupsMonitorView(QWidget):
     # ------------------------------------------------------------------
 
     def _on_group_selected(self, row: int) -> None:
-        if 0 <= row < len(self._groups):
-            cid = str((self._groups[row].get("chat") or {}).get("id") or "")
-            if cid:
-                changed = cid != self._active_chat_id
-                self._active_chat_id = cid
-                self._unread_chats.discard(cid)
-                if changed:
-                    # Immediately cancel in-flight callbacks & wipe old chat content/actions so slow switches never leak
-                    self._detail_seq += 1
-                    self._msg_seq += 1
-                    self._incr_seq += 1
-                    self._scroll_tracker.cancel()
-                    self._active_detail = None
-                    self._messages = []
-                    self._row_widgets.clear()
-                    self._clear_msg_layout()
-                    self._inspected_sessions = None
-                    self._drawer.clear_detail()
-                    self._cooldown_pill.setVisible(False)
-                    self._has_more_before = False
-                    self._has_more_after = False
-                    self._total_count = 0
-                    self._page_start_idx = 0
-                    self._page_end_idx = 0
-                    self._current_page_num = 1
-                    self._page_num_known = True
-                    self._is_latest_page = True
-                    self._latest_known_message_id = None
-                    self._pending_restore_scroll = None
-                    self._btn_drawer.setText("成员与详情")
-                    self._update_pager_ui()
-                self._active_keyword = ""
-                self._active_sender_name = ""
-                with QSignalBlocker(self._sender_filter_combo):
-                    self._sender_filter_combo.setCurrentIndex(0)
-                self._msg_keyword_edit.clear()
-                self._pending_new_count = 0
-                self._hide_continuity_pill()
-                self._reload_active_group_latest()
-                return
+        if self._batch_mode:
+            return
+        item = self._group_list.item(row) if row >= 0 else None
+        cid = str(item.data(Qt.ItemDataRole.UserRole) or "") if item else ""
+        if cid:
+            changed = cid != self._active_chat_id
+            self._active_chat_id = cid
+            self._unread_chats.discard(cid)
+            if changed:
+                # Immediately cancel in-flight callbacks & wipe old chat content/actions so slow switches never leak
+                self._detail_seq += 1
+                self._msg_seq += 1
+                self._incr_seq += 1
+                self._scroll_tracker.cancel()
+                self._active_detail = None
+                self._messages = []
+                self._row_widgets.clear()
+                self._clear_msg_layout()
+                self._inspected_sessions = None
+                self._drawer.clear_detail()
+                self._cooldown_pill.setVisible(False)
+                self._has_more_before = False
+                self._has_more_after = False
+                self._total_count = 0
+                self._page_start_idx = 0
+                self._page_end_idx = 0
+                self._current_page_num = 1
+                self._page_num_known = True
+                self._is_latest_page = True
+                self._latest_known_message_id = None
+                self._pending_restore_scroll = None
+                self._btn_drawer.setText("成员与详情")
+                self._update_pager_ui()
+                self._external_notice_active = False
+                self._scope_notice_bar.clear_notice()
+            self._active_keyword = ""
+            self._active_sender_name = ""
+            with QSignalBlocker(self._sender_filter_combo):
+                self._sender_filter_combo.setCurrentIndex(0)
+            self._msg_keyword_edit.clear()
+            self._pending_new_count = 0
+            self._hide_continuity_pill()
+            self._reload_active_group_latest()
+            return
         self._handle_empty_directory()
 
     def _reload_active_group_latest(self) -> None:
@@ -949,16 +1188,42 @@ class GroupsMonitorView(QWidget):
         seq = self._detail_seq
 
         def _work() -> dict[str, Any]:
-            return self._api.get_control_group_detail(chat_id=chat_id)
+            detail = self._api.get_control_group_detail(chat_id=chat_id)
+            if not isinstance(detail, dict):
+                raise RuntimeError(f"会话详情 ({chat_id}) 响应格式非法。")
+            detail["projects"] = parse_project_refs(
+                detail, context=f"会话详情 ({chat_id})"
+            )
+            return detail
 
         def _ok(detail: dict[str, Any]) -> None:
             if seq != self._detail_seq or chat_id != self._active_chat_id:
                 return
             self._active_detail = detail
             self._apply_detail_ui(detail)
+            self._update_out_of_scope_notice()
 
         def _err(exc: BaseException) -> None:
             if seq != self._detail_seq or chat_id != self._active_chat_id:
+                return
+            if isinstance(exc, ApiClientError) and exc.status_code in {403, 404}:
+                # Contract: out-of-scope or active chat failing re-authorization MUST be wiped immediately!
+                self._active_chat_id = None
+                self._active_detail = None
+                self._messages = []
+                self._row_widgets.clear()
+                self._inspected_sessions = None
+                self._drawer.clear_detail()
+                self._cooldown_pill.setVisible(False)
+                self._kind_pill.setVisible(False)
+                self._chat_title_lbl.setText("会话已不可见或无权查看")
+                self._chat_meta_lbl.setText(format_client_error(exc))
+                self._update_pager_ui()
+                self._render_empty_stage(
+                    "原会话已不可见或已删除",
+                    f"{format_client_error(exc)}\n旧内容已清空，请从左侧目录选择其他会话。",
+                    variant="error",
+                )
                 return
             self._chat_meta_lbl.setText(f"加载详情失败：{format_client_error(exc)}")
 
@@ -1811,7 +2076,9 @@ class GroupsMonitorView(QWidget):
         def _work() -> dict[str, str]:
             return {
                 row["session"]["id"]: "  /  ".join(compact_session_status(row))
-                for row in fetch_all_sessions(self._api, active_only=False)
+                for row in fetch_all_sessions(
+                    self._api, active_only=False, project_scope="all"
+                )
                 if row["session"]["id"] in ids
             }
 
@@ -1839,6 +2106,427 @@ class GroupsMonitorView(QWidget):
             return
         if self._search_bar.isVisible():
             self._close_search_bar()
+            return
+        if self._batch_mode:
+            self.set_batch_mode(False)
+
+    # ------------------------------------------------------------------
+    # Project Grouping: Batch Mode, Context Menu, Out-of-Scope Notice & Actions
+    # ------------------------------------------------------------------
+
+    def _toggle_batch_mode(self) -> None:
+        self.set_batch_mode(not self._batch_mode)
+
+    def set_batch_mode(self, enabled: bool) -> None:
+        if not self._can_manage_projects:
+            enabled = False
+        if self._batch_mode == enabled:
+            return
+        self._batch_mode = enabled
+        if not enabled:
+            self._selected_chat_ids.clear()
+        self._btn_batch_mode.setText("完成" if enabled else "整理")
+        self._btn_batch_mode.setProperty("variant", "subtle" if enabled else "ghost")
+        self._btn_batch_mode.style().unpolish(self._btn_batch_mode)
+        self._btn_batch_mode.style().polish(self._btn_batch_mode)
+        focus_safe_set_visible(
+            self._dir_batch_bar, enabled, fallback_focus=self._btn_batch_mode
+        )
+        self._rebuild_directory_items(preserve_id=self._active_chat_id)
+
+    def _on_group_item_changed(self, item: QListWidgetItem) -> None:
+        if not self._batch_mode:
+            return
+        self._batch_click.mark_item_changed()
+        cid = str(item.data(Qt.ItemDataRole.UserRole) or "")
+        if not cid:
+            return
+        if item.checkState() == Qt.CheckState.Checked:
+            self._selected_chat_ids.add(cid)
+        else:
+            self._selected_chat_ids.discard(cid)
+        self._sync_batch_bar()
+
+    def _on_group_item_clicked(self, item: QListWidgetItem) -> None:
+        if not self._batch_mode:
+            return
+        cid = str(item.data(Qt.ItemDataRole.UserRole) or "")
+        if not cid:
+            return
+        self._batch_click.toggle_on_click(
+            lambda: item.setCheckState(
+                Qt.CheckState.Unchecked
+                if cid in self._selected_chat_ids
+                else Qt.CheckState.Checked
+            )
+        )
+
+    def _select_current_dir_page(self) -> None:
+        if not self._batch_mode:
+            return
+        for g in self._current_dir_page_slice():
+            cid = str((g.get("chat") or {}).get("id") or "")
+            if cid:
+                self._selected_chat_ids.add(cid)
+        self._rebuild_directory_items(preserve_id=self._active_chat_id)
+
+    def _clear_batch_selection(self) -> None:
+        self._selected_chat_ids.clear()
+        self._rebuild_directory_items(preserve_id=self._active_chat_id)
+
+    def _sync_batch_bar(self) -> None:
+        page_ids = {
+            str((g.get("chat") or {}).get("id") or "")
+            for g in self._current_dir_page_slice()
+        }
+        in_page = len(self._selected_chat_ids & page_ids)
+        cur_proj = self._projects_snapshot.by_id(self._project_scope.project_id)
+        self._dir_batch_bar.update_state(
+            total_selected=len(self._selected_chat_ids),
+            in_page_selected=in_page,
+            in_single_project=(
+                self._project_scope.kind == "project" and cur_proj is not None
+            ),
+            project_name=cur_proj.name if cur_proj else "",
+        )
+
+    def _update_out_of_scope_notice(self) -> None:
+        if self._external_notice_active:
+            return
+        cid = self._active_chat_id
+        if not cid or self._project_scope.kind == "all":
+            self._scope_notice_bar.clear_notice()
+            return
+
+        # Determine membership using active_detail if loaded, else directory scan
+        in_scope = False
+        if self._active_detail is not None:
+            proj_ids = {
+                p["id"]
+                for p in parse_project_refs(self._active_detail, context="会话详情")
+            }
+            if self._project_scope.kind == "unassigned":
+                in_scope = len(proj_ids) == 0
+            elif self._project_scope.kind == "project":
+                in_scope = self._project_scope.project_id in proj_ids
+        else:
+            in_scope = self._find_group_index(cid) >= 0
+
+        if in_scope:
+            self._scope_notice_bar.clear_notice()
+            return
+
+        title = str(((self._active_detail or {}).get("chat") or {}).get("name") or cid)
+        cur_proj = self._projects_snapshot.by_id(self._project_scope.project_id)
+        scope_lbl = (
+            "未分组"
+            if self._project_scope.kind == "unassigned"
+            else (cur_proj.name if cur_proj else str(self._project_scope.project_id))
+        )
+        actions: list[tuple[str, Callable[[], None]]] = [
+            (
+                "切回「全部」",
+                lambda: self._emit_project_scope_change(ProjectScope.all_items()),
+            )
+        ]
+        if self._can_manage_projects and cur_proj is not None:
+            pid = cur_proj.id
+            actions.append(
+                (
+                    f"加入「{cur_proj.name}」",
+                    lambda target_pid=pid, target_cid=cid: (
+                        self._quick_add_chat_to_project(target_cid, target_pid)
+                    ),
+                )
+            )
+        self._scope_notice_bar.show_notice(
+            f"当前阅读的「{title}」不在「{scope_lbl}」范围内，阅读位置已保留。",
+            tone="warn",
+            actions=actions,
+        )
+
+    def _quick_add_chat_to_project(self, chat_id: str, project_id: str) -> None:
+        op_id = generate_operation_id("op_prj_asg")
+        self._dispatcher.submit(
+            lambda: self._api.assign_control_projects(
+                operation_id=op_id,
+                add_project_ids=[project_id],
+                chat_ids=[chat_id],
+            ),
+            on_success=lambda _r: self._notify_projects_mutated(None),
+            on_error=lambda e: QMessageBox.warning(
+                self, "加入项目失败", format_client_error(e)
+            ),
+        )
+
+    def _show_group_context_menu(self, pos: QPoint) -> None:
+        if not self._can_manage_projects:
+            return
+        item = self._group_list.itemAt(pos)
+        if item is None:
+            return
+        cid = str(item.data(Qt.ItemDataRole.UserRole) or "")
+        if not cid:
+            return
+        rec = self._find_group_record(cid)
+        is_active_group = bool(
+            rec and rec.get("chat_kind") != "direct" and rec.get("status") == "active"
+        )
+        menu = QMenu(self._group_list)
+
+        act_join = QAction(
+            "加入项目（可选群成员）…" if is_active_group else "加入项目…", menu
+        )
+        act_join.triggered.connect(
+            lambda _c=False, c=cid: self._open_join_dialog_for_chats([c])
+        )
+        menu.addAction(act_join)
+
+        act_manage = QAction("管理所属项目…", menu)
+        act_manage.triggered.connect(
+            lambda _c=False, c=cid: self._open_manage_projects_for_chat(c)
+        )
+        menu.addAction(act_manage)
+
+        cur_proj = self._projects_snapshot.by_id(self._project_scope.project_id)
+        if self._project_scope.kind == "project" and cur_proj is not None:
+            menu.addSeparator()
+            act_move = QAction(f"从「{cur_proj.name}」移至…", menu)
+            act_move.triggered.connect(
+                lambda _c=False, c=cid: self._open_move_dialog_for_chats([c])
+            )
+            menu.addAction(act_move)
+
+            act_rem = QAction(f"移出「{cur_proj.name}」", menu)
+            act_rem.triggered.connect(
+                lambda _c=False, c=cid: self._remove_chats_from_current_project([c])
+            )
+            menu.addAction(act_rem)
+
+        menu.exec(self._group_list.mapToGlobal(pos))
+
+    def _open_manage_projects_for_active(self) -> None:
+        if self._active_chat_id:
+            self._open_manage_projects_for_chat(self._active_chat_id)
+
+    def _open_join_active_group_with_members(self) -> None:
+        if self._active_chat_id:
+            self._open_join_dialog_for_chats([self._active_chat_id])
+
+    def _open_manage_projects_for_chat(self, chat_id: str) -> None:
+        if not self._can_manage_projects:
+            return
+        rec = (
+            self._active_detail
+            if self._active_detail
+            and str((self._active_detail.get("chat") or {}).get("id") or "") == chat_id
+            else self._find_group_record(chat_id)
+        )
+        if rec is None:
+            return
+        title = str((rec.get("chat") or {}).get("name") or chat_id)
+        initial_ids = {
+            p["id"] for p in parse_project_refs(rec, context=f"协作会话 ({chat_id})")
+        }
+        dlg = ManageMembershipsDialog(
+            api=self._api,
+            dispatcher=self._dispatcher,
+            snapshot=self._projects_snapshot,
+            target_kind="chat",
+            target_id=chat_id,
+            target_label=title,
+            initial_project_ids=initial_ids,
+            parent=self,
+        )
+        try:
+            dlg.exec()
+            if dlg.changed:
+                self._notify_projects_mutated(None)
+        finally:
+            dlg.deleteLater()
+
+    def _batch_join_selected(self) -> None:
+        ids = sorted(self._selected_chat_ids)
+        if not ids:
+            return
+        self._open_join_dialog_for_chats(ids)
+
+    def _batch_move_selected(self) -> None:
+        ids = sorted(self._selected_chat_ids)
+        if not ids:
+            return
+        self._open_move_dialog_for_chats(ids)
+
+    def _batch_remove_selected(self) -> None:
+        ids = sorted(self._selected_chat_ids)
+        if not ids:
+            return
+        self._remove_chats_from_current_project(ids)
+
+    def _open_join_dialog_for_chats(self, chat_ids: list[str]) -> None:
+        if not self._can_manage_projects or not chat_ids:
+            return
+        if len(chat_ids) == 1:
+            cid = chat_ids[0]
+            rec = (
+                self._active_detail
+                if self._active_detail
+                and str((self._active_detail.get("chat") or {}).get("id") or "") == cid
+                else self._find_group_record(cid)
+            )
+            title = str(((rec or {}).get("chat") or {}).get("name") or cid)
+            is_active_group = bool(
+                rec
+                and rec.get("chat_kind") != "direct"
+                and rec.get("status") == "active"
+            )
+            if is_active_group:
+                # Fetch authoritative detail first so member_id + joined_after_sequence & projects are strictly validated
+                def _fetch_validated_detail(target_cid: str) -> dict[str, Any]:
+                    detail = self._api.get_control_group_detail(chat_id=target_cid)
+                    if not isinstance(detail, dict):
+                        raise RuntimeError(f"会话详情 ({target_cid}) 响应格式非法。")
+                    detail["projects"] = parse_project_refs(
+                        detail, context=f"会话详情 ({target_cid})"
+                    )
+                    return detail
+
+                def _work() -> dict[str, Any]:
+                    return _fetch_validated_detail(cid)
+
+                def _ok(detail: dict[str, Any]) -> None:
+                    members = eligible_group_members_for_project(detail)
+                    self._exec_assign_chats_dialog(
+                        chat_ids=[cid],
+                        summary_text=f"将群聊「{title}」加入项目",
+                        eligible_members=members,
+                        on_refresh_members=lambda c=cid: (
+                            eligible_group_members_for_project(
+                                _fetch_validated_detail(c)
+                            )
+                        ),
+                    )
+
+                self._dispatcher.submit(
+                    _work,
+                    on_success=_ok,
+                    on_error=lambda e: QMessageBox.warning(
+                        self, "加载群成员失败", format_client_error(e)
+                    ),
+                )
+                return
+            self._exec_assign_chats_dialog(
+                chat_ids=[cid],
+                summary_text=f"将会话「{title}」加入项目",
+            )
+            return
+
+        self._exec_assign_chats_dialog(
+            chat_ids=chat_ids,
+            summary_text=f"批量将已选的 {len(chat_ids)} 个协作会话加入项目",
+        )
+
+    def _exec_assign_chats_dialog(
+        self,
+        *,
+        chat_ids: list[str],
+        summary_text: str,
+        eligible_members: list[dict[str, Any]] | None = None,
+        on_refresh_members: Callable[[], list[dict[str, Any]]] | None = None,
+    ) -> None:
+        dlg = AssignToProjectDialog(
+            api=self._api,
+            dispatcher=self._dispatcher,
+            snapshot=self._projects_snapshot,
+            mode="add",
+            chat_ids=chat_ids,
+            summary_text=summary_text,
+            eligible_group_members=eligible_members,
+            on_refresh_group_members=on_refresh_members,
+            parent=self,
+        )
+        try:
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                self._selected_chat_ids.clear()
+                self._sync_batch_bar()
+                switch_pid = dlg.target_project_id if dlg.switch_to_created else None
+                self._notify_projects_mutated(switch_pid)
+        finally:
+            dlg.deleteLater()
+
+    def _open_move_dialog_for_chats(self, chat_ids: list[str]) -> None:
+        if not self._can_manage_projects or not chat_ids:
+            return
+        cur_proj = self._projects_snapshot.by_id(self._project_scope.project_id)
+        if cur_proj is None:
+            return
+        summary = (
+            f"将已选的 {len(chat_ids)} 个协作会话从「{cur_proj.name}」移至其他项目"
+            if len(chat_ids) > 1
+            else f"将所选协作会话从「{cur_proj.name}」移至其他项目"
+        )
+        dlg = AssignToProjectDialog(
+            api=self._api,
+            dispatcher=self._dispatcher,
+            snapshot=self._projects_snapshot,
+            mode="move",
+            chat_ids=chat_ids,
+            source_project=cur_proj,
+            summary_text=summary,
+            parent=self,
+        )
+        try:
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                self._selected_chat_ids.clear()
+                self._sync_batch_bar()
+                self._notify_projects_mutated(None)
+        finally:
+            dlg.deleteLater()
+
+    def _remove_chats_from_current_project(self, chat_ids: list[str]) -> None:
+        if not self._can_manage_projects or not chat_ids:
+            return
+        cur_proj = self._projects_snapshot.by_id(self._project_scope.project_id)
+        if cur_proj is None:
+            return
+        only_this = 0
+        for cid in chat_ids:
+            rec = self._find_group_record(cid)
+            if rec is not None:
+                refs = parse_project_refs(rec, context=f"协作会话 ({cid})")
+                if len(refs) <= 1:
+                    only_this += 1
+        note = (
+            f"其中 {only_this} 个会话在移出后将无其他项目归属并回到「未分组」。"
+            if only_this > 0
+            else "所选会话仍保留在其他已加入的项目中。"
+        )
+        if (
+            QMessageBox.question(
+                self,
+                f"移出项目「{cur_proj.name}」",
+                f"确定将所选的 {len(chat_ids)} 个协作会话移出「{cur_proj.name}」吗？\n\n"
+                f"{note}\n此操作仅解除项目关联，不会删除会话或历史消息。",
+            )
+            != QMessageBox.StandardButton.Yes
+        ):
+            return
+        op_id = generate_operation_id("op_prj_rem")
+        self._dispatcher.submit(
+            lambda: self._api.assign_control_projects(
+                operation_id=op_id,
+                remove_project_ids=[cur_proj.id],
+                chat_ids=chat_ids,
+            ),
+            on_success=lambda _r: (
+                self._selected_chat_ids.clear(),
+                self._sync_batch_bar(),
+                self._notify_projects_mutated(None),
+            ),
+            on_error=lambda e: QMessageBox.warning(
+                self, "移出项目失败", format_client_error(e)
+            ),
+        )
 
     def _emergency_transfer_owner(self) -> None:
         cid = self._active_chat_id

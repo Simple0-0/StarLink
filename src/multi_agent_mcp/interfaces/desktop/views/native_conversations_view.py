@@ -14,15 +14,18 @@ from collections import Counter
 from collections.abc import Callable
 from typing import Any
 
-from PySide6.QtCore import QSignalBlocker, Qt, Signal
-from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtCore import QPoint, QSignalBlocker, Qt, Signal
+from PySide6.QtGui import QAction, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QComboBox,
+    QDialog,
     QFrame,
     QHBoxLayout,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMenu,
+    QMessageBox,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -33,6 +36,11 @@ from PySide6.QtWidgets import (
 from multi_agent_mcp.interfaces.desktop.api_client import (
     ApiClientError,
     DesktopApiClient,
+    generate_operation_id,
+)
+from multi_agent_mcp.interfaces.desktop.dialogs.project_dialogs import (
+    AssignToProjectDialog,
+    ManageMembershipsDialog,
 )
 from multi_agent_mcp.interfaces.desktop.sse_worker import (
     AsyncTaskDispatcher,
@@ -43,6 +51,19 @@ from multi_agent_mcp.interfaces.desktop.views.native_widgets import (
     NativeContextDrawer,
     NativeTurnWidget,
     build_native_window_entries,
+)
+from multi_agent_mcp.interfaces.desktop.views.project_scope_picker import (
+    BatchCheckClickCoordinator,
+    DirBatchBar,
+    DirectoryPagerBar,
+    ProjectScopeNoticeBar,
+    ProjectScopePicker,
+)
+from multi_agent_mcp.interfaces.desktop.views.project_state import (
+    ProjectScope,
+    ProjectsSnapshot,
+    format_project_hint,
+    parse_project_refs,
 )
 from multi_agent_mcp.interfaces.desktop.views.reader_primitives import (
     READING_MAX_WIDTH_PX,
@@ -60,6 +81,8 @@ from multi_agent_mcp.interfaces.desktop.views.session_presentation import (
     format_driver_kind,
     format_wakeup_mode,
 )
+
+_NATIVE_DIR_PAGE_SIZE = 50
 
 
 def _message_signature(msg: dict[str, Any]) -> tuple[Any, ...]:
@@ -114,12 +137,21 @@ class NativeConversationsView(QWidget):
         on_return_to_workbench: Callable[[], None] | None = None,
         on_open_session_manage: Callable[[str], None] | None = None,
         on_open_settings: Callable[[], None] | None = None,
+        on_project_scope_changed: Callable[[ProjectScope], None] | None = None,
+        on_create_project_requested: Callable[[], None] | None = None,
+        on_manage_projects_requested: Callable[[], None] | None = None,
+        on_projects_mutated: Callable[[str | None], None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._api = api
         self._dispatcher = dispatcher
         self._caps = capabilities
+        self._can_manage_projects = bool(capabilities.get("can_manage_projects"))
+        self._on_project_scope_changed = on_project_scope_changed
+        self._on_create_project_requested = on_create_project_requested
+        self._on_manage_projects_requested = on_manage_projects_requested
+        self._on_projects_mutated = on_projects_mutated
 
         if on_return is not None:
             self.return_requested.connect(on_return)
@@ -134,12 +166,19 @@ class NativeConversationsView(QWidget):
         self._urgent_total: int = 0
         self._urgent_tooltip: str = ""
 
-        # Directory state
+        # Directory & project scope state
         self._has_loaded_once: bool = False
         self._all_sessions: list[dict[str, Any]] = []
         self._filtered_sessions: list[dict[str, Any]] = []
         self._active_session_id: str | None = None
+        self._active_session_item: dict[str, Any] | None = None
         self._explicit_target_session_id: str | None = None
+        self._project_scope: ProjectScope = ProjectScope.all_items()
+        self._projects_snapshot: ProjectsSnapshot = ProjectsSnapshot()
+        self._dir_page_index: int = 0
+        self._batch_mode: bool = False
+        self._selected_session_ids: set[str] = set()
+        self._external_notice_active: bool = False
 
         # Loaded native transcript window state (client-paged inside explicit `limit` window)
         self._window_limit: int = 100
@@ -167,10 +206,16 @@ class NativeConversationsView(QWidget):
 
         self._dir_pane = self._build_directory_pane()
         self._reading_stage = self._build_reading_stage()
-        self._drawer = NativeContextDrawer(parent=self)
+        self._drawer = NativeContextDrawer(
+            can_manage_projects=self._can_manage_projects,
+            parent=self,
+        )
         self._drawer.close_requested.connect(lambda: self._shell.set_drawer_open(False))
         self._drawer.open_session_manage_requested.connect(
             self.open_session_manage_requested.emit
+        )
+        self._drawer.manage_projects_requested.connect(
+            self._open_manage_projects_for_session
         )
 
         self._shell = ResponsiveDrawerShell(
@@ -274,15 +319,38 @@ class NativeConversationsView(QWidget):
         trow.addStretch(1)
         self._dir_count_lbl = plain_label("", object_name="Muted")
         trow.addWidget(self._dir_count_lbl)
+        self._btn_batch_mode = QPushButton("整理", body)
+        self._btn_batch_mode.setProperty("variant", "ghost")
+        self._btn_batch_mode.setProperty("compact", "true")
+        self._btn_batch_mode.setToolTip("批量勾选协作者会话进行项目分组整理")
+        self._btn_batch_mode.clicked.connect(self._toggle_batch_mode)
+        trow.addWidget(self._btn_batch_mode)
+        self._btn_batch_mode.setVisible(self._can_manage_projects)
         bl.addLayout(trow)
 
-        self._search_edit = QLineEdit()
+        self._project_picker = ProjectScopePicker(
+            count_kind="session",
+            tone="native",
+            can_manage_projects=self._can_manage_projects,
+            parent=body,
+        )
+        self._project_picker.scope_changed.connect(self._emit_project_scope_change)
+        self._project_picker.create_project_requested.connect(self._emit_create_project)
+        self._project_picker.manage_projects_requested.connect(
+            self._emit_manage_projects
+        )
+        bl.addWidget(self._project_picker)
+        self._project_picker.setVisible(self._can_manage_projects)
+
+        self._search_edit = QLineEdit(body)
         self._search_edit.setPlaceholderText("按协作者名称、ID 或环境筛选...")
         self._search_edit.setClearButtonEnabled(True)
-        self._search_edit.textChanged.connect(lambda _t: self._apply_directory_filter())
+        self._search_edit.textChanged.connect(
+            lambda _t: self._on_local_filter_changed()
+        )
         bl.addWidget(self._search_edit)
 
-        self._driver_combo = QComboBox()
+        self._driver_combo = QComboBox(body)
         self._driver_combo.addItem("全部宿主驱动", "all")
         self._driver_combo.addItem("Claude Code", "claude_code")
         self._driver_combo.addItem("Antigravity CLI", "antigravity_cli")
@@ -290,18 +358,44 @@ class NativeConversationsView(QWidget):
         self._driver_combo.addItem("OpenCode", "opencode")
         self._driver_combo.addItem("非托管外部接入", "unmanaged")
         self._driver_combo.currentIndexChanged.connect(
-            lambda _i: self._apply_directory_filter()
+            lambda _i: self._on_local_filter_changed()
         )
         bl.addWidget(self._driver_combo)
 
-        self._session_list = QListWidget()
+        self._session_list = QListWidget(body)
         self._session_list.setWordWrap(True)
         self._session_list.setHorizontalScrollBarPolicy(
             Qt.ScrollBarPolicy.ScrollBarAlwaysOff
         )
         self._session_list.setTextElideMode(Qt.TextElideMode.ElideRight)
         self._session_list.currentRowChanged.connect(self._on_session_selected)
+        self._session_list.itemChanged.connect(self._on_session_item_changed)
+        self._session_list.itemClicked.connect(self._on_session_item_clicked)
+        self._batch_click = BatchCheckClickCoordinator(
+            self._session_list.viewport(), self
+        )
+        if self._can_manage_projects:
+            self._session_list.setContextMenuPolicy(
+                Qt.ContextMenuPolicy.CustomContextMenu
+            )
+            self._session_list.customContextMenuRequested.connect(
+                self._show_session_context_menu
+            )
         bl.addWidget(self._session_list, 1)
+
+        self._dir_batch_bar = DirBatchBar(tone="native", parent=body)
+        self._dir_batch_bar.select_page_clicked.connect(self._select_current_dir_page)
+        self._dir_batch_bar.clear_selection_clicked.connect(self._clear_batch_selection)
+        self._dir_batch_bar.join_clicked.connect(self._batch_join_selected)
+        self._dir_batch_bar.move_clicked.connect(self._batch_move_selected)
+        self._dir_batch_bar.remove_clicked.connect(self._batch_remove_selected)
+        self._dir_batch_bar.done_clicked.connect(lambda: self.set_batch_mode(False))
+        bl.addWidget(self._dir_batch_bar)
+
+        self._dir_pager = DirectoryPagerBar(body)
+        self._dir_pager.prev_clicked.connect(self._dir_prev_page)
+        self._dir_pager.next_clicked.connect(self._dir_next_page)
+        bl.addWidget(self._dir_pager)
 
         lay.addWidget(body, 1)
         return pane
@@ -437,6 +531,9 @@ class NativeConversationsView(QWidget):
         cl.addWidget(self._cap_summary_lbl, 1)
         lay.addWidget(cap_bar)
 
+        self._scope_notice_bar = ProjectScopeNoticeBar(stage)
+        lay.addWidget(self._scope_notice_bar)
+
         # Collapsible Search Bar
         self._search_bar = QFrame()
         self._search_bar.setObjectName("SearchBarStrip")
@@ -554,6 +651,83 @@ class NativeConversationsView(QWidget):
     def last_boundary_kind(self) -> str | None:
         return self._last_boundary_kind
 
+    @property
+    def project_picker(self) -> ProjectScopePicker:
+        return self._project_picker
+
+    @property
+    def project_scope(self) -> ProjectScope:
+        return self._project_scope
+
+    @property
+    def batch_mode(self) -> bool:
+        return self._batch_mode
+
+    @property
+    def selected_session_ids(self) -> set[str]:
+        return set(self._selected_session_ids)
+
+    def set_project_context(
+        self,
+        scope: ProjectScope,
+        snapshot: ProjectsSnapshot,
+        *,
+        refresh: bool = True,
+        notice: str | None = None,
+    ) -> None:
+        scope_changed = scope != self._project_scope
+        self._project_scope = scope
+        self._projects_snapshot = snapshot
+        self._project_picker.set_state(snapshot=snapshot, scope=scope)
+        if scope_changed:
+            self._dir_page_index = 0
+            self._selected_session_ids.clear()
+            self._sync_batch_bar()
+        if notice:
+            self._external_notice_active = True
+            self._scope_notice_bar.show_notice(notice, tone="info")
+        elif scope_changed:
+            self._external_notice_active = False
+            self._scope_notice_bar.clear_notice()
+
+        if refresh and (self._has_loaded_once or self.isVisible()):
+            # Contract: pure project refresh updates directory & drawer tags only — NEVER reads private history!
+            # Entering NativeSpace (`on_activated`), permission or binding changes still trigger full re-verification.
+            self.refresh_directory(
+                preserve_selection=self._active_session_id,
+                preserve_out_of_scope=True,
+            )
+        else:
+            self._render_directory_page(preserve_id=self._active_session_id)
+            self._update_out_of_scope_notice()
+
+    def _emit_project_scope_change(self, scope: ProjectScope) -> None:
+        if self._on_project_scope_changed is not None:
+            self._on_project_scope_changed(scope)
+        else:
+            self.set_project_context(scope, self._projects_snapshot, refresh=True)
+
+    def _emit_create_project(self) -> None:
+        if self._on_create_project_requested is not None:
+            self._on_create_project_requested()
+
+    def _emit_manage_projects(self) -> None:
+        if self._on_manage_projects_requested is not None:
+            self._on_manage_projects_requested()
+
+    def _notify_projects_mutated(self, switch_to_project_id: str | None = None) -> None:
+        if self._on_projects_mutated is not None:
+            self._on_projects_mutated(switch_to_project_id)
+        else:
+            self.refresh_directory(
+                preserve_selection=self._active_session_id,
+                preserve_out_of_scope=True,
+            )
+
+    def _on_local_filter_changed(self) -> None:
+        self._dir_page_index = 0
+        self._apply_directory_filter()
+
     def set_return_origin(self, origin: ReturnOrigin) -> None:
         self._return_origin = origin
         self._sync_return_buttons()
@@ -582,7 +756,10 @@ class NativeConversationsView(QWidget):
             self._scroll.hide()
             self._pager.hide()
             self._cap_summary_lbl.setText("正在重新核验原生对话的查看权限…")
-        self.refresh_directory(preserve_selection=self._active_session_id)
+        self.refresh_directory(
+            preserve_selection=self._active_session_id,
+            preserve_out_of_scope=True,
+        )
         if self._window_entries or self._last_boundary_kind in {
             "privacy_protected",
             "forbidden",
@@ -597,7 +774,10 @@ class NativeConversationsView(QWidget):
         *,
         return_origin: ReturnOrigin | None = None,
     ) -> None:
-        """Deep-link into a specific session, immediately clearing any prior session's private content."""
+        """Deep-link into a specific session, immediately clearing any prior session's private content.
+
+        Contract: cross-project deep-link MUST NOT change ActiveProjectScope!
+        """
         if return_origin is not None:
             self.set_return_origin(return_origin)
 
@@ -605,7 +785,10 @@ class NativeConversationsView(QWidget):
         self._load_seq += 1
         self._clear_active_transcript_ui()
         self._active_session_id = None
+        self._active_session_item = None
         self._explicit_target_session_id = session_id
+        self._external_notice_active = False
+        self._scope_notice_bar.clear_notice()
         self._session_title_lbl.setText(f"正在定位协作者 ({session_id})…")
         self._driver_pill.setVisible(False)
         self._drawer.clear_session()
@@ -620,7 +803,11 @@ class NativeConversationsView(QWidget):
             self._search_edit.clear()
             self._driver_combo.setCurrentIndex(0)
 
-        self.refresh_directory(preserve_selection=session_id, explicit_target=True)
+        self.refresh_directory(
+            preserve_selection=session_id,
+            explicit_target=True,
+            preserve_out_of_scope=True,
+        )
 
     def clear_state(self) -> None:
         """Wipe all cached transcripts, selection, and in-flight sequence tokens on identity/connection change."""
@@ -629,10 +816,22 @@ class NativeConversationsView(QWidget):
         self._load_seq += 1
         self._all_sessions = []
         self._filtered_sessions = []
+        self._dir_page_index = 0
+        self._selected_session_ids.clear()
+        self.set_batch_mode(False)
+        self._project_scope = ProjectScope.all_items()
+        self._projects_snapshot = ProjectsSnapshot()
+        self._project_picker.set_state(
+            snapshot=self._projects_snapshot, scope=self._project_scope
+        )
+        self._external_notice_active = False
+        self._scope_notice_bar.clear_notice()
         self._active_session_id = None
+        self._active_session_item = None
         self._explicit_target_session_id = None
         self._clear_active_transcript_ui()
         self._session_list.clear()
+        self._dir_pager.set_state(info_text="0 项", can_prev=False, can_next=False)
         self._drawer.clear_session()
         self._driver_pill.setVisible(False)
         self._session_title_lbl.setText("请选择左侧协作者")
@@ -660,19 +859,56 @@ class NativeConversationsView(QWidget):
         *,
         preserve_selection: str | None = None,
         explicit_target: bool = False,
+        preserve_out_of_scope: bool = False,
     ) -> None:
         self._list_seq += 1
         seq = self._list_seq
         target_sid = preserve_selection or self._active_session_id
         if explicit_target and preserve_selection:
             self._explicit_target_session_id = preserve_selection
+        scope = self._project_scope
+        scope_kwargs = scope.to_api_kwargs()
+        need_out_of_scope_lookup = bool(
+            target_sid
+            and scope.kind != "all"
+            and (explicit_target or preserve_out_of_scope)
+        )
 
-        def _work() -> list[dict[str, Any]]:
-            return fetch_all_sessions(self._api, active_only=False, page_limit=100)
+        def _work() -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+            scoped = fetch_all_sessions(
+                self._api,
+                active_only=False,
+                page_limit=200,
+                **scope_kwargs,
+            )
+            fallback_item: dict[str, Any] | None = None
+            if need_out_of_scope_lookup and target_sid:
+                in_scoped = any(
+                    str((s.get("session") or {}).get("id") or "") == target_sid
+                    for s in scoped
+                )
+                if not in_scoped:
+                    all_list = fetch_all_sessions(
+                        self._api,
+                        active_only=False,
+                        project_scope="all",
+                        page_limit=200,
+                    )
+                    fallback_item = next(
+                        (
+                            s
+                            for s in all_list
+                            if str((s.get("session") or {}).get("id") or "")
+                            == target_sid
+                        ),
+                        None,
+                    )
+            return scoped, fallback_item
 
-        def _ok(sessions: list[dict[str, Any]]) -> None:
+        def _ok(pair: tuple[list[dict[str, Any]], dict[str, Any] | None]) -> None:
             if seq != self._list_seq:
                 return
+            sessions, fallback_item = pair
             self._has_loaded_once = True
             # A newer user selection supersedes the one captured by the directory request.
             selected = (
@@ -682,7 +918,13 @@ class NativeConversationsView(QWidget):
             )
             previous = self._find_session_item(selected)
             self._all_sessions = sessions
-            current = self._find_session_item(selected)
+            if self._batch_mode and self._selected_session_ids:
+                valid_ids = {
+                    str((s.get("session") or {}).get("id") or "")
+                    for s in self._all_sessions
+                }
+                self._selected_session_ids &= valid_ids
+            current = self._find_session_item(selected) or fallback_item
             if (
                 previous
                 and current
@@ -703,6 +945,8 @@ class NativeConversationsView(QWidget):
             self._apply_directory_filter(
                 select_id=selected,
                 explicit_target=bool(self._explicit_target_session_id),
+                out_of_scope_item=fallback_item,
+                preserve_out_of_scope=preserve_out_of_scope,
             )
 
         def _err(exc: BaseException) -> None:
@@ -726,22 +970,126 @@ class NativeConversationsView(QWidget):
         self._dispatcher.submit(_work, on_success=_ok, on_error=_err)
 
     # ------------------------------------------------------------------
-    # Directory Rendering (Strictly Privacy-Neutral)
+    # Directory Rendering (Strictly Privacy-Neutral + Pagination + Batch Mode)
     # ------------------------------------------------------------------
+
+    def _dir_total_pages(self) -> int:
+        if not self._filtered_sessions:
+            return 1
+        return (
+            len(self._filtered_sessions) + _NATIVE_DIR_PAGE_SIZE - 1
+        ) // _NATIVE_DIR_PAGE_SIZE
+
+    def _current_dir_page_slice(self) -> list[dict[str, Any]]:
+        total_pages = self._dir_total_pages()
+        self._dir_page_index = max(0, min(self._dir_page_index, total_pages - 1))
+        start = self._dir_page_index * _NATIVE_DIR_PAGE_SIZE
+        end = min(len(self._filtered_sessions), start + _NATIVE_DIR_PAGE_SIZE)
+        return self._filtered_sessions[start:end]
+
+    def _render_directory_page(self, *, preserve_id: str | None) -> int:
+        name_counts: Counter[str] = Counter(
+            str((s.get("session") or {}).get("name") or "") for s in self._all_sessions
+        )
+        shown = self._current_dir_page_slice()
+        restore_row = -1
+
+        # Only show known /sessions facts — NEVER reveal direct-chat privacy participation!
+        self._session_list.blockSignals(True)
+        self._session_list.clear()
+        for idx, s in enumerate(shown):
+            sref = s.get("session") or {}
+            aref = s.get("agent") or {}
+            sid = str(sref.get("id") or "")
+            sname = str(sref.get("name") or sid)
+            aname = str(aref.get("name") or s.get("agent_id") or "-")
+            drv_lbl = format_driver_kind(s.get("driver_kind"))
+            wmode = str(s.get("wakeup_mode") or "")
+            ext_id = s.get("external_session_id")
+
+            disp_name = (
+                f"{sname} ({sid[-6:]})" if name_counts[sname] > 1 and sid else sname
+            )
+            proj_refs = parse_project_refs(s, context=f"原生目录记录 ({sid})")
+            proj_hint, proj_full_tip = format_project_hint(
+                proj_refs, self._project_scope
+            )
+            sub_parts = [aname]
+            if drv_lbl and drv_lbl != aname:
+                sub_parts.append(drv_lbl)
+            if proj_hint:
+                sub_parts.append(proj_hint)
+            if wmode != "sdk_driver":
+                sub_parts.append("不支持直读")
+            elif not ext_id:
+                sub_parts.append("未绑定")
+            if s.get("status") == "closed":
+                sub_parts.append("已关闭")
+
+            receive, connection, execution = compact_session_status(s)
+            item = QListWidgetItem(
+                f"{disp_name}  ·  {execution}\n{' · '.join(sub_parts)}\n{receive} / {connection}"
+            )
+            item.setData(Qt.ItemDataRole.UserRole, sid)
+            item.setToolTip(
+                f"{sname} ({sid})\n执行环境：{aname}"
+                + (f" ({drv_lbl})" if drv_lbl else "")
+                + f"\n{proj_full_tip}"
+            )
+            if self._batch_mode:
+                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                item.setCheckState(
+                    Qt.CheckState.Checked
+                    if sid in self._selected_session_ids
+                    else Qt.CheckState.Unchecked
+                )
+            self._session_list.addItem(item)
+            if preserve_id and sid == preserve_id:
+                restore_row = idx
+        if restore_row >= 0 and not self._batch_mode:
+            self._session_list.setCurrentRow(restore_row)
+        self._session_list.blockSignals(False)
+
+        total = len(self._filtered_sessions)
+        total_pages = self._dir_total_pages()
+        if total == 0:
+            info = "0 项"
+        else:
+            start = self._dir_page_index * _NATIVE_DIR_PAGE_SIZE + 1
+            end = min(total, start + len(shown) - 1)
+            info = (
+                f"{start}–{end} / {total}（{self._dir_page_index + 1}/{total_pages}）"
+            )
+        self._dir_pager.set_state(
+            info_text=info,
+            can_prev=self._dir_page_index > 0,
+            can_next=self._dir_page_index < total_pages - 1,
+        )
+        self._sync_batch_bar()
+        return restore_row
+
+    def _dir_prev_page(self) -> None:
+        if self._dir_page_index > 0:
+            self._dir_page_index -= 1
+            self._render_directory_page(preserve_id=self._active_session_id)
+
+    def _dir_next_page(self) -> None:
+        if self._dir_page_index < self._dir_total_pages() - 1:
+            self._dir_page_index += 1
+            self._render_directory_page(preserve_id=self._active_session_id)
 
     def _apply_directory_filter(
         self,
         *,
         select_id: str | None = None,
         explicit_target: bool = False,
+        out_of_scope_item: dict[str, Any] | None = None,
+        preserve_out_of_scope: bool = False,
     ) -> None:
         kw = self._search_edit.text().strip().casefold()
         drv = str(self._driver_combo.currentData() or "all")
         keep_id = select_id or self._active_session_id
 
-        name_counts: Counter[str] = Counter(
-            str((s.get("session") or {}).get("name") or "") for s in self._all_sessions
-        )
         filtered: list[dict[str, Any]] = []
         for s in self._all_sessions:
             sref = s.get("session") or {}
@@ -771,65 +1119,61 @@ class NativeConversationsView(QWidget):
         self._filtered_sessions = filtered
         self._dir_count_lbl.setText(f"{len(filtered)} 个")
 
-        # Only show known /sessions facts — NEVER reveal direct-chat privacy participation!
-        self._session_list.blockSignals(True)
-        self._session_list.clear()
-        restore_row = -1
-        for idx, s in enumerate(filtered):
-            sref = s.get("session") or {}
-            aref = s.get("agent") or {}
-            sid = str(sref.get("id") or "")
-            sname = str(sref.get("name") or sid)
-            aname = str(aref.get("name") or s.get("agent_id") or "-")
-            drv_lbl = format_driver_kind(s.get("driver_kind"))
-            wmode = str(s.get("wakeup_mode") or "")
-            ext_id = s.get("external_session_id")
+        full_idx = -1
+        if keep_id:
+            for idx, s in enumerate(filtered):
+                if str((s.get("session") or {}).get("id") or "") == keep_id:
+                    full_idx = idx
+                    break
+        # Only jump directory page to `keep_id` on explicit deep-link or newly selected session;
+        # NEVER yank the user back to page 1 when they are browsing page 2/3 during a silent refresh!
+        if full_idx >= 0 and (explicit_target or keep_id != self._active_session_id):
+            self._dir_page_index = full_idx // _NATIVE_DIR_PAGE_SIZE
 
-            disp_name = (
-                f"{sname} ({sid[-6:]})" if name_counts[sname] > 1 and sid else sname
-            )
-            sub_parts = [aname]
-            if drv_lbl and drv_lbl != aname:
-                sub_parts.append(drv_lbl)
-            if wmode != "sdk_driver":
-                sub_parts.append("不支持直读")
-            elif not ext_id:
-                sub_parts.append("未绑定")
-            if s.get("status") == "closed":
-                sub_parts.append("已关闭")
+        self._render_directory_page(preserve_id=keep_id)
 
-            receive, connection, execution = compact_session_status(s)
-            item = QListWidgetItem(
-                f"{disp_name}  ·  {execution}\n{' · '.join(sub_parts)}\n{receive} / {connection}"
-            )
-            item.setData(Qt.ItemDataRole.UserRole, sid)
-            item.setToolTip(
-                f"{sname} ({sid})\n执行环境：{aname}"
-                + (f" ({drv_lbl})" if drv_lbl else "")
-            )
-            self._session_list.addItem(item)
-            if keep_id and sid == keep_id:
-                restore_row = idx
-        if restore_row >= 0:
-            self._session_list.setCurrentRow(restore_row)
-        self._session_list.blockSignals(False)
-
-        if restore_row >= 0:
+        if full_idx >= 0:
             self._explicit_target_session_id = None
             prev_active = self._active_session_id
+            item = filtered[full_idx]
+            self._active_session_item = item
             if prev_active != keep_id or (
                 not self._loaded_messages
                 and self._last_boundary_kind in {None, "idle", "loading"}
             ):
-                self._on_session_selected(restore_row)
+                self._activate_session_item(item)
             else:
                 # Session unchanged & already loaded: update drawer metadata only without resetting page/scroll
-                item = filtered[restore_row]
                 self._drawer.update_session(item)
                 title = item["session"]["name"]
                 self._session_title_lbl.setText(title)
                 self._session_title_lbl.setToolTip(f"{title} ({keep_id})")
+            self._update_out_of_scope_notice()
             return
+
+        # Cross-project deep-link OR active session lives outside current project scope:
+        # Keep ActiveProjectScope unchanged, keep/load target session with full authorization re-check,
+        # and show non-blocking out-of-scope notice bar!
+        if out_of_scope_item is not None and keep_id:
+            out_sid = str((out_of_scope_item.get("session") or {}).get("id") or "")
+            if out_sid == keep_id:
+                self._explicit_target_session_id = None
+                prev_active = self._active_session_id
+                self._active_session_item = out_of_scope_item
+                if prev_active != keep_id or (
+                    not self._loaded_messages
+                    and self._last_boundary_kind in {None, "idle", "loading"}
+                ):
+                    self._activate_session_item(out_of_scope_item)
+                else:
+                    self._drawer.update_session(out_of_scope_item)
+                    title = str(
+                        (out_of_scope_item.get("session") or {}).get("name") or out_sid
+                    )
+                    self._session_title_lbl.setText(title)
+                    self._session_title_lbl.setToolTip(f"{title} ({out_sid})")
+                self._update_out_of_scope_notice()
+                return
 
         # If an explicit deep-link target or previously active session disappeared, NEVER open another person's private history!
         missing_id = (
@@ -844,9 +1188,11 @@ class NativeConversationsView(QWidget):
             self._explicit_target_session_id = None
             self._load_seq += 1
             self._active_session_id = None
+            self._active_session_item = None
             self._clear_active_transcript_ui()
             self._drawer.clear_session()
             self._driver_pill.setVisible(False)
+            self._scope_notice_bar.clear_notice()
             self._session_title_lbl.setText("未找到目标协作者")
             self._cap_summary_lbl.setText(
                 f"目标会话 ({missing_id}) 不存在或已删除；已清空旧记录且不会自动打开其他协作者的私有对话。"
@@ -860,7 +1206,12 @@ class NativeConversationsView(QWidget):
             )
             return
 
-        if filtered and self._active_session_id is None and not explicit_target:
+        if (
+            filtered
+            and self._active_session_id is None
+            and not explicit_target
+            and not preserve_out_of_scope
+        ):
             self._session_list.setCurrentRow(0)
 
     def _find_session_item(self, session_id: str | None) -> dict[str, Any] | None:
@@ -869,6 +1220,12 @@ class NativeConversationsView(QWidget):
         for s in self._all_sessions:
             if str((s.get("session") or {}).get("id") or "") == session_id:
                 return s
+        if (
+            self._active_session_item is not None
+            and str((self._active_session_item.get("session") or {}).get("id") or "")
+            == session_id
+        ):
+            return self._active_session_item
         return None
 
     # ------------------------------------------------------------------
@@ -876,9 +1233,17 @@ class NativeConversationsView(QWidget):
     # ------------------------------------------------------------------
 
     def _on_session_selected(self, row: int) -> None:
-        if not (0 <= row < len(self._filtered_sessions)):
+        if self._batch_mode:
             return
-        session_item = self._filtered_sessions[row]
+        list_item = self._session_list.item(row) if row >= 0 else None
+        sid = str(list_item.data(Qt.ItemDataRole.UserRole) or "") if list_item else ""
+        session_item = self._find_session_item(sid)
+        if session_item is None:
+            return
+        self._external_notice_active = False
+        self._activate_session_item(session_item)
+
+    def _activate_session_item(self, session_item: dict[str, Any]) -> None:
         sref = session_item.get("session") or {}
         sid = str(sref.get("id") or "")
         sname = str(sref.get("name") or sid)
@@ -889,6 +1254,7 @@ class NativeConversationsView(QWidget):
 
         self._explicit_target_session_id = None
         self._active_session_id = sid
+        self._active_session_item = session_item
         self._clear_active_transcript_ui()
         self._drawer.update_session(session_item)
 
@@ -896,6 +1262,7 @@ class NativeConversationsView(QWidget):
         self._session_title_lbl.setToolTip(f"{sname} ({sid})")
         self._driver_pill.setText(drv_lbl or wakeup_lbl)
         self._driver_pill.setVisible(True)
+        self._update_out_of_scope_notice()
 
         # Boundary 1: Non-managed (`pull_only` / `http_push`)
         if wmode != "sdk_driver":
@@ -1385,3 +1752,335 @@ class NativeConversationsView(QWidget):
             return
         if self._search_bar.isVisible():
             self._close_search_bar()
+            return
+        if self._batch_mode:
+            self.set_batch_mode(False)
+
+    # ------------------------------------------------------------------
+    # Project Grouping: Batch Mode, Context Menu, Out-of-Scope Notice & Dialogs
+    # ------------------------------------------------------------------
+
+    def _toggle_batch_mode(self) -> None:
+        self.set_batch_mode(not self._batch_mode)
+
+    def set_batch_mode(self, enabled: bool) -> None:
+        if not self._can_manage_projects:
+            enabled = False
+        if self._batch_mode == enabled:
+            return
+        self._batch_mode = enabled
+        if not enabled:
+            self._selected_session_ids.clear()
+        self._btn_batch_mode.setText("完成" if enabled else "整理")
+        self._btn_batch_mode.setProperty(
+            "variant", "native_subtle" if enabled else "ghost"
+        )
+        self._btn_batch_mode.style().unpolish(self._btn_batch_mode)
+        self._btn_batch_mode.style().polish(self._btn_batch_mode)
+        focus_safe_set_visible(
+            self._dir_batch_bar, enabled, fallback_focus=self._btn_batch_mode
+        )
+        self._render_directory_page(preserve_id=self._active_session_id)
+
+    def _on_session_item_changed(self, item: QListWidgetItem) -> None:
+        if not self._batch_mode:
+            return
+        self._batch_click.mark_item_changed()
+        sid = str(item.data(Qt.ItemDataRole.UserRole) or "")
+        if not sid:
+            return
+        if item.checkState() == Qt.CheckState.Checked:
+            self._selected_session_ids.add(sid)
+        else:
+            self._selected_session_ids.discard(sid)
+        self._sync_batch_bar()
+
+    def _on_session_item_clicked(self, item: QListWidgetItem) -> None:
+        if not self._batch_mode:
+            return
+        sid = str(item.data(Qt.ItemDataRole.UserRole) or "")
+        if not sid:
+            return
+        self._batch_click.toggle_on_click(
+            lambda: item.setCheckState(
+                Qt.CheckState.Unchecked
+                if sid in self._selected_session_ids
+                else Qt.CheckState.Checked
+            )
+        )
+
+    def _select_current_dir_page(self) -> None:
+        if not self._batch_mode:
+            return
+        for s in self._current_dir_page_slice():
+            sid = str((s.get("session") or {}).get("id") or "")
+            if sid:
+                self._selected_session_ids.add(sid)
+        self._render_directory_page(preserve_id=self._active_session_id)
+
+    def _clear_batch_selection(self) -> None:
+        self._selected_session_ids.clear()
+        self._render_directory_page(preserve_id=self._active_session_id)
+
+    def _sync_batch_bar(self) -> None:
+        page_ids = {
+            str((s.get("session") or {}).get("id") or "")
+            for s in self._current_dir_page_slice()
+        }
+        in_page = len(self._selected_session_ids & page_ids)
+        cur_proj = self._projects_snapshot.by_id(self._project_scope.project_id)
+        self._dir_batch_bar.update_state(
+            total_selected=len(self._selected_session_ids),
+            in_page_selected=in_page,
+            in_single_project=(
+                self._project_scope.kind == "project" and cur_proj is not None
+            ),
+            project_name=cur_proj.name if cur_proj else "",
+        )
+
+    def _update_out_of_scope_notice(self) -> None:
+        if self._external_notice_active:
+            return
+        sid = self._active_session_id
+        item = self._active_session_item
+        if not sid or item is None or self._project_scope.kind == "all":
+            self._scope_notice_bar.clear_notice()
+            return
+
+        proj_ids = {
+            p["id"] for p in parse_project_refs(item, context=f"原生会话 ({sid})")
+        }
+        if self._project_scope.kind == "unassigned":
+            in_scope = len(proj_ids) == 0
+        else:
+            in_scope = self._project_scope.project_id in proj_ids
+        if in_scope:
+            self._scope_notice_bar.clear_notice()
+            return
+
+        sname = str((item.get("session") or {}).get("name") or sid)
+        cur_proj = self._projects_snapshot.by_id(self._project_scope.project_id)
+        scope_lbl = (
+            "未分组"
+            if self._project_scope.kind == "unassigned"
+            else (cur_proj.name if cur_proj else str(self._project_scope.project_id))
+        )
+        actions: list[tuple[str, Callable[[], None]]] = [
+            (
+                "切至「全部」",
+                lambda: self._emit_project_scope_change(ProjectScope.all_items()),
+            )
+        ]
+        if self._can_manage_projects and cur_proj is not None:
+            pid = cur_proj.id
+            actions.append(
+                (
+                    f"加入「{cur_proj.name}」",
+                    lambda target_pid=pid, target_sid=sid: (
+                        self._quick_add_session_to_project(target_sid, target_pid)
+                    ),
+                )
+            )
+        self._scope_notice_bar.show_notice(
+            f"当前查看的「{sname}」不在「{scope_lbl}」范围内（当前项目作用域未改变）。",
+            tone="warn",
+            actions=actions,
+        )
+
+    def _quick_add_session_to_project(self, session_id: str, project_id: str) -> None:
+        op_id = generate_operation_id("op_prj_asg")
+        self._dispatcher.submit(
+            lambda: self._api.assign_control_projects(
+                operation_id=op_id,
+                add_project_ids=[project_id],
+                session_ids=[session_id],
+            ),
+            on_success=lambda _r: self._notify_projects_mutated(None),
+            on_error=lambda e: QMessageBox.warning(
+                self, "加入项目失败", format_client_error(e)
+            ),
+        )
+
+    def _show_session_context_menu(self, pos: QPoint) -> None:
+        if not self._can_manage_projects:
+            return
+        item = self._session_list.itemAt(pos)
+        if item is None:
+            return
+        sid = str(item.data(Qt.ItemDataRole.UserRole) or "")
+        if not sid:
+            return
+        menu = QMenu(self._session_list)
+        act_join = QAction("加入项目…", menu)
+        act_join.triggered.connect(
+            lambda _c=False, s_id=sid: self._open_join_dialog_for_sessions([s_id])
+        )
+        menu.addAction(act_join)
+
+        act_manage = QAction("管理所属项目…", menu)
+        act_manage.triggered.connect(
+            lambda _c=False, s_id=sid: self._open_manage_projects_for_session(s_id)
+        )
+        menu.addAction(act_manage)
+
+        cur_proj = self._projects_snapshot.by_id(self._project_scope.project_id)
+        if self._project_scope.kind == "project" and cur_proj is not None:
+            menu.addSeparator()
+            act_move = QAction(f"从「{cur_proj.name}」移至…", menu)
+            act_move.triggered.connect(
+                lambda _c=False, s_id=sid: self._open_move_dialog_for_sessions([s_id])
+            )
+            menu.addAction(act_move)
+
+            act_rem = QAction(f"移出「{cur_proj.name}」", menu)
+            act_rem.triggered.connect(
+                lambda _c=False, s_id=sid: self._remove_sessions_from_current_project(
+                    [s_id]
+                )
+            )
+            menu.addAction(act_rem)
+
+        menu.exec(self._session_list.mapToGlobal(pos))
+
+    def _open_manage_projects_for_session(self, session_id: str) -> None:
+        if not self._can_manage_projects:
+            return
+        rec = self._find_session_item(session_id)
+        if rec is None:
+            return
+        title = str((rec.get("session") or {}).get("name") or session_id)
+        initial_ids = {
+            p["id"] for p in parse_project_refs(rec, context=f"原生会话 ({session_id})")
+        }
+        dlg = ManageMembershipsDialog(
+            api=self._api,
+            dispatcher=self._dispatcher,
+            snapshot=self._projects_snapshot,
+            target_kind="session",
+            target_id=session_id,
+            target_label=title,
+            initial_project_ids=initial_ids,
+            parent=self,
+        )
+        try:
+            dlg.exec()
+            if dlg.changed:
+                self._notify_projects_mutated(None)
+        finally:
+            dlg.deleteLater()
+
+    def _batch_join_selected(self) -> None:
+        ids = sorted(self._selected_session_ids)
+        if ids:
+            self._open_join_dialog_for_sessions(ids)
+
+    def _batch_move_selected(self) -> None:
+        ids = sorted(self._selected_session_ids)
+        if ids:
+            self._open_move_dialog_for_sessions(ids)
+
+    def _batch_remove_selected(self) -> None:
+        ids = sorted(self._selected_session_ids)
+        if ids:
+            self._remove_sessions_from_current_project(ids)
+
+    def _open_join_dialog_for_sessions(self, session_ids: list[str]) -> None:
+        if not self._can_manage_projects or not session_ids:
+            return
+        summary = (
+            f"批量将已选的 {len(session_ids)} 个协作者会话加入项目"
+            if len(session_ids) > 1
+            else f"将协作者会话 ({session_ids[0]}) 加入项目"
+        )
+        dlg = AssignToProjectDialog(
+            api=self._api,
+            dispatcher=self._dispatcher,
+            snapshot=self._projects_snapshot,
+            mode="add",
+            session_ids=session_ids,
+            summary_text=summary,
+            parent=self,
+        )
+        try:
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                self._selected_session_ids.clear()
+                self._sync_batch_bar()
+                switch_pid = dlg.target_project_id if dlg.switch_to_created else None
+                self._notify_projects_mutated(switch_pid)
+        finally:
+            dlg.deleteLater()
+
+    def _open_move_dialog_for_sessions(self, session_ids: list[str]) -> None:
+        if not self._can_manage_projects or not session_ids:
+            return
+        cur_proj = self._projects_snapshot.by_id(self._project_scope.project_id)
+        if cur_proj is None:
+            return
+        summary = (
+            f"将已选的 {len(session_ids)} 个协作者会话从「{cur_proj.name}」移至其他项目"
+            if len(session_ids) > 1
+            else f"将所选协作者会话从「{cur_proj.name}」移至其他项目"
+        )
+        dlg = AssignToProjectDialog(
+            api=self._api,
+            dispatcher=self._dispatcher,
+            snapshot=self._projects_snapshot,
+            mode="move",
+            session_ids=session_ids,
+            source_project=cur_proj,
+            summary_text=summary,
+            parent=self,
+        )
+        try:
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                self._selected_session_ids.clear()
+                self._sync_batch_bar()
+                self._notify_projects_mutated(None)
+        finally:
+            dlg.deleteLater()
+
+    def _remove_sessions_from_current_project(self, session_ids: list[str]) -> None:
+        if not self._can_manage_projects or not session_ids:
+            return
+        cur_proj = self._projects_snapshot.by_id(self._project_scope.project_id)
+        if cur_proj is None:
+            return
+        only_this = 0
+        for sid in session_ids:
+            rec = self._find_session_item(sid)
+            if (
+                rec is not None
+                and len(parse_project_refs(rec, context=f"原生会话 ({sid})")) <= 1
+            ):
+                only_this += 1
+        note = (
+            f"其中 {only_this} 个会话在移出后将无其他项目归属并回到「未分组」。"
+            if only_this > 0
+            else "所选会话仍保留在其他已加入的项目中。"
+        )
+        if (
+            QMessageBox.question(
+                self,
+                f"移出项目「{cur_proj.name}」",
+                f"确定将所选的 {len(session_ids)} 个协作者会话移出「{cur_proj.name}」吗？\n\n"
+                f"{note}\n此操作仅解除项目关联，不会关闭或删除会话。",
+            )
+            != QMessageBox.StandardButton.Yes
+        ):
+            return
+        op_id = generate_operation_id("op_prj_rem")
+        self._dispatcher.submit(
+            lambda: self._api.assign_control_projects(
+                operation_id=op_id,
+                remove_project_ids=[cur_proj.id],
+                session_ids=session_ids,
+            ),
+            on_success=lambda _r: (
+                self._selected_session_ids.clear(),
+                self._sync_batch_bar(),
+                self._notify_projects_mutated(None),
+            ),
+            on_error=lambda e: QMessageBox.warning(
+                self, "移出项目失败", format_client_error(e)
+            ),
+        )

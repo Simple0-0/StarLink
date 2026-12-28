@@ -43,6 +43,7 @@ from multi_agent_mcp.domain.canonical import (
 )
 from multi_agent_mcp.domain.errors import ValidationError
 from multi_agent_mcp.domain.model.collaboration import validated_profile
+from multi_agent_mcp.domain.model.project import ProjectDelta
 from multi_agent_mcp.interfaces.mcp.tool_use_correlator import (
     ToolUseCorrelationError,
     ToolUseCorrelator,
@@ -99,12 +100,22 @@ def _profile_declaration(payload: dict[str, Any]) -> dict[str, str | None]:
     if not isinstance(params, dict) or params.get("name") != "self_profile":
         return {}
     args = params.get("arguments")
-    if not isinstance(args, dict) or not all(
-        isinstance(value, str) for value in args.values()
-    ):
+    if not isinstance(args, dict):
         raise ValidationError("Invalid self_profile arguments.")
     require_identity(args.get("operation_id"), field_name="operation_id")
-    return validated_profile({k: v for k, v in args.items() if k != "operation_id"})
+    delta = ProjectDelta.parse(
+        args.get("add_project_ids", ()), args.get("remove_project_ids", ())
+    )
+    fields = {
+        k: v
+        for k, v in args.items()
+        if k not in ("operation_id", "add_project_ids", "remove_project_ids")
+    }
+    if not all(isinstance(value, str) for value in fields.values()):
+        raise ValidationError("Invalid self_profile arguments.")
+    if not fields and not delta:
+        raise ValidationError("Supply a profile field or a project change.")
+    return validated_profile(fields) if fields else {}
 
 
 def _profile_error(req_id: Any, code: str, message: str) -> dict[str, Any]:

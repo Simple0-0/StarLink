@@ -1,4 +1,4 @@
-"""SQLite v14 connection factory, strict structural integrity verification, WAL/FK pragmas, and Unit-of-Work."""
+"""SQLite v15 connection factory, strict structural integrity verification, WAL/FK pragmas, and Unit-of-Work."""
 
 from __future__ import annotations
 
@@ -10,6 +10,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from multi_agent_mcp.domain.errors import SchemaVersionError
+from multi_agent_mcp.infrastructure.persistence.sqlite.projects import (
+    SqliteProjectRepository,
+)
 from multi_agent_mcp.infrastructure.persistence.sqlite.repositories import (
     SqliteAgentRepository,
     SqliteAgentSessionRepository,
@@ -32,7 +35,7 @@ from multi_agent_mcp.infrastructure.persistence.sqlite.repositories import (
 
 logger = logging.getLogger(__name__)
 _SCHEMA_PATH = Path(__file__).with_name("schema.sql")
-SCHEMA_USER_VERSION = 14
+SCHEMA_USER_VERSION = 15
 
 EXPECTED_TABLES: frozenset[str] = frozenset(
     {
@@ -54,11 +57,15 @@ EXPECTED_TABLES: frozenset[str] = frozenset(
         "operator_credential",
         "delivery_task",
         "chat_wakeup_state",
+        "control_project",
+        "control_project_item",
     }
 )
-assert len(EXPECTED_TABLES) == 18
+assert len(EXPECTED_TABLES) == 20
 
 _REQUIRED_COLUMNS: dict[str, frozenset[str]] = {
+    "control_project": frozenset({"project_id", "name", "name_key", "version"}),
+    "control_project_item": frozenset({"project_id", "chat_id", "session_id"}),
     "registered_agent": frozenset(
         {
             "agent_id",
@@ -119,6 +126,7 @@ _REQUIRED_COLUMNS: dict[str, frozenset[str]] = {
 
 _REQUIRED_INDEXES: frozenset[str] = frozenset(
     {
+        "idx_project_items",
         "idx_agent_session_agent_lease",
         "uq_agent_session_active_enrollment_identity",
         "uq_approval_pending_register",
@@ -130,6 +138,13 @@ _REQUIRED_INDEXES: frozenset[str] = frozenset(
 )
 
 _REQUIRED_DDL_SNIPPETS: dict[str, tuple[str, ...]] = {
+    "control_project": ("name_key TEXT NOT NULL UNIQUE", "CHECK (version >= 0)"),
+    "control_project_item": (
+        "CHECK ((chat_id IS NULL) <> (session_id IS NULL))",
+        "project_id INTEGER NOT NULL REFERENCES control_project(project_id) ON DELETE CASCADE",
+        "chat_id INTEGER REFERENCES chat(chat_id) ON DELETE CASCADE",
+        "session_id INTEGER REFERENCES agent_session(session_id) ON DELETE CASCADE",
+    ),
     "approval_request": ("import_conversation",),
     "chat_member": (
         "role <> 'owner' OR can_speak = 1",
@@ -160,6 +175,7 @@ class SqliteUnitOfWork:
         self.runtime_leases = SqliteSessionRuntimeLeaseRepository(conn)
         self.tickets = SqliteTicketRepository(conn)
         self.chats = SqliteChatRepository(conn)
+        self.projects = SqliteProjectRepository(conn)
         self.members = SqliteMemberRepository(conn)
         self.delivery_states = SqliteDeliveryStateRepository(conn)
         self.invitations = SqliteInvitationRepository(conn)
@@ -186,13 +202,13 @@ class SqliteUnitOfWork:
 
 
 def verify_schema_integrity(conn: sqlite3.Connection, *, db_path: Path) -> None:
-    """Strictly verify user_version=14, exact 18 tables, required columns, unique indexes, and key CHECK constraints."""
+    """Strictly verify user_version=15, exact 20 tables, required columns, unique indexes, and key CHECK constraints."""
     row = conn.execute("PRAGMA user_version").fetchone()
     current_ver = int(row[0]) if row is not None else 0
     if current_ver != SCHEMA_USER_VERSION:
         raise SchemaVersionError(
             f"Database '{db_path}' has incompatible schema user_version={current_ver} "
-            f"(expected {SCHEMA_USER_VERSION}). Use the offline workspace export for v14. No automatic migration or deletion."
+            f"(expected {SCHEMA_USER_VERSION}). Use the offline workspace export for v15. No automatic migration or deletion."
         )
 
     table_rows = conn.execute(
@@ -235,7 +251,7 @@ def verify_schema_integrity(conn: sqlite3.Connection, *, db_path: Path) -> None:
         missing_cols = sorted(req_cols - actual_cols)
         if missing_cols:
             raise SchemaVersionError(
-                f"Database '{db_path}' table '{tbl}' is missing required v14 columns: {missing_cols}."
+                f"Database '{db_path}' table '{tbl}' is missing required v15 columns: {missing_cols}."
             )
 
     for table, retired in (
@@ -261,15 +277,34 @@ def verify_schema_integrity(conn: sqlite3.Connection, *, db_path: Path) -> None:
     missing_idx = sorted(_REQUIRED_INDEXES - actual_indexes)
     if missing_idx:
         raise SchemaVersionError(
-            f"Database '{db_path}' is missing required v14 indexes: {missing_idx}."
+            f"Database '{db_path}' is missing required v15 indexes: {missing_idx}."
         )
+
+    for kind in ("chat", "session"):
+        index = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND name=?",
+            (f"uq_project_{kind}",),
+        ).fetchone()
+        if index is None or " ".join(index[0].split()) != (
+            f"CREATE UNIQUE INDEX uq_project_{kind} ON control_project_item({kind}_id, project_id) "
+            f"WHERE {kind}_id IS NOT NULL"
+        ):
+            raise SchemaVersionError(f"Invalid project {kind} uniqueness index.")
+    cleanup = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='remove_deleted_chat_projects'"
+    ).fetchone()
+    if cleanup is None or " ".join(cleanup[0].split()) != (
+        "CREATE TRIGGER remove_deleted_chat_projects AFTER UPDATE OF status ON chat "
+        "WHEN NEW.status = 'deleted' BEGIN DELETE FROM control_project_item WHERE chat_id = NEW.chat_id; END"
+    ):
+        raise SchemaVersionError("Invalid project cleanup for deleted chats.")
 
     for tbl, snippets in _REQUIRED_DDL_SNIPPETS.items():
         ddl_sql = actual_tables[tbl]
         for snippet in snippets:
             if snippet not in ddl_sql:
                 raise SchemaVersionError(
-                    f"Database '{db_path}' table '{tbl}' is missing required v14 constraint '{snippet}'."
+                    f"Database '{db_path}' table '{tbl}' is missing required v15 constraint '{snippet}'."
                 )
 
 
@@ -298,7 +333,7 @@ class SqliteTransactionManager:
     def _initialize_schema(self) -> None:
         ddl = _SCHEMA_PATH.read_text(encoding="utf-8")
         db_path = self._config.database_path
-        # If a non-empty database file already exists, verify v14 schema integrity
+        # If a non-empty database file already exists, verify v15 schema integrity
         # via a strictly READ-ONLY connection BEFORE enabling WAL mode so
         # incompatible or corrupted databases are refused with ZERO bytes modified!
         if db_path.exists() and db_path.stat().st_size > 0:

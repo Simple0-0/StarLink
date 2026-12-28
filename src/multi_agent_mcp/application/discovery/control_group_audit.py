@@ -9,6 +9,7 @@ from multi_agent_mcp.application.common.caller import (
     ControlActor,
     LocalConsoleContext,
     OperatorContext,
+    revalidate_live_operator,
 )
 from multi_agent_mcp.application.common.entity_qualifier import member_identity
 from multi_agent_mcp.application.common.security_policy import ServerSecurityPolicy
@@ -18,7 +19,6 @@ from multi_agent_mcp.domain.canonical import (
     format_iso_timestamp,
     now_ms,
     parse_entity_id,
-    parse_optional_after_id,
 )
 from multi_agent_mcp.domain.errors import (
     NotFoundError,
@@ -37,9 +37,11 @@ from multi_agent_mcp.domain.model.common import (
     NamedEntityRef,
     Principal,
 )
-from multi_agent_mcp.domain.model.invitation import InvitationStatus
+from multi_agent_mcp.domain.model.project import ProjectScope, parse_directory_id
 from multi_agent_mcp.domain.ports.repositories import TransactionManager, UnitOfWork
 from multi_agent_mcp.domain.ports.storage import BlobStorePort
+
+_ALL_PROJECTS = ProjectScope()
 
 
 class ControlPlaneGroupAuditHandler:
@@ -120,7 +122,8 @@ class ControlPlaneGroupAuditHandler:
         chat_kind: str | None = None,
         status: str | None = None,
         keyword: str | None = None,
-        after_id: str | None = None,
+        before_id: str | None = None,
+        project_scope: ProjectScope = _ALL_PROJECTS,
         limit: int = 50,
     ) -> dict[str, Any]:
         self._require_control_audit_actor(caller)
@@ -129,8 +132,6 @@ class ControlPlaneGroupAuditHandler:
         if chat_kind is not None and chat_kind not in {"all", "group", "direct"}:
             raise ValidationError("chat_kind must be one of: all, group, direct.")
         if not self._policy.allow_control_plane_direct_chat_audit:
-            if chat_kind == "direct":
-                return {"groups": [], "next_after_id": None}
             effective_kind: ChatKind | None = ChatKind.GROUP
         else:
             if chat_kind == "group":
@@ -139,65 +140,64 @@ class ControlPlaneGroupAuditHandler:
                 effective_kind = ChatKind.DIRECT
             else:
                 effective_kind = None
-        after_int = parse_optional_after_id(after_id, entity_kind="chat")
+        if status not in (None, "active", "closed"):
+            raise ValidationError("Chat status must be active or closed.")
+        before = (
+            parse_directory_id(before_id, "chat") if before_id is not None else None
+        )
         t_now = now_ms()
-        identity_cache: dict[
-            str, tuple[dict[str, str] | None, dict[str, str] | None, bool]
-        ] = {}
         with self._tx.read() as uow:
+            if isinstance(caller, OperatorContext):
+                revalidate_live_operator(
+                    uow, credential_id=caller.credential.credential_id
+                )
+            if project_scope.project_id is not None:
+                uow.projects.require(project_scope.project_id)
+            if chat_kind == "direct" and effective_kind is ChatKind.GROUP:
+                return {"groups": [], "next_before_id": None}
             groups = uow.chats.list_groups_for_control_plane(
                 chat_kind=effective_kind,
                 status=status,
                 keyword=keyword,
-                after_id=after_int,
-                limit=limit,
+                before_id=before,
+                project_scope=project_scope,
+                limit=limit + 1,
+            )
+            has_more = len(groups) > limit
+            groups = groups[:limit]
+            affiliations = uow.projects.affiliations(
+                "chat", tuple(g.chat.chat_id for g in groups)
             )
             items: list[dict[str, Any]] = []
-            for ch in groups:
-                # DirectChats ALWAYS inspect both original peers (active_only=False) so closed DMs stay legible.
-                all_members = uow.members.list_by_chat(
-                    chat_id=ch.chat_id,
-                    active_only=(ch.chat_kind is ChatKind.GROUP),
-                )
-                active_members = [
-                    m for m in all_members if m.status is MemberStatus.ACTIVE
-                ]
-                owner = next(
-                    (m for m in active_members if m.role is MemberRole.OWNER), None
-                )
-                participants_out: list[dict[str, Any]] = []
-                for m in all_members:
-                    sref, aref, sdel = self._resolve_principal_identity(
-                        uow, m.principal, identity_cache
-                    )
+            for entry in groups:
+                ch = entry.chat
+                participants_out = []
+                for person in entry.participants:
+                    m = person.member
                     participants_out.append(
                         {
-                            "agent": aref,
-                            "member": member_identity(m, (sref or {}).get("name")),
+                            "agent": person.agent.to_dict() if person.agent else None,
+                            "member": member_identity(
+                                m, person.session.name if person.session else None
+                            ),
                             "principal": m.principal.key,
                             "principal_kind": m.principal.kind.value,
                             "role": m.role.value,
-                            "session": sref,
-                            "session_deleted": sdel,
+                            "session": person.session.to_dict()
+                            if person.session
+                            else None,
+                            "session_deleted": person.session is None,
                             "status": m.status.value,
                         }
                     )
-                pending_invs = uow.invitations.list_invitations(
-                    chat_id=ch.chat_id,
-                    status=InvitationStatus.PENDING,
-                    limit=200,
-                )
-                msg_count = uow.messages.count_matching(
-                    chat_id=ch.chat_id, min_sequence=1
-                )
-                latest = uow.messages.get_latest_visible(
-                    chat_id=ch.chat_id, min_sequence=1
-                )
-                ws = uow.wakeup_states.get(ch.chat_id)
-                in_cooldown = bool(
-                    ws is not None
-                    and ws.cooldown_until_ms is not None
-                    and ws.cooldown_until_ms > t_now
+                active_members = [
+                    p
+                    for p in participants_out
+                    if p["status"] == MemberStatus.ACTIVE.value
+                ]
+                in_cooldown = (
+                    entry.cooldown_until_ms is not None
+                    and entry.cooldown_until_ms > t_now
                 )
                 items.append(
                     {
@@ -205,41 +205,38 @@ class ControlPlaneGroupAuditHandler:
                             ch.title, ch.chat_id, entity_kind="chat"
                         ).to_dict(),
                         "chat_kind": ch.chat_kind.value,
+                        "projects": [p.reference() for p in affiliations[ch.chat_id]],
                         "created_at_ms": ch.created_at_ms,
                         "description": ch.description,
                         "in_wakeup_cooldown": in_cooldown,
-                        "last_message_at_ms": latest.sent_at_ms if latest else None,
-                        "last_message_preview": (
-                            latest.content_text[:120] if latest else None
-                        ),
+                        "last_message_at_ms": entry.last_message_at_ms,
+                        "last_message_preview": entry.last_message_preview,
                         "member_count": len(active_members),
                         "member_names": [
                             p["member"]["name"]
-                            for p in participants_out
-                            if p["status"] == "active"
-                            and p["member"]["name"] is not None
+                            for p in active_members
+                            if p["member"]["name"] is not None
                         ],
-                        "message_count": msg_count,
-                        "owner": (
-                            next(
+                        "message_count": entry.message_count,
+                        "owner": next(
+                            (
                                 p["member"]
-                                for p in participants_out
-                                if p["role"] == "owner" and p["status"] == "active"
-                            )
-                            if owner is not None
-                            else None
+                                for p in active_members
+                                if p["role"] == MemberRole.OWNER.value
+                            ),
+                            None,
                         ),
                         "participants": participants_out,
-                        "pending_invitation_count": len(pending_invs),
+                        "pending_invitation_count": entry.pending_invitation_count,
                         "status": ch.status.value,
                         "updated_at_ms": ch.updated_at_ms,
                     }
                 )
         return {
             "groups": items,
-            "next_after_id": (
-                format_entity_id(groups[-1].chat_id, entity_kind="chat")
-                if len(groups) == limit
+            "next_before_id": (
+                format_entity_id(groups[-1].chat.chat_id, entity_kind="chat")
+                if has_more
                 else None
             ),
         }
@@ -359,6 +356,10 @@ class ControlPlaneGroupAuditHandler:
                     chat.title, chat.chat_id, entity_kind="chat"
                 ).to_dict(),
                 "chat_kind": chat.chat_kind.value,
+                "projects": [
+                    p.reference()
+                    for p in uow.projects.affiliations("chat", (chat_id,))[chat_id]
+                ],
                 "event_sequence": chat.event_sequence,
                 "invitations": invitations_out,
                 "members": members_out,

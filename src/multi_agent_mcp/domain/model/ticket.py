@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
+from typing import Literal, get_args
 
 from multi_agent_mcp.domain.canonical import (
     require_identity,
@@ -15,26 +16,38 @@ from multi_agent_mcp.domain.errors import ValidationError
 from multi_agent_mcp.domain.model.common import Principal
 
 # ---------------------------------------------------------------------------
-# Authoritative uniform MCP collaboration tool catalog (8 tools, 29 actions)
+# Authoritative uniform MCP collaboration tool catalog (8 tools, 31 actions)
 # ---------------------------------------------------------------------------
 
+CollaborationQueryAction = Literal[
+    "self",
+    "agents",
+    "projects",
+    "environments",
+    "models",
+    "chats",
+    "chat_detail",
+    "invitations",
+    "requests",
+]
+
+ChatManagementAction = Literal[
+    "create",
+    "update",
+    "delete",
+    "leave",
+    "update_my_settings",
+    "update_projects",
+]
+
 MCP_TOOL_ACTIONS: dict[str, tuple[str, ...]] = {
-    "collab_query": (
-        "self",
-        "agents",
-        "environments",
-        "models",
-        "chats",
-        "chat_detail",
-        "invitations",
-        "requests",
-    ),
+    "collab_query": get_args(CollaborationQueryAction),
     "agent_instantiate": (),
     "agent_request": ("register", "add_workspace", "import_conversation", "cancel"),
     "self_profile": (),
     "message_read": ("history", "message", "attachment"),
     "message_send": (),
-    "chat_manage": ("create", "update", "delete", "leave", "update_my_settings"),
+    "chat_manage": get_args(ChatManagementAction),
     "group_membership": (
         "invite",
         "cancel_invite",
@@ -55,8 +68,8 @@ COLLAB_CAPABILITIES: frozenset[str] = frozenset(
     for tool, actions in MCP_TOOL_ACTIONS.items()
     for a in (actions if actions else ("",))
 )
-assert len(COLLAB_CAPABILITIES) == 29, (
-    f"Expected exactly 29 MCP collaboration capabilities, got {len(COLLAB_CAPABILITIES)}"
+assert len(COLLAB_CAPABILITIES) == 31, (
+    f"Expected exactly 31 MCP collaboration capabilities, got {len(COLLAB_CAPABILITIES)}"
 )
 
 

@@ -30,11 +30,16 @@ from multi_agent_mcp.application.registry.native_import import (
     VerifiedConversation,
 )
 from multi_agent_mcp.application.registry.probe_handler import ProbeAgentRuntimeHandler
+from multi_agent_mcp.application.registry.project_handlers import (
+    apply_projects,
+    require_projects,
+)
 from multi_agent_mcp.application.registry.targeted_requests import (
     insert_targeted_request,
 )
 from multi_agent_mcp.domain.canonical import (
     canonical_sha256,
+    format_entity_id,
     now_ms,
     require_identity,
     require_non_empty_text,
@@ -80,6 +85,7 @@ from multi_agent_mcp.domain.model.delivery import (
     DeliveryTask,
     DispatchPhase,
 )
+from multi_agent_mcp.domain.model.project import parse_project_ids, project_ids_field
 from multi_agent_mcp.domain.model.workspace_selection import SessionWorkspaces
 from multi_agent_mcp.domain.ports.repositories import TransactionManager, UnitOfWork
 
@@ -442,8 +448,11 @@ class SubmitApprovalRequestHandler:
         """Resolve an exact, public managed binding or queue a private review. Never run a driver here."""
         action = "agent_request:import_conversation"
         caller.require_tool(action)
-        if set(payload) - {"name", "external_session_id", "reason"}:
-            raise ValidationError("Provide external_session_id, name and reason only.")
+        if set(payload) - {"name", "external_session_id", "reason", "project_ids"}:
+            raise ValidationError(
+                "Provide external_session_id, name, reason and optional project_ids."
+            )
+        projects = parse_project_ids(payload.get("project_ids", ()))
         raw = require_identity(
             payload.get("external_session_id"), field_name="external_session_id"
         )
@@ -466,6 +475,7 @@ class SubmitApprovalRequestHandler:
             operation_id=operation_id,
             command_name=action,
             fingerprint_payload={
+                **project_ids_field(projects),
                 "environment": target_agent_ref.to_dict(),
                 "external_session_id": raw,
                 "name": suggested,
@@ -499,6 +509,7 @@ class SubmitApprovalRequestHandler:
                 raise ConflictError(
                     "Environment changed. Refresh environments before requesting import."
                 )
+            require_projects(uow, projects)
             index = NativeConversationIndex(uow, ns, external_id=key)
             state, owner = index.binding(key)
             if (
@@ -507,6 +518,10 @@ class SubmitApprovalRequestHandler:
                 and owner.discoverable
                 and owner.agent_id == target.agent_id
             ):
+                if projects:
+                    raise ConflictError(
+                        "This conversation already belongs to an Agent. Omit project_ids to retrieve it."
+                    )
                 return {
                     "status": "existing",
                     "agent": NamedEntityRef.of(
@@ -520,6 +535,10 @@ class SubmitApprovalRequestHandler:
                 target_agent_id=target.agent_id,
             )
             if duplicate:
+                if requested_project_ids(duplicate) != projects:
+                    raise ConflictError(
+                        "Pending import has different projects. Cancel it before resubmitting."
+                    )
                 return {
                     "status": "pending_approval",
                     "request_id": duplicate.request_id,
@@ -532,6 +551,7 @@ class SubmitApprovalRequestHandler:
                 display_name=suggested,
                 dedup_key=dedup,
                 canon={
+                    **project_ids_field(projects),
                     "external_session_id": key,
                     "name": suggested,
                     "reason": reason,
@@ -758,6 +778,16 @@ class ListControlApprovalsHandler:
         }
 
 
+def requested_project_ids(req: ApprovalRequest) -> tuple[int, ...]:
+    if req.kind == ApprovalKind.IMPORT_CONVERSATION:
+        payload = req.original_payload
+    elif req.session_creation is not None:
+        payload = req.session_creation
+    else:
+        return ()
+    return parse_project_ids(payload.get("project_ids", ()))
+
+
 class GetControlApprovalDetailHandler:
     """Control Plane full detail view for review dialog (plus live target_agent & available secret ref names)."""
 
@@ -782,6 +812,17 @@ class GetControlApprovalDetailHandler:
             req = uow.approvals.get_by_id(clean_id)
             if req is None:
                 raise NotFoundError(f"ApprovalRequest '{clean_id}' was not found.")
+            requested_projects = []
+            for pid in requested_project_ids(req):
+                try:
+                    requested_projects.append(uow.projects.require(pid).reference())
+                except NotFoundError:
+                    requested_projects.append(
+                        {
+                            "id": format_entity_id(pid, entity_kind="project"),
+                            "name": None,
+                        }
+                    )
             sess = uow.sessions.get_by_id(req.requester_session_id)
             req_status = sess.status.value if sess is not None else "deleted"
             target_agent_detail: dict[str, Any] | None = None
@@ -796,6 +837,7 @@ class GetControlApprovalDetailHandler:
                     ):
                         target_version_drifted = True
         return {
+            "requested_projects": requested_projects,
             "approval": req.to_operator_dict(requester_status=req_status),
             "available_secret_refs": sorted(self._secrets.keys()),
             "scope_notice": "导入后协作者将公开可见，可被其他协作者邀请或私聊。不会公开原生对话记录。已有隐藏身份不会因申请而公开。"
@@ -837,6 +879,8 @@ def _validate_import_review(
         max_length=4096,
     )
     expected = req.original_payload["binding"]["session"]
+    if expected and requested_project_ids(req):
+        raise ConflictError("已有身份不能经导入申请修改项目，请拒绝后重新申请。")
     if final_payload.get("adopt_session_id") != (
         expected["id"] if expected else None
     ) or (expected and final_payload["name"] != expected["name"]):
@@ -1245,8 +1289,11 @@ class ApproveRequestHandler:
                 _require_active_requester(uow, req)
                 canon_final = dict(final_payload)
                 canon_final_sha = raw_final_sha
+                requested = requested_project_ids(req)
                 session, _ = self._native_import.commit(
                     uow,
+                    projects=requested,
+                    from_approval=True,
                     t_now=t_now,
                     agent=resulting_agent,
                     verified=verified,
@@ -1331,6 +1378,13 @@ class ApproveRequestHandler:
                 )
                 if intent is not None:
                     uow.sessions.insert(session)
+                    apply_projects(
+                        uow,
+                        "session",
+                        session.session_id,
+                        add=requested_project_ids(req),
+                        approval=True,
+                    )
 
             approved = dataclasses.replace(
                 req,

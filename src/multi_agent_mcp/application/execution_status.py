@@ -17,6 +17,7 @@ from multi_agent_mcp.application.common.caller import (
 )
 from multi_agent_mcp.application.runtime_interaction import RuntimeInteractionService
 from multi_agent_mcp.domain.canonical import now_ms
+from multi_agent_mcp.domain.errors import PermissionDeniedError
 from multi_agent_mcp.domain.model.agent import (
     AgentDriverKind,
     AgentSession,
@@ -35,6 +36,7 @@ from multi_agent_mcp.domain.model.delivery import (
     RuntimeLeaseState,
     SessionRuntimeLease,
 )
+from multi_agent_mcp.domain.model.project import ControlProject, ProjectScope
 from multi_agent_mcp.domain.model.runtime_interaction import InteractionKind
 from multi_agent_mcp.domain.ports.driver import AgentDriverRegistry
 from multi_agent_mcp.domain.ports.repositories import TransactionManager
@@ -47,6 +49,7 @@ class _Entry:
     session: AgentSession
     agent: RegisteredAgent
     lease: SessionRuntimeLease | None
+    projects: tuple[ControlProject, ...]
 
 
 @dataclass(frozen=True)
@@ -57,6 +60,7 @@ class ObservedSession:
     snapshot: ActiveRuntimeSnapshot | None
     pending_count: int
     execution_status: ExecutionStatus
+    projects: tuple[ControlProject, ...]
 
 
 @dataclass(frozen=True)
@@ -114,8 +118,13 @@ class ExecutionStatusService:
         enrollment_id: str | None = None,
         discoverable_only: bool = False,
         active_only: bool = True,
+        project_scope: ProjectScope | None = None,
     ) -> tuple[ObservedSession, ...]:
         peer = isinstance(caller, CallerContext)
+        if peer and project_scope is not None and project_scope.mode != "project":
+            raise PermissionDeniedError(
+                "Agent discovery can filter by one public project only."
+            )
 
         def load() -> list[_Entry]:
             with self._tx.read() as uow:
@@ -130,7 +139,10 @@ class ExecutionStatusService:
                     revalidate_live_operator(
                         uow, credential_id=caller.credential.credential_id
                     )
+                if project_scope is not None and project_scope.project_id is not None:
+                    uow.projects.require(project_scope.project_id)
                 rows = uow.sessions.list_sessions(
+                    project_scope=project_scope,
                     agent_id=agent_id,
                     enrollment_id=enrollment_id,
                     discoverable_only=peer or discoverable_only,
@@ -138,6 +150,13 @@ class ExecutionStatusService:
                     keyword=keyword,
                     after_id=after_id,
                     limit=limit,
+                )
+                affiliations = (
+                    uow.projects.affiliations(
+                        "session", tuple(s.session_id for s in rows)
+                    )
+                    if project_scope is not None and not peer
+                    else None
                 )
                 entries = []
                 agents: dict[int, RegisteredAgent] = {}
@@ -152,6 +171,9 @@ class ExecutionStatusService:
                             row,
                             agents[row.agent_id],
                             uow.runtime_leases.get_by_session(row.session_id),
+                            tuple(affiliations[row.session_id])
+                            if affiliations is not None
+                            else (),
                         )
                     )
                 return entries
@@ -185,6 +207,7 @@ class ExecutionStatusService:
                         entry.session.session_id
                     ),
                     status,
+                    entry.projects,
                 )
             )
         return tuple(observed)

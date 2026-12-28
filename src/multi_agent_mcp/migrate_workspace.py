@@ -1,4 +1,4 @@
-"""Offline v11, v12 or v13 -> v14 export. Explicit source and fresh candidate; never switches a live service."""
+"""Offline v11–v14 -> v15 export. Explicit source and fresh candidate; never switches a live service."""
 
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ from multi_agent_mcp.infrastructure.persistence.sqlite.connection import (
     verify_schema_integrity,
 )
 
+_V14_SCHEMA_SHA256 = "cb4e3c355f2231f3555ca9f8da8946d415ab51ec1f5e0b338f87c62861f74659"
 _V13_SCHEMA_SHA256 = "73725547ab9074eeca26fb088ba3aabb0c3e39f8efb67d6b2486d669f831e1a1"
 _V12_SCHEMA_SHA256 = "aeee9e1b42d517b48ae0df4ab147882f256bbcd25eb1685d1d5eb927067370db"
 _V11_SCHEMA_SHA256 = "9697aa0fde2ab37e240467b764a4f4655031c8b6083a7c8891b637badae504c5"
@@ -33,9 +34,10 @@ def _source_version(source: sqlite3.Connection) -> int:
         11: _V11_SCHEMA_SHA256,
         12: _V12_SCHEMA_SHA256,
         13: _V13_SCHEMA_SHA256,
+        14: _V14_SCHEMA_SHA256,
     }.get(version)
     if expected is None:
-        raise ValueError("Expected a v11, v12 or v13 backup")
+        raise ValueError("Expected a v11–v14 backup")
     ddl = list(
         source.execute(
             "SELECT type,name,sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name"
@@ -43,7 +45,7 @@ def _source_version(source: sqlite3.Connection) -> int:
     )
     if hashlib.sha256(json.dumps(ddl).encode()).hexdigest() != expected:
         raise ValueError(f"Unknown v{version} schema")
-    if version in (12, 13):
+    if version >= 12:
         return version
     if source.execute(
         "SELECT 1 FROM session_runtime_lease UNION ALL SELECT 1 FROM delivery_task WHERE status IN ('claimed','retry_wait') LIMIT 1"
@@ -191,18 +193,27 @@ def export_workspace(source_path: Path, destination: Path) -> dict[str, int]:
                     dst.execute("BEGIN IMMEDIATE")
                     dst.execute("PRAGMA defer_foreign_keys=ON")
                     for table in sorted(EXPECTED_TABLES):
+                        if table in {"control_project", "control_project_item"}:
+                            counts[table] = 0
+                            continue
                         count = 0
                         for original in src.execute(f'SELECT * FROM "{table}"'):
                             row = dict(original)
                             if source_version == 11:
                                 row = _project(table, row)
-                            if table == "chat_member":
+                            if source_version < 14 and table == "chat_member":
                                 del row["display_name"], row["active_display_name"]
-                            elif table == "chat_invitation":
+                            elif source_version < 14 and table == "chat_invitation":
                                 del row["proposed_display_name"]
-                            elif table == "command_ledger" and (
-                                row["command_name"] == "chat_manage:create"
-                                or row["command_name"].startswith("group_membership:")
+                            elif (
+                                source_version < 14
+                                and table == "command_ledger"
+                                and (
+                                    row["command_name"] == "chat_manage:create"
+                                    or row["command_name"].startswith(
+                                        "group_membership:"
+                                    )
+                                )
                             ):
                                 result = json.loads(row["receipt_json"])
                                 for invite in result.get("invitations", []) + (

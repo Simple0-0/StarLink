@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict
 
 from multi_agent_mcp.domain.canonical import (
     normalize_workspace_path,
@@ -37,6 +37,7 @@ class SessionCreationIntent(TypedDict):
     environment: str
     expected_workspaces_version: int | None
     workspaces: list[ReviewedWorkspace]
+    project_ids: NotRequired[list[str]]
 
 
 @dataclass(frozen=True)

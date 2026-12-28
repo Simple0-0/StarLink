@@ -475,20 +475,22 @@ class DesktopApiClient:
         active_only: bool = False,
         keyword: str | None = None,
         after_id: str | None = None,
+        project_scope: str = "all",
+        project_id: str | None = None,
         limit: int = 100,
     ) -> dict[str, Any]:
-        return self._request(
-            "GET",
-            "/api/v1/sessions",
-            params={
-                "agent_id": agent_id,
-                "discoverable_only": discoverable_only,
-                "active_only": active_only,
-                "keyword": keyword,
-                "after_id": after_id,
-                "limit": limit,
-            },
-        )
+        params: dict[str, Any] = {
+            "agent_id": agent_id,
+            "discoverable_only": discoverable_only,
+            "active_only": active_only,
+            "keyword": keyword,
+            "after_id": after_id,
+            "project_scope": project_scope,
+            "limit": limit,
+        }
+        if project_scope == "project":
+            params["project_id"] = project_id
+        return self._request("GET", "/api/v1/sessions", params=params)
 
     def native_connection(
         self, session_id: str, *, port: int, secret: str
@@ -668,7 +670,87 @@ class DesktopApiClient:
             json_body={"operation_id": operation_id},
         )
 
-    # --- Control-Plane Group-Only Observation & Emergency Governance (ZERO DirectChat visibility) ---
+    # --- Control-Plane Projects (Human-Only Flat 1-Level Many-to-Many Grouping) ---
+
+    def list_control_projects(self) -> dict[str, Any]:
+        return self._request("GET", "/api/v1/control/projects")
+
+    def create_control_project(
+        self,
+        *,
+        operation_id: str,
+        name: str,
+        chat_ids: list[str] | None = None,
+        session_ids: list[str] | None = None,
+        members: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"operation_id": operation_id, "name": name}
+        if chat_ids:
+            body["chat_ids"] = list(chat_ids)
+        if session_ids:
+            body["session_ids"] = list(session_ids)
+        if members:
+            body["members"] = list(members)
+        return self._request("POST", "/api/v1/control/projects", json_body=body)
+
+    def rename_control_project(
+        self,
+        *,
+        project_id: str,
+        operation_id: str,
+        expected_version: int,
+        name: str,
+    ) -> dict[str, Any]:
+        return self._request(
+            "PATCH",
+            f"/api/v1/control/projects/{project_id}",
+            json_body={
+                "operation_id": operation_id,
+                "expected_version": expected_version,
+                "name": name,
+            },
+        )
+
+    def delete_control_project(
+        self,
+        *,
+        project_id: str,
+        operation_id: str,
+        expected_version: int,
+    ) -> dict[str, Any]:
+        return self._request(
+            "DELETE",
+            f"/api/v1/control/projects/{project_id}",
+            json_body={
+                "operation_id": operation_id,
+                "expected_version": expected_version,
+            },
+        )
+
+    def assign_control_projects(
+        self,
+        *,
+        operation_id: str,
+        add_project_ids: list[str] | None = None,
+        remove_project_ids: list[str] | None = None,
+        chat_ids: list[str] | None = None,
+        session_ids: list[str] | None = None,
+        members: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"operation_id": operation_id}
+        if add_project_ids:
+            body["add_project_ids"] = list(add_project_ids)
+        if remove_project_ids:
+            body["remove_project_ids"] = list(remove_project_ids)
+        if chat_ids:
+            body["chat_ids"] = list(chat_ids)
+        if session_ids:
+            body["session_ids"] = list(session_ids)
+        if members:
+            body["members"] = list(members)
+        return self._request("POST", "/api/v1/control/projects/assign", json_body=body)
+
+    # --- Control-Plane Group/Direct Observation & Emergency Governance ---
 
     def list_control_groups(
         self,
@@ -676,20 +758,22 @@ class DesktopApiClient:
         chat_kind: str | None = None,
         status: str | None = None,
         keyword: str | None = None,
-        after_id: str | None = None,
-        limit: int = 50,
+        before_id: str | None = None,
+        project_scope: str = "all",
+        project_id: str | None = None,
+        limit: int = 200,
     ) -> dict[str, Any]:
-        return self._request(
-            "GET",
-            "/api/v1/control/groups",
-            params={
-                "chat_kind": chat_kind,
-                "status": status,
-                "keyword": keyword,
-                "after_id": after_id,
-                "limit": limit,
-            },
-        )
+        params: dict[str, Any] = {
+            "chat_kind": chat_kind,
+            "status": status,
+            "keyword": keyword,
+            "before_id": before_id,
+            "project_scope": project_scope,
+            "limit": limit,
+        }
+        if project_scope == "project":
+            params["project_id"] = project_id
+        return self._request("GET", "/api/v1/control/groups", params=params)
 
     def get_control_group_detail(self, *, chat_id: str) -> dict[str, Any]:
         return self._request("GET", f"/api/v1/control/groups/{chat_id}")

@@ -23,6 +23,7 @@ from multi_agent_mcp.interfaces.desktop.theme import (
     format_ts_ms,
     plain_label,
 )
+from multi_agent_mcp.interfaces.desktop.views.project_state import parse_project_refs
 from multi_agent_mcp.interfaces.desktop.views.reader_primitives import (
     AccordionBlock,
     HighlightedPlainText,
@@ -515,10 +516,17 @@ class NativeContextDrawer(QFrame):
 
     close_requested = Signal()
     open_session_manage_requested = Signal(str)
+    manage_projects_requested = Signal(str)
 
-    def __init__(self, *, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        can_manage_projects: bool = False,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
         self.setObjectName("NativeInspectorDrawer")
+        self._can_manage_projects = can_manage_projects
         self._session_id: str | None = None
 
         root = QVBoxLayout(self)
@@ -588,6 +596,25 @@ class NativeContextDrawer(QFrame):
         ws_lay.addWidget(self._ws_lbl)
         lay.addWidget(self._ws_card)
 
+        self._projects_card = QFrame(body)
+        self._projects_card.setObjectName("CardMuted")
+        prj_lay = QVBoxLayout(self._projects_card)
+        prj_lay.setContentsMargins(12, 10, 12, 10)
+        prj_lay.setSpacing(6)
+        prj_lay.addWidget(plain_label("所属项目", object_name="SectionTitle"))
+        self._projects_lbl = plain_label(
+            "未分组", object_name="Muted", word_wrap=True, selectable=True
+        )
+        prj_lay.addWidget(self._projects_lbl)
+        self.btn_manage_projects = QPushButton("管理归属…", self._projects_card)
+        self.btn_manage_projects.setProperty("variant", "native_subtle")
+        self.btn_manage_projects.setProperty("compact", "true")
+        self.btn_manage_projects.setEnabled(False)
+        self.btn_manage_projects.setVisible(self._can_manage_projects)
+        self.btn_manage_projects.clicked.connect(self._on_manage_projects)
+        prj_lay.addWidget(self.btn_manage_projects)
+        lay.addWidget(self._projects_card)
+
         lay.addStretch(1)
 
         self._btn_manage = QPushButton("前往协作者会话管理 ↗")
@@ -604,6 +631,8 @@ class NativeContextDrawer(QFrame):
         self._identity_lbl.setText("请选择左侧协作者会话。")
         self._status_lbl.setText("-")
         self._ws_lbl.setText("-")
+        self._projects_lbl.setText("未分组")
+        self.btn_manage_projects.setEnabled(False)
         self._btn_manage.setEnabled(False)
 
     def update_session(self, session_item: dict[str, Any]) -> None:
@@ -653,7 +682,19 @@ class NativeContextDrawer(QFrame):
         if desc:
             ws_lines.append(f"职责说明：{desc}")
         self._ws_lbl.setText("\n".join(ws_lines))
+        proj_refs = parse_project_refs(session_item, context="原生会话")
+        if proj_refs:
+            self._projects_lbl.setText(" · ".join(p["name"] for p in proj_refs))
+        else:
+            self._projects_lbl.setText("未分组（暂未加入任何项目）")
+        self.btn_manage_projects.setEnabled(
+            self._can_manage_projects and bool(self._session_id)
+        )
         self._btn_manage.setEnabled(bool(self._session_id))
+
+    def _on_manage_projects(self) -> None:
+        if self._session_id:
+            self.manage_projects_requested.emit(self._session_id)
 
     def _on_open_manage(self) -> None:
         if self._session_id:

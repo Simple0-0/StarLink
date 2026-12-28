@@ -51,6 +51,16 @@ class ChatPermissionGuard:
                     "Only the group owner may use mention_all in this group."
                 )
 
+    def require_can_update_projects(self, *, chat: Chat, actor: ChatMember) -> None:
+        """Both direct peers may organize the shared conversation; only the active owner may organize a group."""
+        chat.require_active()
+        self.require_active_member(actor)
+        required = MemberRole.OWNER if isinstance(chat, GroupChat) else MemberRole.PEER
+        if actor.chat_id != chat.chat_id or actor.role is not required:
+            raise PermissionDeniedError(
+                "Only a current direct peer or the current group owner can change chat projects."
+            )
+
     def require_can_update_chat(self, *, chat: Chat, actor: ChatMember) -> None:
         chat.require_active()
         self.require_active_member(actor)

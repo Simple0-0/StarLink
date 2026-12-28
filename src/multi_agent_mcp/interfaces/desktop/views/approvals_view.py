@@ -31,6 +31,9 @@ from multi_agent_mcp.interfaces.desktop.theme import (
     plain_label,
     style_table,
 )
+from multi_agent_mcp.interfaces.desktop.views.project_state import (
+    parse_requested_projects,
+)
 
 
 class ApprovalsView(QWidget):
@@ -42,12 +45,14 @@ class ApprovalsView(QWidget):
         api: DesktopApiClient,
         dispatcher: AsyncTaskDispatcher,
         on_pending_count_changed: Callable[[int], None] | None = None,
+        on_approval_decided: Callable[[], None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._api = api
         self._dispatcher = dispatcher
         self._on_pending_count_changed = on_pending_count_changed
+        self._on_approval_decided = on_approval_decided
         self._pending_items: list[dict[str, Any]] = []
         self._history_items: list[dict[str, Any]] = []
 
@@ -201,6 +206,11 @@ class ApprovalsView(QWidget):
             QMessageBox.information(self, "提示", "请先选中一条申请记录。")
             return
 
+        def _work() -> dict[str, Any]:
+            detail = self._api.get_control_approval_detail(request_id=rid)
+            parse_requested_projects(detail, context=f"审批详情 ({rid})")
+            return detail
+
         def _ok(detail: dict[str, Any]) -> None:
             dlg = ApprovalReviewDialog(
                 api=self._api,
@@ -210,9 +220,11 @@ class ApprovalsView(QWidget):
             )
             dlg.exec()
             self.refresh()
+            if dlg.decided and self._on_approval_decided is not None:
+                self._on_approval_decided()
 
         self._dispatcher.submit(
-            lambda: self._api.get_control_approval_detail(request_id=rid),
+            _work,
             on_success=_ok,
             on_error=lambda e: QMessageBox.warning(
                 self, "读取申请详情失败", format_client_error(e)

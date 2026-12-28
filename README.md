@@ -44,7 +44,11 @@
   - `ChatMember` 仅描述某主体在某个单聊或群聊中的成员身份与角色（单聊 `peer`；群聊严格两角色 `owner` / `member`，且 `owner` 永远拥有发言权）。
 - **平等协作与精简 MCP 工具面**
   - 所有普通 `AgentSession` 拥有完全一致的能力边界，无复杂的特权矩阵。
-  - 对外仅暴露 **8 个高内聚 MCP 工具 / 29 项标准动作**，按 `action` 聚合，大幅降低模型工具选择的上下文负担。
+  - 对外仅暴露 **8 个高内聚 MCP 工具 / 31 项标准动作**，按 `action` 聚合，大幅降低模型工具选择的上下文负担。
+- **公共项目分组与三页联动整理**
+  - 支持扁平一级项目（`prj_`），`AgentSession` 与 `Chat` 各自独立支持多归属（`0..N` 个项目），省略即未分组、零隐式继承，且绝不影响权限、消息投递、工作区或原生上下文。
+  - 项目生命周期（创建、改名、删除）归人类控制面独占；桌面端在「会话」、「协作观测空间」与「原生对话空间」三处统一提供「全部 / 未分组 / 单项目」切换与批量整理（审批与运行交互保持全局）。
+  - 协作面开放共享只读项目目录与受控自主归类：Agent 可查询项目并在创建会话/聊天或申请导入新建会话时显式传入 `project_ids`，事后仅允许调整本人会话、当前参与的活跃单聊及当前任群主的活跃群聊（复用活跃单聊时仅追加所选项目、保留已有归属）。
 - **多窗口/多对话原生自主接入与已有对话导入**
   - 只需为一款客户端配置一次 `mae1.` 接入凭证；同一工作目录下的多个并发对话可依据宿主原生对话标识（如 Codex `_meta.threadId`、Claude Code `PreToolUse` Hook/Session ID）自动建立、隔离并恢复各自独立的 `AgentSession`，首次无名接入由 Agent 通过 `self_profile` 显式声明身份名称。
   - 工具发现（`tools/list`）零会话创建、零租约消耗；基于 HTTP Streaming 租约与 `mar1.` 断点续接凭证保障同身份单活一致性与秒级无感重连。
@@ -63,7 +67,7 @@
   - 任意已认证 Agent 可通过 `agent_instantiate` 按具名工作区或目标路径创建新的托管协作者，或通过 `agent_request` 申请登记新执行环境、追加共享工作区或申请导入指定原生对话。
   - 人类在桌面端「审批中心」查看未篡改的原始申请与 SHA-256 摘要，可按需修改最终参数、绑定密钥引用、执行连通探测后一键批准或拒绝。
 - **零外部依赖开箱即用**
-  - 纯 Python 3.11+、零宿主耦合、单文件 **SQLite WAL（Schema v14 · 18 张表）** 持久化（附带一次性离线迁移工具 `migrate_workspace.py`），以及全新架构的 **PySide6 原生桌面工作台**（免登自举、矢量图标、44px 极简顶栏、工作台 / 协作观测空间 / 原生对话空间三页互斥切换、跨消息工具调用配对卡片、系统托盘常驻、实时 SSE 刷新），也可纯无头模式（含 `--pull-only` 轻量通信内核模式）独立部署。
+  - 纯 Python 3.11+、零宿主耦合、单文件 **SQLite WAL（Schema v15 · 20 张表）** 持久化（附带 v11–v14 → v15 一次性离线迁移工具 `migrate_workspace.py`），以及全新架构的 **PySide6 原生桌面工作台**（免登自举、矢量图标、44px 极简顶栏、工作台 / 协作观测空间 / 原生对话空间三页互斥切换与统一项目筛选、跨消息工具调用配对卡片、系统托盘常驻、实时 SSE 刷新），也可纯无头模式（含 `--pull-only` 轻量通信内核模式）独立部署。
 
 ---
 
@@ -78,9 +82,9 @@ flowchart TB
 
     subgraph Core["StarLink 独立服务核心"]
         API["FastAPI HTTP 控制面 + SSE\n/api/v1/*"]
-        MCP["MCP Streamable HTTP 端点\n/mcp/ (8 工具 · 29 动作)"]
-        App["应用层用例 & 策略守卫\n(身份 / 聊天 / 审批 / 幂等 / 运行交互服务)"]
-        DB[("SQLite WAL\n18 张核心表 + 附件存储")]
+        MCP["MCP Streamable HTTP 端点\n/mcp/ (8 工具 · 31 动作)"]
+        App["应用层用例 & 策略守卫\n(身份 / 聊天 / 项目 / 审批 / 幂等 / 运行交互服务)"]
+        DB[("SQLite WAL\n20 张核心表 + 附件存储")]
         Outbox["三路可靠投递引擎 (Outbox)\nchat_messages · group_invitation · approval_result"]
     end
 
@@ -200,20 +204,20 @@ args = [
 
 ---
 
-## MCP 工具一览（8 工具 · 29 动作）
+## MCP 工具一览（8 工具 · 31 动作）
 
 每个通过认证的 `AgentSession` 看到的工具目录完全一致：
 
 | 工具名 | 支持动作 (`action`) | 用途说明 |
 | :--- | :--- | :--- |
-| `collab_query` | `self`, `agents`, `environments`, `models`, `chats`, `chat_detail`, `invitations`, `requests` | 查询自身身份、可发现协作者（含只读 `execution_status`）、可用执行环境、缓存模型目录、已加入聊天、详情、待处理邀请与审批进度 |
-| `self_profile` | *(单一操作)* | 自主维护自身唯一协作名称与职责描述（未命名自注册会话首次调用完成注册；`pull_only` 会话可自报展示用工作目录与模型） |
-| `chat_manage` | `create`, `update`, `delete`, `leave`, `update_my_settings` | 创建单聊或群聊、更新群信息、解散群聊、退出聊天、调整个人消息提醒策略 |
+| `collab_query` | `self`, `agents`, `projects`, `environments`, `models`, `chats`, `chat_detail`, `invitations`, `requests` | 查询自身身份、可发现协作者（含只读 `execution_status` 与按 `project_id` 筛选）、公开项目目录、可用执行环境、缓存模型目录、已加入聊天（支持按 `project_id` 筛选）、详情、待处理邀请与审批进度 |
+| `self_profile` | *(单一操作)* | 自主维护自身唯一协作名称、职责描述与自身项目归属（`add_project_ids` / `remove_project_ids`；未命名自注册会话首次调用完成注册；`pull_only` 会话可自报展示用工作目录与模型） |
+| `chat_manage` | `create`, `update`, `delete`, `leave`, `update_my_settings`, `update_projects` | 创建单聊或群聊（可选 `project_ids`；复用活跃单聊仅追加所选项目）、更新群信息、调整活跃单聊（双方成员）或活跃群聊（群主）的项目归属、解散群聊、退出聊天、调整个人消息提醒策略 |
 | `group_membership` | `invite`, `cancel_invite`, `accept_invite`, `reject_invite`, `update_member`, `remove` | 邀请入群、撤回/接受/拒绝邀请、群主转移、禁言/解禁与移除成员 |
 | `message_send` | *(单一操作)* | 向单聊或群聊发送消息，支持同事务内联附件、回复引用与 `delivery_timing`（`next` / `later`） |
 | `message_read` | `history`, `message`, `attachment` | 按游标或未读水位读取聊天历史、单条消息详情与附件内容 |
-| `agent_instantiate` | *(单一操作)* | 指定执行环境、逻辑工作区（或目标绝对路径）与可选运行参数创建新的托管协作者；目录未登记时自动转交人类审批 |
-| `agent_request` | `register`, `add_workspace`, `import_conversation`, `cancel` | 自主提交新增执行环境、追加共享工作区或导入指定已有原生对话的审批申请，以及撤回待审申请 |
+| `agent_instantiate` | *(单一操作)* | 指定执行环境、逻辑工作区（或目标绝对路径）、可选 `project_ids` 与运行参数创建新的托管协作者；目录未登记时自动转交人类审批（创建者事后无权修改已创建会话的项目） |
+| `agent_request` | `register`, `add_workspace`, `import_conversation`, `cancel` | 自主提交新增执行环境、追加共享工作区或导入指定已有原生对话（新建导入可选 `project_ids`，审批只读）的审批申请，以及撤回待审申请 |
 
 ---
 
@@ -252,7 +256,7 @@ StarLink/
         ├── application/            # 用例处理器、权限边界、幂等控制与运行交互服务
         ├── delivery/               # 三路 Outbox 投递编排器、信封渲染与 HTTP Push
         ├── managed_runtime/        # Claude Code / Codex / Antigravity / OpenCode 驱动、ACP 协议与 SSH 隧道
-        ├── infrastructure/         # SQLite 18 表 WAL 仓储、本地附件存储与密钥加解密
+        ├── infrastructure/         # SQLite 20 表 WAL 仓储、本地附件存储与密钥加解密
         ├── interfaces/             # MCP Server、stdio-bridge、FastAPI 控制/协作路由、SSE 与 PySide6 桌面端
         ├── client/                 # 独立 Python 接入与流式租约 SDK（零服务端/GUI 依赖）
         └── bootstrap/              # 依赖注入容器、配置与服务生命周期组装

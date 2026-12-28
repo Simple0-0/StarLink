@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QMainWindow,
     QMessageBox,
@@ -28,17 +29,25 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from multi_agent_mcp.interfaces.desktop.api_client import DesktopApiClient
+from multi_agent_mcp.interfaces.desktop.api_client import (
+    DesktopApiClient,
+    generate_operation_id,
+)
 from multi_agent_mcp.interfaces.desktop.config_store import (
     ConnectionProfile,
     CredentialStore,
     DesktopConfig,
     DesktopConfigStore,
 )
+from multi_agent_mcp.interfaces.desktop.dialogs.project_dialogs import (
+    ProjectManagementDialog,
+    validate_project_name,
+)
 from multi_agent_mcp.interfaces.desktop.icons import build_nav_icon
 from multi_agent_mcp.interfaces.desktop.sse_worker import (
     AsyncTaskDispatcher,
     SseSignalThread,
+    format_client_error,
 )
 from multi_agent_mcp.interfaces.desktop.theme import (
     ElidedLabel,
@@ -54,6 +63,10 @@ from multi_agent_mcp.interfaces.desktop.views.native_conversations_view import (
     NativeConversationsView,
 )
 from multi_agent_mcp.interfaces.desktop.views.outbox_view import OutboxView
+from multi_agent_mcp.interfaces.desktop.views.project_state import (
+    ProjectScope,
+    ProjectsSnapshot,
+)
 from multi_agent_mcp.interfaces.desktop.views.reader_primitives import (
     NARROW_BREAKPOINT_PX,
     ReturnOrigin,
@@ -109,6 +122,12 @@ class MainWindow(QMainWindow):
         self._last_interaction_revision: int = -1
         self._active_workbench_tab: str = "settings"
         self._saved_collab_state: dict[str, Any] | None = None
+        self._can_manage_projects: bool = bool(self._caps.get("can_manage_projects"))
+        self._project_scope: ProjectScope = ProjectScope.all_items()
+        self._projects_snapshot: ProjectsSnapshot = ProjectsSnapshot()
+        self._projects_seq: int = 0
+        self._project_dirty_views: set[str] = set()
+        self._pending_switch_project_id: str | None = None
 
         self.setWindowTitle(f"StarLink · Multi-Agent MCP 控制台 · {profile.name}")
         self.setWindowIcon(build_app_icon())
@@ -293,6 +312,9 @@ class MainWindow(QMainWindow):
                 api=api,
                 dispatcher=self._dispatcher,
                 on_pending_count_changed=self._update_approval_badge,
+                on_approval_decided=lambda: self.refresh_projects(
+                    refresh_active_view=False
+                ),
             )
             _add_workbench_tab("approvals", "审批中心", self.approvals_view)
 
@@ -339,6 +361,10 @@ class MainWindow(QMainWindow):
                 on_open_native_conversation=(
                     self._open_native_from_sessions if can_native else None
                 ),
+                on_project_scope_changed=self.set_project_scope,
+                on_create_project_requested=self._open_create_project_dialog,
+                on_manage_projects_requested=self._open_manage_projects_dialog,
+                on_projects_mutated=self._on_projects_mutated,
             )
             _add_workbench_tab("sessions", "协作者会话", self.sessions_view)
 
@@ -395,6 +421,10 @@ class MainWindow(QMainWindow):
                 on_open_native_conversation=(
                     self._open_native_from_collab if can_native else None
                 ),
+                on_project_scope_changed=self.set_project_scope,
+                on_create_project_requested=self._open_create_project_dialog,
+                on_manage_projects_requested=self._open_manage_projects_dialog,
+                on_projects_mutated=self._on_projects_mutated,
             )
             self._root_indices["collab"] = self._root_stage.addWidget(self.groups_view)
 
@@ -408,6 +438,10 @@ class MainWindow(QMainWindow):
                 on_return_to_workbench=self._return_to_workbench,
                 on_open_session_manage=self._open_session_in_workbench,
                 on_open_settings=lambda: self.select_tab("settings"),
+                on_project_scope_changed=self.set_project_scope,
+                on_create_project_requested=self._open_create_project_dialog,
+                on_manage_projects_requested=self._open_manage_projects_dialog,
+                on_projects_mutated=self._on_projects_mutated,
             )
             self._root_indices["native"] = self._root_stage.addWidget(self.native_view)
 
@@ -425,6 +459,14 @@ class MainWindow(QMainWindow):
         self._interaction_reconcile_timer.setInterval(15000)
         self._interaction_reconcile_timer.timeout.connect(
             self._reconcile_runtime_interactions_summary
+        )
+
+        # Coalesce bursty SSE `projects_updated` signals (e.g. concurrent Agent autonomous grouping)
+        self._projects_sse_timer = QTimer(self)
+        self._projects_sse_timer.setSingleShot(True)
+        self._projects_sse_timer.setInterval(150)
+        self._projects_sse_timer.timeout.connect(
+            lambda: self.refresh_projects(refresh_active_view=True)
         )
 
         self._sse_thread: SseSignalThread | None = None
@@ -449,6 +491,200 @@ class MainWindow(QMainWindow):
 
         self.refresh_pending_approvals_badge(notify_on_increase=False)
         self._reconcile_runtime_interactions_summary()
+        self.refresh_projects(refresh_active_view=False)
+
+    # ------------------------------------------------------------------
+    # Unified Project Scope & Projects Snapshot Coordination (3 Views)
+    # ------------------------------------------------------------------
+
+    @property
+    def project_scope(self) -> ProjectScope:
+        return self._project_scope
+
+    @property
+    def projects_snapshot(self) -> ProjectsSnapshot:
+        return self._projects_snapshot
+
+    def set_project_scope(
+        self, scope: ProjectScope, *, notice: str | None = None
+    ) -> None:
+        self._pending_switch_project_id = None
+        self._project_scope = scope
+        root = self.active_root_page()
+        sessions_active = (
+            root == "workbench"
+            and self.sessions_view is not None
+            and self._workbench_stack.currentIndex()
+            == self._workbench_indices.get("sessions")
+        )
+        if self.groups_view is not None:
+            if root == "collab":
+                self._project_dirty_views.discard("collab")
+                self.groups_view.set_project_context(
+                    scope, self._projects_snapshot, refresh=True, notice=notice
+                )
+            else:
+                self._project_dirty_views.add("collab")
+                self.groups_view.set_project_context(
+                    scope, self._projects_snapshot, refresh=False, notice=notice
+                )
+        if self.sessions_view is not None:
+            if sessions_active:
+                self._project_dirty_views.discard("sessions")
+                self.sessions_view.set_project_context(
+                    scope, self._projects_snapshot, refresh=True, notice=notice
+                )
+            else:
+                self._project_dirty_views.add("sessions")
+                self.sessions_view.set_project_context(
+                    scope, self._projects_snapshot, refresh=False, notice=notice
+                )
+        if self.native_view is not None:
+            if root == "native":
+                self._project_dirty_views.discard("native")
+                self.native_view.set_project_context(
+                    scope, self._projects_snapshot, refresh=True, notice=notice
+                )
+            else:
+                self._project_dirty_views.add("native")
+                self.native_view.set_project_context(
+                    scope, self._projects_snapshot, refresh=False, notice=notice
+                )
+
+    def refresh_projects(
+        self,
+        *,
+        refresh_active_view: bool = False,
+        switch_to_project_id: str | None = None,
+    ) -> None:
+        if not self._can_manage_projects:
+            return
+        if switch_to_project_id:
+            self._pending_switch_project_id = switch_to_project_id
+        self._projects_seq += 1
+        seq = self._projects_seq
+
+        def _work() -> dict[str, Any]:
+            return self._api.list_control_projects()
+
+        def _ok(res: dict[str, Any]) -> None:
+            if seq != self._projects_seq:
+                return
+            prev_snapshot = self._projects_snapshot
+            snapshot = ProjectsSnapshot.from_api_payload(res)
+            self._projects_snapshot = snapshot
+
+            target_switch_pid = self._pending_switch_project_id
+            if target_switch_pid and snapshot.by_id(target_switch_pid) is not None:
+                self._pending_switch_project_id = None
+                self.set_project_scope(ProjectScope.for_project(target_switch_pid))
+                return
+
+            # Deleted-project auto-fallback: switch cleanly to `all` with non-blocking notice,
+            # preserving any currently open chat or native transcript scroll position!
+            if (
+                self._project_scope.kind == "project"
+                and snapshot.by_id(self._project_scope.project_id) is None
+            ):
+                old_rec = prev_snapshot.by_id(self._project_scope.project_id)
+                old_name = (
+                    old_rec.name
+                    if old_rec is not None
+                    else str(self._project_scope.project_id)
+                )
+                self.set_project_scope(
+                    ProjectScope.all_items(),
+                    notice=f"原项目「{old_name}」已被删除，作用域已自动切回「全部」，当前阅读位置已保留。",
+                )
+                return
+
+            root = self.active_root_page()
+            sessions_active = (
+                root == "workbench"
+                and self.sessions_view is not None
+                and self._workbench_stack.currentIndex()
+                == self._workbench_indices.get("sessions")
+            )
+            if self.groups_view is not None:
+                if refresh_active_view and root != "collab":
+                    self._project_dirty_views.add("collab")
+                elif refresh_active_view and root == "collab":
+                    self._project_dirty_views.discard("collab")
+                self.groups_view.set_project_context(
+                    self._project_scope,
+                    snapshot,
+                    refresh=(refresh_active_view and root == "collab"),
+                )
+            if self.sessions_view is not None:
+                if refresh_active_view and not sessions_active:
+                    self._project_dirty_views.add("sessions")
+                elif refresh_active_view and sessions_active:
+                    self._project_dirty_views.discard("sessions")
+                self.sessions_view.set_project_context(
+                    self._project_scope,
+                    snapshot,
+                    refresh=(refresh_active_view and sessions_active),
+                )
+            if self.native_view is not None:
+                if refresh_active_view and root != "native":
+                    self._project_dirty_views.add("native")
+                elif refresh_active_view and root == "native":
+                    self._project_dirty_views.discard("native")
+                self.native_view.set_project_context(
+                    self._project_scope,
+                    snapshot,
+                    refresh=(refresh_active_view and root == "native"),
+                )
+
+        self._dispatcher.submit(_work, on_success=_ok)
+
+    def _on_projects_mutated(self, switch_to_project_id: str | None = None) -> None:
+        self.refresh_projects(
+            refresh_active_view=True,
+            switch_to_project_id=switch_to_project_id,
+        )
+
+    def _open_create_project_dialog(self) -> None:
+        if not self._can_manage_projects:
+            return
+        raw_name, ok = QInputDialog.getText(
+            self,
+            "新建项目",
+            "输入新项目名称（单行，最多 64 字符；项目为公共辅助组织，不影响权限、上下文与投递）：",
+        )
+        if not ok:
+            return
+        name = validate_project_name(raw_name)
+        if name is None:
+            QMessageBox.warning(
+                self, "名称无效", "项目名称不能为空，且须为单行、最多 64 字符。"
+            )
+            return
+        op_id = generate_operation_id("op_prj_new")
+        self._dispatcher.submit(
+            lambda: self._api.create_control_project(operation_id=op_id, name=name),
+            on_success=lambda res: self._on_projects_mutated(
+                str(res.get("project_id") or "") or None
+            ),
+            on_error=lambda e: QMessageBox.warning(
+                self, "新建项目失败", format_client_error(e)
+            ),
+        )
+
+    def _open_manage_projects_dialog(self) -> None:
+        if not self._can_manage_projects:
+            return
+        dlg = ProjectManagementDialog(
+            api=self._api,
+            dispatcher=self._dispatcher,
+            snapshot=self._projects_snapshot,
+            on_projects_changed=lambda: self.refresh_projects(refresh_active_view=True),
+            parent=self,
+        )
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 
     # ------------------------------------------------------------------
     # Public Navigation & RootStage API
@@ -467,6 +703,11 @@ class MainWindow(QMainWindow):
     def select_tab(self, key: str) -> None:
         if key == "groups" and self.groups_view is not None:
             self._switch_root("collab")
+            if "collab" in self._project_dirty_views:
+                self._project_dirty_views.discard("collab")
+                self.groups_view.set_project_context(
+                    self._project_scope, self._projects_snapshot, refresh=False
+                )
             self.groups_view.on_activated()
             return
         if key == "native_conversations" and self.native_view is not None:
@@ -478,6 +719,11 @@ class MainWindow(QMainWindow):
                 )
             )
             self._switch_root("native")
+            if "native" in self._project_dirty_views:
+                self._project_dirty_views.discard("native")
+                self.native_view.set_project_context(
+                    self._project_scope, self._projects_snapshot, refresh=False
+                )
             self.native_view.on_activated()
             return
         if key not in self._workbench_indices:
@@ -491,6 +737,8 @@ class MainWindow(QMainWindow):
             btn.setIcon(build_nav_icon(k, active=is_active))
             btn.style().unpolish(btn)
             btn.style().polish(btn)
+        if key == "sessions":
+            self._project_dirty_views.discard("sessions")
         self._refresh_workbench_tab(key)
 
     def open_native_conversation(
@@ -558,10 +806,19 @@ class MainWindow(QMainWindow):
     def _handle_native_return(self, origin: ReturnOrigin) -> None:
         if origin.root == "collab" and self.groups_view is not None:
             self._switch_root("collab")
+            dirty_collab = "collab" in self._project_dirty_views
+            if dirty_collab:
+                self._project_dirty_views.discard("collab")
+                self.groups_view.set_project_context(
+                    self._project_scope, self._projects_snapshot, refresh=False
+                )
             restored = self.groups_view.restore_view_state(self._saved_collab_state)
             if not restored:
                 # Chat may have been dissolved or hidden by privacy toggle — safe fallback refresh
                 self.groups_view.refresh_all()
+            elif dirty_collab:
+                # Silently refresh directory & detail tags without disturbing restored page/scroll
+                self.groups_view.on_activated()
             return
         target_tab = (
             origin.tab
@@ -714,6 +971,7 @@ class MainWindow(QMainWindow):
         sse.delivery_updated.connect(self._on_delivery_updated)
         sse.approval_updated.connect(self._on_approval_updated)
         sse.runtime_interaction_updated.connect(self._on_runtime_interaction_updated)
+        sse.projects_updated.connect(self._on_projects_updated)
         sse.session_invalidated.connect(self._handle_session_invalidated)
         self._sse_thread = sse
         sse.start()
@@ -721,6 +979,7 @@ class MainWindow(QMainWindow):
     def stop_background_tasks(self) -> None:
         self._fallback_timer.stop()
         self._interaction_reconcile_timer.stop()
+        self._projects_sse_timer.stop()
         if self._sse_thread is not None:
             self._sse_thread.request_stop()
             self._sse_thread.wait(3000)
@@ -742,6 +1001,7 @@ class MainWindow(QMainWindow):
             self.groups_view.handle_group_signal("")
         self.refresh_pending_approvals_badge(notify_on_increase=False)
         self._reconcile_runtime_interactions_summary()
+        self.refresh_projects(refresh_active_view=reconnecting)
 
     def _on_sse_disconnected(self, _reason: str) -> None:
         if not self._fallback_timer.isActive():
@@ -771,11 +1031,16 @@ class MainWindow(QMainWindow):
         ):
             self.runtime_interactions_view.refresh()
 
+    def _on_projects_updated(self) -> None:
+        self._projects_sse_timer.start()
+
     def _on_workspace_group_updated(self, chat_id: str) -> None:
+        self.refresh_projects(refresh_active_view=False)
         if self.groups_view is not None and self.active_root_page() == "collab":
             self.groups_view.handle_group_signal(chat_id)
 
     def _on_directory_updated(self) -> None:
+        self.refresh_projects(refresh_active_view=False)
         root = self.active_root_page()
         if root == "collab" and self.groups_view is not None:
             self.groups_view.handle_group_signal("")
@@ -808,8 +1073,15 @@ class MainWindow(QMainWindow):
 
     def _handle_session_invalidated(self) -> None:
         self.stop_background_tasks()
+        self._projects_seq += 1
+        self._project_scope = ProjectScope.all_items()
+        self._projects_snapshot = ProjectsSnapshot()
+        self._project_dirty_views.clear()
+        self._pending_switch_project_id = None
         if self.groups_view is not None:
             self.groups_view.clear_state()
+        if self.sessions_view is not None:
+            self.sessions_view.clear_state()
         if self.native_view is not None:
             self.native_view.clear_state()
         if self.runtime_interactions_view is not None:

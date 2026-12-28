@@ -105,9 +105,14 @@ from multi_agent_mcp.application.registry.probe_handler import (
     ProbeAgentRuntimeHandler,
     ProbeSessionWorkspaceHandler,
 )
+from multi_agent_mcp.application.registry.project_handlers import (
+    CollaborationProjects,
+    ControlProjectService,
+)
 from multi_agent_mcp.application.runtime_interaction import RuntimeInteractionService
 from multi_agent_mcp.bootstrap.settings import ServiceSettings
 from multi_agent_mcp.domain.canonical import now_ms, require_single_line_name
+from multi_agent_mcp.domain.model.chat import ChatKind
 from multi_agent_mcp.domain.model.common import MonotonicIdGenerator
 from multi_agent_mcp.domain.model.operator import OperatorCredential, OperatorStatus
 from multi_agent_mcp.domain.policy.history_visibility_policy import (
@@ -187,6 +192,7 @@ class ApplicationContainer:
             policy=self.policy,
         )
         self.instantiation = ManagedAgentInstantiation(
+            on_directory_updated=self._directory_updated,
             tx=self.tx,
             idempotency=self.idempotency,
             policy=self.policy,
@@ -201,7 +207,9 @@ class ApplicationContainer:
         )
         self.get_self_session = GetSelfSessionHandler(tx=self.tx)
         self.update_self_profile = UpdateSelfProfileHandler(
-            idempotency=self.idempotency
+            on_directory_updated=self._directory_updated,
+            on_projects_changed=self._projects_changed,
+            idempotency=self.idempotency,
         )
         self.delete_session = DeleteSessionHandler(
             idempotency=self.idempotency,
@@ -351,6 +359,9 @@ class ApplicationContainer:
             tx=self.tx,
             qualifier=self.qualifier,
         )
+        self.control_projects = ControlProjectService(
+            tx=self.tx, ids=self.ids, idempotency=self.idempotency, policy=self.policy
+        )
         self.control_group_audit = ControlPlaneGroupAuditHandler(
             tx=self.tx,
             blobs=self.blobs,
@@ -358,7 +369,16 @@ class ApplicationContainer:
         )
 
         # Chat Lifecycle Handlers
+        self.collaboration_projects = CollaborationProjects(
+            guard=self.permission_guard,
+            tx=self.tx,
+            idempotency=self.idempotency,
+            qualifier=self.qualifier,
+            on_change=self._projects_changed,
+        )
         self.create_chat = CreateChatHandler(
+            on_created=self._chat_created,
+            on_projects_changed=self._projects_changed,
             ids=self.ids,
             idempotency=self.idempotency,
             qualifier=self.qualifier,
@@ -479,6 +499,37 @@ class ApplicationContainer:
             on_approval_updated=self._approval_updated_callback,
         )
         self._rebind_approval_notifiers()
+
+    def _directory_updated(self) -> None:
+        if self.ui_event_broker is not None:
+            self.ui_event_broker.publish_directory_updated()
+
+    def _chat_created(
+        self, kind: ChatKind, chat_id: int, invited: tuple[str, ...]
+    ) -> None:
+        broker = self.ui_event_broker
+        if broker is None:
+            return
+        broker.publish_chat_updated(chat_id)
+        if kind is ChatKind.GROUP:
+            broker.publish_directory_updated(chat_id=chat_id)
+            for target_id in invited:
+                broker.publish_invitation_updated(
+                    chat_id=chat_id, target_agent_id=target_id
+                )
+            if invited:
+                broker.publish_delivery_updated(chat_id)
+        if kind is ChatKind.GROUP or self.policy.allow_control_plane_direct_chat_audit:
+            broker.publish_workspace_group_updated(chat_id)
+
+    def _projects_changed(self, kind: ChatKind | None) -> None:
+        if (
+            kind is ChatKind.DIRECT
+            and not self.policy.allow_control_plane_direct_chat_audit
+        ):
+            return
+        if self.ui_event_broker is not None:
+            self.ui_event_broker.publish_projects_updated()
 
     def _approval_updated_callback(self, request_id: str) -> None:
         if self.ui_event_broker is not None and hasattr(

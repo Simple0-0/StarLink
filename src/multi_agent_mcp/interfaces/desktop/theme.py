@@ -290,6 +290,95 @@ QPushButton[compact="true"] {
     padding: 4px 8px;
     min-width: 24px;
 }
+QPushButton#ProjectScopeTrigger {
+    background-color: #FFFFFF;
+    color: #1E293B;
+    border: 1px solid #CBD5E1;
+    border-radius: 7px;
+    padding: 4px 28px 4px 10px;
+    text-align: left;
+    font-weight: 500;
+    min-height: 22px;
+}
+QPushButton#ProjectScopeTrigger:hover {
+    border-color: #94A3B8;
+    background-color: #F8FAFC;
+}
+QPushButton#ProjectScopeTrigger[filtered="true"] {
+    background-color: #EFF6FF;
+    border-color: #93C5FD;
+    color: #1E40AF;
+    font-weight: 600;
+}
+QPushButton#ProjectScopeTrigger[tone="native"][filtered="true"] {
+    background-color: #F5F3FF;
+    border-color: #C4B5FD;
+    color: #4C1D95;
+    font-weight: 600;
+}
+QFrame#ProjectScopePopover {
+    background-color: #FFFFFF;
+    border: 1px solid #CBD5E1;
+    border-radius: 10px;
+}
+QFrame#ProjectScopeNoticeBar {
+    background-color: #FFFBEB;
+    border-bottom: 1px solid #FDE68A;
+}
+QFrame#ProjectScopeNoticeBar[tone="info"] {
+    background-color: #EFF6FF;
+    border-bottom: 1px solid #BFDBFE;
+}
+QFrame#DirBatchBar {
+    background-color: #EFF6FF;
+    border-top: 1px solid #BFDBFE;
+}
+QFrame#DirBatchBar[tone="native"] {
+    background-color: #F5F3FF;
+    border-top: 1px solid #DDD6FE;
+}
+QLabel#DirBatchCount {
+    color: #0F172A;
+    font-size: 12px;
+    font-weight: 600;
+}
+QLabel#DirBatchCount[cross_page="true"] {
+    color: #B45309;
+    font-size: 12px;
+    font-weight: 700;
+}
+QFrame#DirBatchBar QPushButton {
+    padding: 3px 6px;
+    min-height: 24px;
+    font-size: 12px;
+}
+QFrame#DirPagerBar {
+    background-color: #F8FAFC;
+    border-top: 1px solid #E2E8F0;
+}
+QFrame#DirPagerBar QPushButton {
+    padding: 2px 5px;
+    min-height: 24px;
+    font-size: 12px;
+}
+QLabel#ProjectChip {
+    background-color: #F1F5F9;
+    border: 1px solid #E2E8F0;
+    border-radius: 5px;
+    color: #334155;
+    padding: 1px 6px;
+    font-size: 11px;
+    font-weight: 500;
+}
+QLabel#ProjectChipMulti {
+    background-color: #EEF2FF;
+    border: 1px solid #C7D2FE;
+    border-radius: 5px;
+    color: #3730A3;
+    padding: 1px 6px;
+    font-size: 11px;
+    font-weight: 600;
+}
 QWidget#ReadingStage {
     background-color: #FFFFFF;
 }

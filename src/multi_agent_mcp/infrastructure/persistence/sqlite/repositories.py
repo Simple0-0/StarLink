@@ -77,6 +77,7 @@ from multi_agent_mcp.domain.model.message import (
     CommandLedgerEntry,
 )
 from multi_agent_mcp.domain.model.operator import OperatorCredential, OperatorStatus
+from multi_agent_mcp.domain.model.project import ProjectScope
 from multi_agent_mcp.domain.model.ticket import (
     AccessTicket,
     AgentEnrollmentToken,
@@ -84,11 +85,18 @@ from multi_agent_mcp.domain.model.ticket import (
     TicketOrigin,
     TicketStatus,
 )
+from multi_agent_mcp.domain.ports.repositories import ControlChatEntry, DirectoryMember
+from multi_agent_mcp.infrastructure.persistence.sqlite.projects import project_filter
 
 
 def _require_updated(cursor: sqlite3.Cursor, *, entity: str) -> None:
     if cursor.rowcount != 1:
         raise ConflictError(f"Optimistic concurrency conflict while updating {entity}.")
+
+
+def _directory_pattern(keyword: str) -> str:
+    literal = keyword.strip().replace("!", "!!").replace("%", "!%").replace("_", "!_")
+    return f"%{literal}%"
 
 
 def _translate_integrity_error(
@@ -1149,6 +1157,7 @@ class SqliteAgentSessionRepository:
     def list_sessions(
         self,
         *,
+        project_scope: ProjectScope | None = None,
         agent_id: int | None = None,
         enrollment_id: str | None = None,
         discoverable_only: bool = False,
@@ -1159,6 +1168,8 @@ class SqliteAgentSessionRepository:
     ) -> tuple[AgentSession, ...]:
         clauses = ["session_id > ?"]
         params: list[Any] = [after_id]
+        if project_scope is not None:
+            project_filter("session", project_scope, clauses, params)
         if agent_id is not None:
             clauses.append("agent_id = ?")
             params.append(agent_id)
@@ -1169,7 +1180,13 @@ class SqliteAgentSessionRepository:
             clauses.append("discoverable = 1")
         if active_only:
             clauses.append("status = 'active'")
-        if keyword and keyword.strip():
+        if keyword and keyword.strip() and project_scope is not None:
+            like = _directory_pattern(keyword)
+            clauses.append(
+                "(name LIKE ? ESCAPE '!' OR description LIKE ? ESCAPE '!' OR 'ses_'||session_id = ?)"
+            )
+            params.extend([like, like, keyword.strip()])
+        elif keyword and keyword.strip():
             like = f"%{keyword.strip()}%"
             clauses.append("(name LIKE ? OR description LIKE ?)")
             params.extend([like, like])
@@ -1741,20 +1758,33 @@ class SqliteChatRepository:
     def __init__(self, conn: sqlite3.Connection) -> None:
         self._conn = conn
 
-    def _row_to_model(self, row: sqlite3.Row) -> Chat:
+    def _row_to_model(
+        self,
+        row: sqlite3.Row,
+        *,
+        participants: tuple[DirectoryMember, ...] | None = None,
+    ) -> Chat:
         kind = ChatKind(str(row["chat_kind"]))
         if kind is ChatKind.DIRECT:
             title = row["title"]
             if title is None:
-                peers = self._conn.execute(
-                    "SELECT s.name FROM chat_member m LEFT JOIN agent_session s ON s.session_id=m.session_id WHERE m.chat_id=? ORDER BY m.member_id",
-                    (row["chat_id"],),
-                ).fetchall()
-                if len(peers) != 2:
+                if participants is None:
+                    names = [
+                        r[0] or "已删除"
+                        for r in self._conn.execute(
+                            "SELECT s.name FROM chat_member m LEFT JOIN agent_session s ON s.session_id=m.session_id WHERE m.chat_id=? ORDER BY m.member_id",
+                            (row["chat_id"],),
+                        )
+                    ]
+                else:
+                    names = [
+                        p.session.name if p.session else "已删除" for p in participants
+                    ]
+                if len(names) != 2:
                     raise PersistenceError(
                         "Direct chat must contain two peer identities."
                     )
-                title = default_direct_title(*(peer[0] or "已删除" for peer in peers))
+                title = default_direct_title(*names)
             return DirectChat(
                 chat_id=int(row["chat_id"]),
                 title=title,
@@ -1894,11 +1924,16 @@ class SqliteChatRepository:
         chat_kind: ChatKind | None = ChatKind.GROUP,
         status: str | None = None,
         keyword: str | None = None,
-        after_id: int = 0,
+        before_id: int | None = None,
+        project_scope: ProjectScope,
         limit: int = 100,
-    ) -> tuple[Chat, ...]:
-        clauses = ["chat_id > ?"]
-        params: list[Any] = [after_id]
+    ) -> tuple[ControlChatEntry, ...]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        project_filter("chat", project_scope, clauses, params)
+        if before_id is not None:
+            clauses.append("chat_id < ?")
+            params.append(before_id)
         if chat_kind is not None:
             clauses.append("chat_kind = ?")
             params.append(chat_kind.value)
@@ -1908,22 +1943,90 @@ class SqliteChatRepository:
         else:
             clauses.append("status IN ('active', 'closed')")
         if keyword and keyword.strip():
-            like = f"%{keyword.strip()}%"
-            clauses.append(
-                "(title LIKE ? OR description LIKE ? OR (title IS NULL AND EXISTS(SELECT 1 FROM chat_member cm JOIN agent_session s ON s.session_id=cm.session_id WHERE cm.chat_id=chat.chat_id AND s.name LIKE ?)))"
-            )
-            params.extend([like, like, like])
+            like = _directory_pattern(keyword)
+            clauses.append("""
+                (title LIKE ? ESCAPE '!' OR description LIKE ? ESCAPE '!'
+                 OR 'cht_'||chat_id = ? OR EXISTS (
+                     SELECT 1 FROM chat_member cm JOIN agent_session s ON s.session_id=cm.session_id
+                     WHERE cm.chat_id=chat.chat_id AND (chat.chat_kind='direct' OR cm.status='active')
+                       AND s.name LIKE ? ESCAPE '!'
+                 ))
+            """)
+            params.extend([like, like, keyword.strip(), like])
         params.append(limit)
+        # Page first. Read only the visible preview, without loading messages' attachments.
         rows = self._conn.execute(
-            f"SELECT * FROM chat WHERE {' AND '.join(clauses)} "
-            "ORDER BY updated_at_ms DESC, chat_id DESC LIMIT ?",
+            f"""
+            WITH page AS (
+                SELECT * FROM chat WHERE {" AND ".join(clauses)} ORDER BY chat_id DESC LIMIT ?
+            )
+            SELECT p.*,w.cooldown_until_ms,
+                (SELECT count(*) FROM chat_message WHERE chat_id=p.chat_id) AS messages,
+                (SELECT count(*) FROM (SELECT 1 FROM chat_invitation
+                    WHERE chat_id=p.chat_id AND status='pending' LIMIT 200)) AS pending,
+                m.sent_at_ms AS latest_ms, substr(m.content_text,1,120) AS preview
+            FROM page p LEFT JOIN chat_wakeup_state w ON w.chat_id=p.chat_id
+            LEFT JOIN chat_message m ON m.message_id=(
+                SELECT message_id FROM chat_message WHERE chat_id=p.chat_id
+                ORDER BY event_sequence DESC LIMIT 1)
+            ORDER BY p.chat_id DESC
+        """,
             params,
         ).fetchall()
-        return tuple(self._row_to_model(r) for r in rows)
+        if not rows:
+            return ()
+        participants: dict[int, list[DirectoryMember]] = {
+            row["chat_id"]: [] for row in rows
+        }
+        # Retain both direct peers even after closure, but only current group members.
+        members = self._conn.execute(
+            f"""
+            SELECT cm.*,s.name AS session_name,a.agent_id,a.name AS agent_name
+            FROM chat_member cm JOIN chat c ON c.chat_id=cm.chat_id
+            LEFT JOIN agent_session s ON s.session_id=cm.session_id
+            LEFT JOIN registered_agent a ON a.agent_id=s.agent_id
+            WHERE cm.chat_id IN ({",".join("?" for _ in rows)})
+              AND (c.chat_kind='direct' OR cm.status='active')
+            ORDER BY cm.chat_id,cm.member_id
+        """,
+            tuple(participants),
+        )
+        for row in members:
+            participants[row["chat_id"]].append(
+                DirectoryMember(
+                    _chat_member_from_row(row),
+                    NamedEntityRef.of(
+                        row["session_name"], row["session_id"], entity_kind="session"
+                    )
+                    if row["session_name"] is not None
+                    else None,
+                    NamedEntityRef.of(
+                        row["agent_name"], row["agent_id"], entity_kind="agent"
+                    )
+                    if row["agent_id"] is not None
+                    else None,
+                )
+            )
+        entries = []
+        for row in rows:
+            people = tuple(participants[row["chat_id"]])
+            entries.append(
+                ControlChatEntry(
+                    chat=self._row_to_model(row, participants=people),
+                    participants=people,
+                    message_count=row["messages"],
+                    last_message_at_ms=row["latest_ms"],
+                    last_message_preview=row["preview"],
+                    pending_invitation_count=row["pending"],
+                    cooldown_until_ms=row["cooldown_until_ms"],
+                )
+            )
+        return tuple(entries)
 
     def list_accessible_for_principal(
         self,
         *,
+        project_scope: ProjectScope | None = None,
         principal: Principal,
         chat_kind: ChatKind | None = None,
         keyword: str | None = None,
@@ -1937,6 +2040,8 @@ class SqliteChatRepository:
             "c.chat_id > ?",
         ]
         params: list[Any] = [principal.session_id_int, after_id]
+        if project_scope is not None:
+            project_filter("chat", project_scope, clauses, params, chat_alias="c")
         if chat_kind is not None:
             clauses.append("c.chat_kind = ?")
             params.append(chat_kind.value)
@@ -1957,27 +2062,25 @@ class SqliteChatRepository:
         return tuple(self._row_to_model(r) for r in rows)
 
 
+def _chat_member_from_row(row: sqlite3.Row) -> ChatMember:
+    return ChatMember(
+        member_id=int(row["member_id"]),
+        chat_id=int(row["chat_id"]),
+        principal=Principal.agent_session(int(row["session_id"])),
+        role=MemberRole(str(row["role"])),
+        can_speak=bool(int(row["can_speak"])),
+        status=MemberStatus(str(row["status"])),
+        joined_after_sequence=int(row["joined_after_sequence"]),
+        read_through_sequence=int(row["read_through_sequence"]),
+        joined_at_ms=int(row["joined_at_ms"]),
+        left_at_ms=(int(row["left_at_ms"]) if row["left_at_ms"] is not None else None),
+        version=int(row["version"]),
+    )
+
+
 class SqliteMemberRepository:
     def __init__(self, conn: sqlite3.Connection) -> None:
         self._conn = conn
-
-    @staticmethod
-    def _row_to_model(row: sqlite3.Row) -> ChatMember:
-        return ChatMember(
-            member_id=int(row["member_id"]),
-            chat_id=int(row["chat_id"]),
-            principal=Principal.agent_session(int(row["session_id"])),
-            role=MemberRole(str(row["role"])),
-            can_speak=bool(int(row["can_speak"])),
-            status=MemberStatus(str(row["status"])),
-            joined_after_sequence=int(row["joined_after_sequence"]),
-            read_through_sequence=int(row["read_through_sequence"]),
-            joined_at_ms=int(row["joined_at_ms"]),
-            left_at_ms=(
-                int(row["left_at_ms"]) if row["left_at_ms"] is not None else None
-            ),
-            version=int(row["version"]),
-        )
 
     def insert(self, member: ChatMember) -> None:
         try:
@@ -2040,7 +2143,7 @@ class SqliteMemberRepository:
             "SELECT * FROM chat_member WHERE chat_id = ? AND member_id = ?",
             (chat_id, member_id),
         ).fetchone()
-        return self._row_to_model(row) if row is not None else None
+        return _chat_member_from_row(row) if row is not None else None
 
     def get_by_principal(
         self, *, chat_id: int, principal: Principal
@@ -2049,7 +2152,7 @@ class SqliteMemberRepository:
             "SELECT * FROM chat_member WHERE chat_id = ? AND session_id = ?",
             (chat_id, principal.session_id_int),
         ).fetchone()
-        return self._row_to_model(row) if row is not None else None
+        return _chat_member_from_row(row) if row is not None else None
 
     def current_names(self, *, chat_id: int) -> dict[int, str]:
         """Read names in the same transaction as membership and send authorization."""
@@ -2073,7 +2176,7 @@ class SqliteMemberRepository:
                 "SELECT * FROM chat_member WHERE chat_id = ? ORDER BY member_id ASC",
                 (chat_id,),
             ).fetchall()
-        return tuple(self._row_to_model(r) for r in rows)
+        return tuple(_chat_member_from_row(r) for r in rows)
 
     def count_active_chats_for_principal(self, principal: Principal) -> int:
         row = self._conn.execute(

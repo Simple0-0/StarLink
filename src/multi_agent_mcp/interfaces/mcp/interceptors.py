@@ -160,6 +160,20 @@ class McpGovernanceMiddleware:
             args = raw_arguments if isinstance(raw_arguments, dict) else {}
 
             # FastMCP pre-parses JSON inside strings. Require the actual wire object.
+            for key in ("project_ids", "add_project_ids", "remove_project_ids"):
+                if key in args and (
+                    not isinstance(args[key], list)
+                    or not all(isinstance(value, str) for value in args[key])
+                ):
+                    return _error_call_result(
+                        DomainErrorCode.INVALID_ARGUMENT.value,
+                        f"{key} must be an array of project IDs.",
+                    )
+            if "project_id" in args and not isinstance(args["project_id"], str):
+                return _error_call_result(
+                    DomainErrorCode.INVALID_ARGUMENT.value,
+                    "project_id must be a project ID.",
+                )
             if tool_name == "agent_instantiate":
                 extras = args.get("additional_workspaces", [])
                 if (

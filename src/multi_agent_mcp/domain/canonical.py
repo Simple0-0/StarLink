@@ -38,6 +38,7 @@ ENTITY_ID_PREFIXES: dict[str, str] = {
     "member": "mbr_",
     "message": "msg_",
     "session": "ses_",
+    "project": "prj_",
 }
 
 

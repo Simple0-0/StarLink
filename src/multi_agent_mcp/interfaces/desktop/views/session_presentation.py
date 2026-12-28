@@ -8,8 +8,11 @@ from __future__ import annotations
 
 from typing import Any
 
+from multi_agent_mcp.domain.errors import ValidationError
 from multi_agent_mcp.domain.model.delivery import ExecutionStatus
+from multi_agent_mcp.domain.model.project import parse_directory_id
 from multi_agent_mcp.interfaces.desktop.api_client import DesktopApiClient
+from multi_agent_mcp.interfaces.desktop.views.project_state import parse_project_refs
 
 WAKEUP_MODE_LABELS: dict[str, str] = {
     "sdk_driver": "自动接收 · 托管",
@@ -151,51 +154,80 @@ def fetch_all_sessions(
     api: DesktopApiClient,
     *,
     active_only: bool = False,
-    page_limit: int = 100,
+    keyword: str | None = None,
+    project_scope: str = "all",
+    project_id: str | None = None,
+    page_limit: int = 200,
 ) -> list[dict[str, Any]]:
-    """Fetch complete session directory using live ascending `after_id` pagination.
+    """Fetch complete session directory using v15 ascending `after_id -> next_after_id` pagination.
 
-    - No arbitrary page-count cap (traverses until a short batch `< page_limit`).
-    - Explicitly raises `RuntimeError` if server cursor fails to advance on a full page,
-      preventing silent truncation or infinite loops.
+    - Strictly requires v15 response keys (`sessions`, `next_after_id`), valid session IDs,
+      and mandatory `projects` array (never silently swallows legacy responses).
+    - Validates strictly ascending numeric `ses_<pos_int>` cursor progression.
     """
-    if page_limit <= 0:
-        raise ValueError("page_limit must be positive")
+    if page_limit <= 0 or page_limit > 200:
+        raise ValueError("page_limit must be in 1..200")
 
     collected: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     after_id: str | None = None
+    prev_cursor_num: int | None = None
 
     while True:
         res = api.list_sessions(
             active_only=active_only,
+            keyword=keyword,
             after_id=after_id,
+            project_scope=project_scope,
+            project_id=project_id if project_scope == "project" else None,
             limit=page_limit,
         )
-        batch = list(res.get("sessions") or [])
-        if not batch:
-            break
-
-        added_in_batch = 0
-        last_id: str | None = None
-        for item in batch:
-            sid = str((item.get("session") or {}).get("id") or "")
-            if sid:
-                last_id = sid
-                if sid not in seen_ids:
-                    seen_ids.add(sid)
-                    collected.append(item)
-                    added_in_batch += 1
-            else:
-                raise RuntimeError("协作者目录的记录缺少会话 ID，无法继续。")
-
-        if len(batch) < page_limit:
-            break
-
-        if not last_id or last_id == after_id or added_in_batch == 0:
+        if not isinstance(res, dict) or not isinstance(res.get("sessions"), list):
+            raise RuntimeError("协作者目录响应格式非法：缺少 sessions 列表。")
+        if "next_after_id" not in res:
             raise RuntimeError(
-                f"会话分页游标异常：after_id={after_id!r} 未向前推进，已中止以避免死循环或漏项。"
+                "协作者目录响应缺少 next_after_id 字段（疑似不兼容旧协议）。"
             )
-        after_id = last_id
+
+        batch = res["sessions"]
+        for item in batch:
+            if not isinstance(item, dict):
+                raise RuntimeError("协作者目录包含非对象记录。")
+            sref = item.get("session")
+            if not isinstance(sref, dict) or not isinstance(sref.get("id"), str):
+                raise RuntimeError("协作者目录的记录缺少会话 ID，无法继续。")
+            sid = sref["id"]
+            try:
+                parse_directory_id(sid, "session")
+            except ValidationError as exc:
+                raise RuntimeError(
+                    f"协作者目录记录 session.id 格式非法：{sid!r}"
+                ) from exc
+            item["projects"] = parse_project_refs(
+                item, context=f"协作者目录记录 ({sid})"
+            )
+            if sid not in seen_ids:
+                seen_ids.add(sid)
+                collected.append(item)
+
+        next_after = res["next_after_id"]
+        if next_after is None:
+            break
+        if not isinstance(next_after, str) or not next_after:
+            raise RuntimeError(f"会话分页游标非法：next_after_id={next_after!r}")
+        if not batch:
+            raise RuntimeError(
+                f"会话分页游标异常：空页却返回 next_after_id={next_after!r}。"
+            )
+        try:
+            next_num = parse_directory_id(next_after, "session")
+        except ValidationError as exc:
+            raise RuntimeError(f"会话分页游标格式非法：{next_after!r} ({exc})") from exc
+        if prev_cursor_num is not None and next_num <= prev_cursor_num:
+            raise RuntimeError(
+                f"会话分页游标异常：after_id={after_id!r} -> next_after_id={next_after!r} 未严格递增推进，已中止以避免死循环或漏项。"
+            )
+        prev_cursor_num = next_num
+        after_id = next_after
 
     return collected

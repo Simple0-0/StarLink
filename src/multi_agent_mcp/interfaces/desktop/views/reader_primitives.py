@@ -259,6 +259,7 @@ class ScrollPositionTracker(QObject):
         super().__init__(scroll_area)
         self._scroll = scroll_area
         self._target: QWidget | None = None
+        self._active: bool = False
         self._settle = QTimer(self, singleShot=True, interval=180)
         self._settle.timeout.connect(self._finish)
         bar = scroll_area.verticalScrollBar()
@@ -271,33 +272,50 @@ class ScrollPositionTracker(QObject):
         return bar.maximum() - bar.value() <= threshold_px
 
     def cancel(self) -> None:
+        self._active = False
         self._settle.stop()
         self._target = None
 
     def _apply(self) -> None:
+        content = self._scroll.widget()
+        if content is not None and content.layout() is not None:
+            content.layout().activate()
         if self._target is None:
             bar = self._scroll.verticalScrollBar()
             bar.setValue(bar.maximum())
         elif self._target.isVisibleTo(self._scroll):
             self._scroll.ensureWidgetVisible(self._target, 0, 48)
 
-    def _finish(self) -> None:
+    def _apply_after_layout(self) -> None:
+        if not self._active:
+            return
         self._apply()
+        self._settle.start()
+
+    def _finish(self) -> None:
+        if self._active:
+            self._apply()
+        self._active = False
         self._target = None
 
     def _on_range_changed(self) -> None:
-        if self._settle.isActive():
+        if self._active:
             self._apply()
+            self._settle.start()
 
     def scroll_to_bottom(self) -> None:
         self._target = None
-        self._settle.start()
+        self._active = True
+        self._settle.stop()
         self._apply()
+        QTimer.singleShot(0, self._apply_after_layout)
 
     def scroll_to_widget(self, widget: QWidget) -> None:
         self._target = widget
-        self._settle.start()
+        self._active = True
+        self._settle.stop()
         self._apply()
+        QTimer.singleShot(0, self._apply_after_layout)
 
     def set_value(self, value: int) -> None:
         self.cancel()

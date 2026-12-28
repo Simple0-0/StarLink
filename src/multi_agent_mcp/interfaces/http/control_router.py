@@ -31,6 +31,7 @@ from multi_agent_mcp.application.registry.lease_stream_registry import LeaseWait
 from multi_agent_mcp.application.registry.operator_handlers import (
     serialize_operator_credential,
 )
+from multi_agent_mcp.application.registry.project_handlers import ProjectSelection
 from multi_agent_mcp.bootstrap.container import ApplicationContainer
 from multi_agent_mcp.domain.canonical import (
     canonical_json_str,
@@ -38,7 +39,6 @@ from multi_agent_mcp.domain.canonical import (
     format_entity_id,
     now_ms,
     parse_entity_id,
-    parse_optional_after_id,
 )
 from multi_agent_mcp.domain.diagnostics import sanitize_diagnostic_text
 from multi_agent_mcp.domain.errors import (
@@ -46,10 +46,16 @@ from multi_agent_mcp.domain.errors import (
     DomainError,
     DomainErrorCode,
     NotFoundError,
+    ValidationError,
 )
 from multi_agent_mcp.domain.model.chat import ChatKind, ChatStatus
 from multi_agent_mcp.domain.model.common import NamedEntityRef
 from multi_agent_mcp.domain.model.delivery import ChatWakeupState, DeliveryStatus
+from multi_agent_mcp.domain.model.project import (
+    ProjectScope,
+    parse_directory_id,
+    parse_project_ids,
+)
 from multi_agent_mcp.domain.model.runtime_interaction import InteractionKind
 from multi_agent_mcp.domain.model.ticket import TicketStatus
 from multi_agent_mcp.interfaces.http.collab_router import build_collab_router
@@ -135,6 +141,69 @@ def _http_status_for_error(code: DomainErrorCode) -> int:
     return 500
 
 
+def _project_scope(
+    mode: Literal["all", "unassigned", "project"], project_id: str | None
+) -> ProjectScope:
+    return ProjectScope(
+        mode,
+        parse_directory_id(project_id, "project") if project_id is not None else None,
+    )
+
+
+def _selection_ids(ids: list[str], kind: Literal["session", "chat"]) -> tuple[int, ...]:
+    return tuple(sorted({parse_directory_id(raw, kind) for raw in ids}))
+
+
+class _MemberChoice(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    member_id: str
+    joined_after_sequence: int
+
+
+class _ProjectItems(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    operation_id: str
+    session_ids: list[str] = Field(default_factory=list)
+    chat_ids: list[str] = Field(default_factory=list)
+    members: list[_MemberChoice] = Field(default_factory=list)
+
+    def selection(self) -> ProjectSelection:
+        return ProjectSelection(
+            chat_ids=_selection_ids(self.chat_ids, "chat"),
+            session_ids=_selection_ids(self.session_ids, "session"),
+            members=tuple(
+                sorted(
+                    {
+                        (
+                            parse_directory_id(m.member_id, "member"),
+                            m.joined_after_sequence,
+                        )
+                        for m in self.members
+                    }
+                )
+            ),
+        )
+
+
+class _CreateProject(_ProjectItems):
+    name: str
+
+
+class _ChangeMemberships(_ProjectItems):
+    add_project_ids: list[str] = Field(default_factory=list)
+    remove_project_ids: list[str] = Field(default_factory=list)
+
+
+class _ProjectVersion(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    operation_id: str
+    expected_version: int
+
+
+class _RenameProject(_ProjectVersion):
+    name: str
+
+
 class _NamedRefBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: str
@@ -192,6 +261,7 @@ class _DeleteNamedEntityBody(BaseModel):
 
 
 class _CreateSessionBody(BaseModel):
+    project_ids: list[str] = Field(default_factory=list)
     model_config = ConfigDict(extra="forbid")
     operation_id: str
     agent: _NamedRefBody
@@ -414,6 +484,7 @@ def _control_capabilities_summary(
         "can_manage_agents": True,
         "can_manage_approvals": True,
         "can_manage_operators": True,
+        "can_manage_projects": True,
         "can_manage_sessions": True,
         "can_manage_tickets": True,
         "can_observe_direct_chats": allow_direct_chat_audit,
@@ -434,6 +505,7 @@ def _session_capabilities_summary() -> dict[str, bool]:
         "can_manage_agents": False,
         "can_manage_approvals": False,
         "can_manage_operators": False,
+        "can_manage_projects": False,
         "can_manage_sessions": False,
         "can_manage_tickets": False,
         "can_observe_direct_chats": False,
@@ -1364,6 +1436,7 @@ def build_control_plane_app(
         caller = _auth_control(request)
         res = container.create_session.handle(
             initial_prompt=body.initial_prompt,
+            project_ids=body.project_ids,
             caller=caller,
             operation_id=body.operation_id,
             agent_ref=body.agent.to_domain(),
@@ -1379,6 +1452,71 @@ def build_control_plane_app(
         event_broker.publish_directory_updated()
         return {"ok": True, **res}
 
+    def _project_result(result: tuple[dict[str, Any], bool]) -> dict[str, Any]:
+        receipt, replayed = result
+        if not replayed:
+            event_broker.publish_projects_updated()
+        return {"ok": True, "replayed": replayed, **receipt}
+
+    @router.get("/control/projects")
+    def list_projects(request: Request) -> dict[str, Any]:
+        return {
+            "ok": True,
+            **container.control_projects.directory(_auth_control(request)),
+        }
+
+    @router.post("/control/projects")
+    def create_project(request: Request, body: _CreateProject) -> dict[str, Any]:
+        return _project_result(
+            container.control_projects.create(
+                caller=_auth_control(request),
+                operation_id=body.operation_id,
+                name=body.name,
+                selection=body.selection(),
+            )
+        )
+
+    @router.post("/control/projects/assign")
+    def change_project_memberships(
+        request: Request, body: _ChangeMemberships
+    ) -> dict[str, Any]:
+        return _project_result(
+            container.control_projects.assign(
+                caller=_auth_control(request),
+                operation_id=body.operation_id,
+                selection=body.selection(),
+                add=parse_project_ids(body.add_project_ids),
+                remove=parse_project_ids(body.remove_project_ids),
+            )
+        )
+
+    @router.patch("/control/projects/{project_id}")
+    def rename_project(
+        request: Request, project_id: str, body: _RenameProject
+    ) -> dict[str, Any]:
+        return _project_result(
+            container.control_projects.rename(
+                caller=_auth_control(request),
+                operation_id=body.operation_id,
+                project_id=parse_directory_id(project_id, "project"),
+                expected_version=body.expected_version,
+                name=body.name,
+            )
+        )
+
+    @router.delete("/control/projects/{project_id}")
+    def delete_project(
+        request: Request, project_id: str, body: _ProjectVersion
+    ) -> dict[str, Any]:
+        return _project_result(
+            container.control_projects.delete(
+                caller=_auth_control(request),
+                operation_id=body.operation_id,
+                project_id=parse_directory_id(project_id, "project"),
+                expected_version=body.expected_version,
+            )
+        )
+
     @router.get("/sessions")
     def list_sessions_admin(
         request: Request,
@@ -1388,15 +1526,21 @@ def build_control_plane_app(
         active_only: bool = True,
         keyword: str | None = None,
         after_id: str | None = None,
+        project_scope: Literal["all", "unassigned", "project"] = "all",
+        project_id: str | None = None,
         limit: int = 50,
     ) -> dict[str, Any]:
         caller = _auth_control(request)
+        if not 1 <= limit <= 200:
+            raise ValidationError("limit must be between 1 and 200.")
         agent_int_id = (
             parse_entity_id(agent_id, entity_kind="agent")
             if agent_id is not None
             else None
         )
-        after_int = parse_optional_after_id(after_id, entity_kind="session")
+        after_int = (
+            parse_directory_id(after_id, "session") if after_id is not None else 0
+        )
         page = from_thread.run(
             partial(
                 container.execution_status.page,
@@ -1407,11 +1551,12 @@ def build_control_plane_app(
                 active_only=active_only,
                 keyword=keyword,
                 after_id=after_int,
-                limit=limit,
+                limit=limit + 1,
+                project_scope=_project_scope(project_scope, project_id),
             )
         )
         serialized_sessions: list[dict[str, Any]] = []
-        for entry in page:
+        for entry in page[:limit]:
             s, ag = entry.session, entry.agent
             item = serialize_session(
                 s,
@@ -1419,6 +1564,7 @@ def build_control_plane_app(
                 runtime_lease=entry.lease,
                 include_runtime_details=True,
             )
+            item["projects"] = [p.reference() for p in entry.projects]
             item["execution_status"] = entry.execution_status.value
             drv = container.driver_registry.get(ag.driver_kind)
             snap = entry.snapshot
@@ -1447,6 +1593,9 @@ def build_control_plane_app(
         return {
             "ok": True,
             "sessions": serialized_sessions,
+            "next_after_id": serialized_sessions[-1]["session"]["id"]
+            if len(page) > limit
+            else None,
         }
 
     @router.patch("/sessions/{session_id}")
@@ -1645,10 +1794,22 @@ def build_control_plane_app(
         chat_kind: Literal["all", "group", "direct"] | None = None,
         status: str | None = None,
         keyword: str | None = None,
-        after_id: str | None = None,
+        before_id: str | None = None,
+        project_scope: Literal["all", "unassigned", "project"] = "all",
+        project_id: str | None = None,
         limit: int = 50,
     ) -> dict[str, Any]:
         caller = _auth_control(request)
+        if set(request.query_params) - {
+            "chat_kind",
+            "status",
+            "keyword",
+            "project_scope",
+            "project_id",
+            "before_id",
+            "limit",
+        }:
+            raise ValidationError("Unsupported chat directory parameter.")
         return {
             "ok": True,
             **container.control_group_audit.list_groups(
@@ -1656,7 +1817,8 @@ def build_control_plane_app(
                 chat_kind=chat_kind,
                 status=status,
                 keyword=keyword,
-                after_id=after_id,
+                before_id=before_id,
+                project_scope=_project_scope(project_scope, project_id),
                 limit=limit,
             ),
         }
@@ -1895,6 +2057,7 @@ def build_control_plane_app(
                 "directory_updated",
                 "delivery_updated",
                 "workspace_group_updated",
+                "projects_updated",
                 "approval_updated",
             }:
                 return False

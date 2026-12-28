@@ -17,6 +17,7 @@ from multi_agent_mcp.application.registry.handlers import (
 )
 from multi_agent_mcp.application.registry.native_identity import NativeConversationIndex
 from multi_agent_mcp.application.registry.probe_handler import ProbeAgentRuntimeHandler
+from multi_agent_mcp.application.registry.project_handlers import apply_projects
 from multi_agent_mcp.domain.canonical import parse_entity_id, workspace_path_compare_key
 from multi_agent_mcp.domain.errors import ConflictError, NotFoundError, ValidationError
 from multi_agent_mcp.domain.model.agent import (
@@ -28,6 +29,7 @@ from multi_agent_mcp.domain.model.agent import (
     session_runtime_config_from_dict,
 )
 from multi_agent_mcp.domain.model.common import NamedEntityRef
+from multi_agent_mcp.domain.model.project import parse_project_ids, project_ids_field
 from multi_agent_mcp.domain.ports.repositories import TransactionManager, UnitOfWork
 
 
@@ -77,13 +79,18 @@ class ImportConversationHandler:
         model: str | None = None,
         runtime_config: dict[str, Any] | None = None,
         adopt_session_id: str | None = None,
+        project_ids: list[str] | tuple[str, ...] = (),
     ) -> dict[str, Any]:
         _require_control_actor(caller)
+        projects = parse_project_ids(project_ids)
+        if projects and adopt_session_id is not None:
+            raise ValidationError("An adopted session keeps its existing projects.")
         command = dict(
             caller=caller,
             command_name="control_conversation_import",
             operation_id=operation_id,
             fingerprint_payload=dict(
+                **project_ids_field(projects),
                 agent=agent_ref.to_dict(),
                 external_session_id=external_session_id,
                 name=name,
@@ -121,6 +128,8 @@ class ImportConversationHandler:
                 t_now=t_now,
                 agent=agent,
                 verified=verified,
+                projects=projects,
+                from_approval=False,
                 name=name,
                 description=description,
                 initial_prompt=initial_prompt,
@@ -214,6 +223,8 @@ class ImportConversationHandler:
         t_now: int,
         agent: RegisteredAgent,
         verified: VerifiedConversation,
+        projects: tuple[int, ...],
+        from_approval: bool,
         name: str,
         discoverable: bool,
         adopt_session_id: str | None = None,
@@ -239,6 +250,10 @@ class ImportConversationHandler:
         )
 
         existing = NativeConversationIndex(uow, ns, external_id=key).owner(key)
+        if projects and (existing is not None or expected is not None):
+            raise ConflictError(
+                "Only a new conversation can be assigned initial projects. Existing identities keep their projects."
+            )
         if existing is not None and existing.external_session_id is not None:
             if existing.agent_id != agent.agent_id or expected is not None:
                 raise ConflictError(
@@ -297,4 +312,7 @@ class ImportConversationHandler:
             uow.sessions.update(session, expected_version=existing.version)
         else:
             uow.sessions.insert(session)
+            apply_projects(
+                uow, "session", session.session_id, add=projects, approval=from_approval
+            )
         return session, "adopted" if existing else "imported"

@@ -1,4 +1,4 @@
--- Standalone Multi-Agent MCP Service SQLite Schema v14 (18 tables)
+-- Standalone Multi-Agent MCP Service SQLite Schema v15 (20 tables)
 
 PRAGMA foreign_keys = ON;
 
@@ -511,3 +511,28 @@ CREATE TABLE IF NOT EXISTS chat_wakeup_state (
     circuit_breaker_tripped INTEGER NOT NULL DEFAULT 0 CHECK (circuit_breaker_tripped IN (0, 1)),
     updated_at_ms INTEGER NOT NULL CHECK (updated_at_ms > 0)
 );
+-- Shared project membership. One row links one concrete object.
+CREATE TABLE IF NOT EXISTS control_project (
+    project_id INTEGER PRIMARY KEY CHECK (project_id > 0),
+    name TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 64),
+    name_key TEXT NOT NULL UNIQUE,
+    version INTEGER NOT NULL DEFAULT 0 CHECK (version >= 0)
+);
+
+CREATE TABLE IF NOT EXISTS control_project_item (
+    project_id INTEGER NOT NULL REFERENCES control_project(project_id) ON DELETE CASCADE,
+    chat_id INTEGER REFERENCES chat(chat_id) ON DELETE CASCADE,
+    session_id INTEGER REFERENCES agent_session(session_id) ON DELETE CASCADE,
+    CHECK ((chat_id IS NULL) <> (session_id IS NULL))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_project_chat ON control_project_item(chat_id, project_id)
+    WHERE chat_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_project_session ON control_project_item(session_id, project_id)
+    WHERE session_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_project_items ON control_project_item(project_id);
+
+CREATE TRIGGER IF NOT EXISTS remove_deleted_chat_projects
+AFTER UPDATE OF status ON chat WHEN NEW.status = 'deleted'
+BEGIN
+    DELETE FROM control_project_item WHERE chat_id = NEW.chat_id;
+END;

@@ -86,6 +86,7 @@ class SseSignalThread(QThread):
     invitation_updated = Signal(str)
     workspace_group_updated = Signal(str)
     directory_updated = Signal()
+    projects_updated = Signal()
     delivery_updated = Signal()
     approval_updated = Signal(str)
     runtime_interaction_updated = Signal()
@@ -203,6 +204,8 @@ class SseSignalThread(QThread):
             self.workspace_group_updated.emit(chat_id)
         elif ev == "directory_updated":
             self.directory_updated.emit()
+        elif ev == "projects_updated":
+            self.projects_updated.emit()
         elif ev == "delivery_updated":
             self.delivery_updated.emit()
         elif ev == "approval_updated":

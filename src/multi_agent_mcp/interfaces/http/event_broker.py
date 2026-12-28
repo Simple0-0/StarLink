@@ -112,6 +112,11 @@ class UiEventBroker:
             )
         )
 
+    def publish_projects_updated(self) -> None:
+        self.publish(
+            UiSignalEvent(event_type="projects_updated", require_ops_read=True)
+        )
+
     def publish_directory_updated(self, *, chat_id: int | None = None) -> None:
         self.publish(UiSignalEvent(event_type="directory_updated", chat_id=chat_id))
 

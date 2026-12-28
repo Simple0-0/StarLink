@@ -11,7 +11,7 @@ from typing import Any, Literal
 from anyio import from_thread
 from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from multi_agent_mcp.application.chat.handlers import InitialMemberInput
 from multi_agent_mcp.application.common.caller import CallerContext
@@ -44,6 +44,7 @@ class _CollabNamedRef(BaseModel):
 
 
 class _InstantiationBody(BaseModel):
+    project_ids: list[str] = Field(default_factory=list)
     model_config = ConfigDict(extra="forbid", strict=True)
     operation_id: str
     environment: _CollabNamedRef
@@ -106,6 +107,7 @@ class _InitialMemberBody(BaseModel):
 
 
 class _CreateChatBody(BaseModel):
+    project_ids: list[str] = Field(default_factory=list)
     model_config = ConfigDict(extra="forbid")
     operation_id: str
     chat_kind: Literal["direct", "group"]
@@ -163,9 +165,18 @@ class _SendMessageBody(BaseModel):
     delivery_timing: Literal["next", "later"] = "next"
 
 
-class _UpdateSelfProfileBody(BaseModel):
+class _ProjectDeltaBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     operation_id: str
+    add_project_ids: list[str] = Field(default_factory=list)
+    remove_project_ids: list[str] = Field(default_factory=list)
+
+
+class _ChatProjectsBody(_ProjectDeltaBody):
+    name: str
+
+
+class _UpdateSelfProfileBody(_ProjectDeltaBody):
     name: str | None = None
     role_description: str | None = None
     workspace_root: str | None = None
@@ -250,10 +261,25 @@ def build_collab_router(
 
     # --- Peer Discovery, Managed Environments, Read-Only Models & Autonomous Requests ---
 
+    @router.get("/collaboration/projects")
+    def list_projects(
+        request: Request,
+        keyword: str | None = None,
+        after_id: str | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        return {
+            "ok": True,
+            **container.collaboration_projects.list_projects(
+                caller=_auth(request), keyword=keyword, after_id=after_id, limit=limit
+            ),
+        }
+
     @router.get("/collaboration/agents")
     def list_agents(
         request: Request,
         keyword: str | None = None,
+        project_id: str | None = None,
         after_id: str | None = None,
         limit: int = 50,
     ) -> dict[str, Any]:
@@ -264,6 +290,7 @@ def build_collab_router(
                     container.list_sessions.handle,
                     caller=_auth(request),
                     keyword=keyword,
+                    project_id=project_id,
                     after_id=after_id,
                     limit=limit,
                 )
@@ -299,6 +326,7 @@ def build_collab_router(
     @router.post("/collaboration/instances")
     def instantiate(request: Request, body: _InstantiationBody) -> dict[str, Any]:
         data = container.instantiation.instantiate(
+            project_ids=body.project_ids,
             caller=_auth(request),
             operation_id=body.operation_id,
             agent_ref=execution_environment(body.environment.to_domain()),
@@ -317,8 +345,6 @@ def build_collab_router(
             effort=body.effort,
             sandbox=body.sandbox,
         )
-        if data["status"] == "created":
-            event_broker.publish_directory_updated()
         return {"ok": True, **data}
 
     @router.post("/collaboration/requests")
@@ -419,12 +445,13 @@ def build_collab_router(
         res = container.update_self_profile.handle(
             caller=caller,
             operation_id=body.operation_id,
+            add_project_ids=body.add_project_ids,
+            remove_project_ids=body.remove_project_ids,
             name=name_arg,
             description=desc_arg,
             workspace_root=ws_arg,
             model=model_arg,
         )
-        event_broker.publish_directory_updated()
         return {"ok": True, **res}
 
     # --- Chats ---
@@ -434,6 +461,7 @@ def build_collab_router(
         request: Request,
         chat_kind: Literal["direct", "group"] | None = None,
         keyword: str | None = None,
+        project_id: str | None = None,
         after_id: str | None = None,
         limit: int = 50,
     ) -> dict[str, Any]:
@@ -444,6 +472,7 @@ def build_collab_router(
                 caller=caller,
                 chat_kind=chat_kind,
                 keyword=keyword,
+                project_id=project_id,
                 after_id=after_id,
                 limit=limit,
             ),
@@ -453,6 +482,7 @@ def build_collab_router(
     def create_chat(request: Request, body: _CreateChatBody) -> dict[str, Any]:
         caller = _auth(request)
         res = container.create_chat.handle(
+            project_ids=body.project_ids,
             caller=caller,
             operation_id=body.operation_id,
             chat_kind=body.chat_kind,
@@ -464,20 +494,22 @@ def build_collab_router(
             allow_member_mention_all=body.allow_member_mention_all,
             creator_notification_mode=body.creator_notification_mode,
         )
-        chat_int = parse_entity_id(res["chat"]["id"], entity_kind="chat")
-        event_broker.publish_chat_updated(chat_int)
-        if body.chat_kind == "group":
-            event_broker.publish_directory_updated(chat_id=chat_int)
-            event_broker.publish_workspace_group_updated(chat_int)
-            for invitation in res["invitations"]:
-                event_broker.publish_invitation_updated(
-                    chat_id=chat_int, target_agent_id=invitation["target_agent"]["id"]
-                )
-            if res["invitations"]:
-                event_broker.publish_delivery_updated(chat_int)
-        elif container.policy.allow_control_plane_direct_chat_audit:
-            event_broker.publish_workspace_group_updated(chat_int)
         return {"ok": True, **res}
+
+    @router.post("/chats/{chat_id}/projects")
+    def update_chat_projects(
+        request: Request, chat_id: str, body: _ChatProjectsBody
+    ) -> dict[str, Any]:
+        return {
+            "ok": True,
+            **container.collaboration_projects.update_chat(
+                caller=_auth(request),
+                operation_id=body.operation_id,
+                chat_ref=NamedEntityRef(id=chat_id, name=body.name),
+                add_project_ids=body.add_project_ids,
+                remove_project_ids=body.remove_project_ids,
+            ),
+        }
 
     @router.get("/chats/{chat_id}")
     def get_chat_detail(

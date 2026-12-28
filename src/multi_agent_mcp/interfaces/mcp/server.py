@@ -1,4 +1,4 @@
-"""Stateless JSON MCPServer exposing the uniform 8-tool (29-action) collaboration catalog."""
+"""Stateless JSON MCPServer exposing the uniform 8-tool (31-action) collaboration catalog."""
 
 from __future__ import annotations
 
@@ -31,6 +31,8 @@ from multi_agent_mcp.domain.model.collaboration import (
 from multi_agent_mcp.domain.model.ticket import (
     ALL_MCP_TOOL_NAMES,
     MCP_TOOL_ACTIONS,
+    ChatManagementAction,
+    CollaborationQueryAction,
 )
 from multi_agent_mcp.interfaces.mcp.interceptors import (
     McpGovernanceMiddleware,
@@ -50,10 +52,13 @@ from multi_agent_mcp.interfaces.workspace_selection import WorkspaceSelectionSch
 TOOL_ACTION_ALLOWED_ARGS: dict[str, dict[str | None, frozenset[str]]] = {
     "collab_query": {
         "self": frozenset({"action"}),
-        "agents": frozenset({"action", "keyword", "after_id", "limit"}),
+        "projects": frozenset({"action", "keyword", "after_id", "limit"}),
+        "agents": frozenset({"action", "keyword", "after_id", "limit", "project_id"}),
         "environments": frozenset({"action", "keyword", "after_id", "limit"}),
         "models": frozenset({"action", "environment"}),
-        "chats": frozenset({"action", "chat_kind", "keyword", "after_id", "limit"}),
+        "chats": frozenset(
+            {"action", "chat_kind", "keyword", "after_id", "limit", "project_id"}
+        ),
         "chat_detail": frozenset({"action", "chat"}),
         "invitations": frozenset({"action", "chat", "status", "after_id", "limit"}),
         "requests": frozenset({"action", "request_id", "status", "after_id", "limit"}),
@@ -63,6 +68,7 @@ TOOL_ACTION_ALLOWED_ARGS: dict[str, dict[str | None, frozenset[str]]] = {
             {
                 "operation_id",
                 "environment",
+                "project_ids",
                 "name",
                 "role_description",
                 "initial_prompt",
@@ -79,6 +85,7 @@ TOOL_ACTION_ALLOWED_ARGS: dict[str, dict[str | None, frozenset[str]]] = {
     "agent_request": {
         "import_conversation": frozenset(
             {
+                "project_ids",
                 "action",
                 "operation_id",
                 "environment",
@@ -125,7 +132,8 @@ TOOL_ACTION_ALLOWED_ARGS: dict[str, dict[str | None, frozenset[str]]] = {
         "cancel": frozenset({"action", "operation_id", "request_id"}),
     },
     "self_profile": {
-        None: PROFILE_FIELDS | {"operation_id"},
+        None: PROFILE_FIELDS
+        | {"operation_id", "add_project_ids", "remove_project_ids"},
     },
     "message_read": {
         "history": frozenset(
@@ -159,8 +167,12 @@ TOOL_ACTION_ALLOWED_ARGS: dict[str, dict[str | None, frozenset[str]]] = {
         ),
     },
     "chat_manage": {
+        "update_projects": frozenset(
+            {"action", "operation_id", "chat", "add_project_ids", "remove_project_ids"}
+        ),
         "create": frozenset(
             {
+                "project_ids",
                 "action",
                 "operation_id",
                 "chat_kind",
@@ -266,6 +278,13 @@ def _emit_ui_signal_after_mcp(
     capability: str,
     data: dict[str, Any],
 ) -> None:
+    if capability.startswith("collab_query:") or capability in (
+        "self_profile",
+        "agent_instantiate",
+        "chat_manage:create",
+        "chat_manage:update_projects",
+    ):
+        return
     broker = container.ui_event_broker
     if broker is None:
         return
@@ -281,12 +300,6 @@ def _emit_ui_signal_after_mcp(
             chat_kind is ChatKind.GROUP
             or container.policy.allow_control_plane_direct_chat_audit
         )
-
-        if capability == "self_profile" or (
-            capability == "agent_instantiate" and data["status"] == "created"
-        ):
-            broker.publish_directory_updated(chat_id=None)
-            return
 
         if "message_id" in data and chat_int is not None:
             broker.publish_chat_updated(chat_int)
@@ -318,19 +331,11 @@ def _emit_ui_signal_after_mcp(
             "left_member" in data
             or "removed_member" in data
             or data.get("status") == "deleted"
-            or "members" in data
         ):
             if chat_int is not None:
                 broker.publish_chat_updated(chat_int)
                 if is_observable:
                     broker.publish_workspace_group_updated(chat_int)
-                    for invitation in data.get("invitations", ()):
-                        broker.publish_invitation_updated(
-                            chat_id=chat_int,
-                            target_agent_id=invitation["target_agent"]["id"],
-                        )
-                    if data.get("invitations"):
-                        broker.publish_delivery_updated(chat_int)
                 if chat_kind is ChatKind.GROUP:
                     broker.publish_directory_updated(chat_id=chat_int)
         elif chat_int is not None and ("member" in data or "new_owner" in data):
@@ -383,6 +388,7 @@ def create_multi_agent_mcp_server(
         name=name or container.settings.mcp_server_name,
         instructions=(
             "Multi-Agent Collaboration MCP Service. "
+            "Projects (prj_) are shared labels, never permissions. Use collab_query(projects) for IDs. Pass project_ids when creating, add_project_ids or remove_project_ids when organizing. "
             "An Agent (agt_) has one name across all chats. Names can repeat. Use IDs for identity. If a new conversation needs a name, call self_profile(operation_id, name) first. A role-based name is helpful. An environment (env_) runs software on a host. Use collab_query(agents) for collaborators (auto_receive gets push delivery; active_fetch reads messages). For an existing native conversation ID, use collab_query(environments) then agent_request(import_conversation); never guess by name or start a fresh conversation. "
             "Only explicit `message_send` calls publish to a chat; normal output stays private. "
             'Entity IDs use typed prefixes (`cht_`, `mbr_`, `msg_`, `att_`, `inv_`, `agt_`, `env_`, `apr_`); pass named refs as `{"name", "id"}` and a unique `operation_id` on writes.'
@@ -398,16 +404,7 @@ def create_multi_agent_mcp_server(
     @mcp.tool(structured_output=False)
     def collab_query(
         action: Annotated[
-            Literal[
-                "self",
-                "agents",
-                "environments",
-                "models",
-                "chats",
-                "chat_detail",
-                "invitations",
-                "requests",
-            ],
+            CollaborationQueryAction,
             Field(
                 description="agents shows observed activity (idle, running, waiting_approval, waiting_input, waiting_interaction, unknown), independent of delivery or task completion. environments is for creation or import."
             ),
@@ -445,20 +442,35 @@ def create_multi_agent_mcp_server(
         ] = None,
         keyword: Annotated[
             str | None,
-            Field(description="Keyword filter (agents, environments, chats)."),
+            Field(
+                description="Keyword filter (projects, agents, environments, chats)."
+            ),
         ] = None,
         after_id: Annotated[
             str | None,
             Field(
-                description="Pagination cursor ID (agents, environments, chats, invitations, requests)."
+                description="Pagination cursor ID (projects, agents, environments, chats, invitations, requests)."
             ),
         ] = None,
         limit: Annotated[
             int,
             Field(description="Page size (1-200)."),
         ] = 50,
+        project_id: Annotated[
+            str | None,
+            Field(description="Filter visible agents or chats by one prj_ ID."),
+        ] = None,
     ) -> CallToolResult:
-        """Query collaborators and resources. agents shows execution_status. Approved imports return requests[0].resulting_agent for chat_manage."""
+        """Query projects and collaborators. self/chat_detail show projects. Approved imports return requests[0].resulting_agent for chat_manage."""
+        if action == "projects":
+            return _execute_mcp_tool(
+                container,
+                ctx,
+                "collab_query:projects",
+                lambda caller: container.collaboration_projects.list_projects(
+                    caller=caller, keyword=keyword, after_id=after_id, limit=limit
+                ),
+            )
         if action == "self":
             return _execute_mcp_tool(
                 container,
@@ -474,6 +486,7 @@ def create_multi_agent_mcp_server(
                 lambda caller: from_thread.run(
                     partial(
                         container.list_sessions.handle,
+                        project_id=project_id,
                         caller=caller,
                         keyword=keyword,
                         after_id=after_id,
@@ -510,6 +523,7 @@ def create_multi_agent_mcp_server(
                 ctx,
                 "collab_query:chats",
                 lambda caller: container.list_chats.handle(
+                    project_id=project_id,
                     caller=caller,
                     chat_kind=chat_kind,
                     keyword=keyword,
@@ -629,6 +643,10 @@ def create_multi_agent_mcp_server(
                 description="Optional sandbox tightening flag (true only; unsupported drivers reject)."
             ),
         ] = None,
+        project_ids: Annotated[
+            list[str] | None,
+            Field(description="Optional initial prj_ IDs. No automatic inheritance."),
+        ] = None,
     ) -> CallToolResult:
         """Create a NEW Agent with no prior history. For an existing native ID use agent_request(import_conversation). New paths require approval."""
         return _execute_mcp_tool(
@@ -636,6 +654,7 @@ def create_multi_agent_mcp_server(
             ctx,
             "agent_instantiate",
             lambda caller: container.instantiation.instantiate(
+                project_ids=project_ids or (),
                 caller=caller,
                 operation_id=operation_id,
                 agent_ref=execution_environment(environment.to_domain()),
@@ -789,6 +808,12 @@ def create_multi_agent_mcp_server(
             str | None,
             Field(description="Pending approval request ID to cancel (cancel only)."),
         ] = None,
+        project_ids: Annotated[
+            list[str] | None,
+            Field(
+                description="Only for imports creating a new identity. Omit for an existing identity."
+            ),
+        ] = None,
     ) -> CallToolResult:
         """Use import_conversation to find or request an existing native conversation. Also register environments, add workspaces or cancel requests."""
         if action == "register":
@@ -853,6 +878,7 @@ def create_multi_agent_mcp_server(
                         ).to_domain()
                     ),
                     payload={
+                        **({"project_ids": project_ids} if project_ids else {}),
                         "external_session_id": _require_param(
                             external_session_id, "external_session_id", action=action
                         ),
@@ -934,13 +960,21 @@ def create_multi_agent_mcp_server(
                 description="Optional display model name (active_fetch Agents only; '' clears)."
             ),
         ] = None,
+        add_project_ids: Annotated[
+            list[str] | None, Field(description="Project IDs to add (prj_).")
+        ] = None,
+        remove_project_ids: Annotated[
+            list[str] | None, Field(description="Project IDs to remove (prj_).")
+        ] = None,
     ) -> CallToolResult:
-        """Register with a name or update your global profile. Only active_fetch Agents may set display workspace/model."""
+        """Register with a name, update your profile, or adjust your own projects. Only active_fetch Agents may set display workspace/model."""
         return _execute_mcp_tool(
             container,
             ctx,
             "self_profile",
             lambda caller: container.update_self_profile.handle(
+                add_project_ids=add_project_ids or (),
+                remove_project_ids=remove_project_ids or (),
                 caller=caller,
                 operation_id=operation_id,
                 name=name if name is not None else _UNSET,
@@ -1127,9 +1161,9 @@ def create_multi_agent_mcp_server(
     @mcp.tool(structured_output=False)
     def chat_manage(
         action: Annotated[
-            Literal["create", "update", "delete", "leave", "update_my_settings"],
+            ChatManagementAction,
             Field(
-                description="Operation: create direct/group chat, update group settings, delete group, leave/close chat, or update your notification mode."
+                description="Create, update, delete, leave, change notifications or adjust projects."
             ),
         ],
         operation_id: Annotated[
@@ -1191,14 +1225,42 @@ def create_multi_agent_mcp_server(
                 description="Caller's notification mode in the chat (update_my_settings only)."
             ),
         ] = None,
+        project_ids: Annotated[
+            list[str] | None,
+            Field(
+                description="Create only. Initial prj_ IDs, appended if a direct chat is reused."
+            ),
+        ] = None,
+        add_project_ids: Annotated[
+            list[str] | None,
+            Field(description="Project IDs to add (update_projects only)."),
+        ] = None,
+        remove_project_ids: Annotated[
+            list[str] | None,
+            Field(description="Project IDs to remove (update_projects only)."),
+        ] = None,
     ) -> CallToolResult:
-        """Create, update, delete, or leave a chat, or change your own notification mode."""
+        """Manage chats. update_projects is for either direct peer or the current group owner only."""
+        if action == "update_projects":
+            return _execute_mcp_tool(
+                container,
+                ctx,
+                "chat_manage:update_projects",
+                lambda caller: container.collaboration_projects.update_chat(
+                    caller=caller,
+                    operation_id=operation_id,
+                    chat_ref=_require_param(chat, "chat", action=action).to_domain(),
+                    add_project_ids=add_project_ids or (),
+                    remove_project_ids=remove_project_ids or (),
+                ),
+            )
         if action == "create":
             return _execute_mcp_tool(
                 container,
                 ctx,
                 "chat_manage:create",
                 lambda caller: container.create_chat.handle(
+                    project_ids=project_ids or (),
                     caller=caller,
                     operation_id=operation_id,
                     chat_kind=_require_param(chat_kind, "chat_kind", action="create"),

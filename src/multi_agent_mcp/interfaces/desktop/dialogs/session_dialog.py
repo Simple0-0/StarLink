@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from multi_agent_mcp.domain.model.project import parse_directory_id
 from multi_agent_mcp.interfaces.desktop.api_client import (
     DesktopApiClient,
     generate_operation_id,
@@ -32,17 +33,22 @@ from multi_agent_mcp.interfaces.desktop.dialogs.driver_options_widget import (
 from multi_agent_mcp.interfaces.desktop.dialogs.native_workspace import (
     NativeWorkspacePicker,
 )
+from multi_agent_mcp.interfaces.desktop.dialogs.project_dialogs import (
+    SelectInitialProjectsDialog,
+)
 from multi_agent_mcp.interfaces.desktop.sse_worker import (
     AsyncTaskDispatcher,
     format_client_error,
 )
 from multi_agent_mcp.interfaces.desktop.theme import (
+    ElidedLabel,
     apply_mono_style,
     configure_table_columns,
     format_ts_ms,
     plain_label,
     style_table,
 )
+from multi_agent_mcp.interfaces.desktop.views.project_state import ProjectsSnapshot
 
 
 class SessionFormDialog(QDialog):
@@ -60,6 +66,7 @@ class SessionFormDialog(QDialog):
         adopt_session: dict[str, str] | None = None,
         preset_name: str | None = None,
         preset_workspace_root: str | None = None,
+        projects_snapshot: ProjectsSnapshot | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -67,6 +74,11 @@ class SessionFormDialog(QDialog):
         self._api = api
         self._dispatcher = dispatcher
         self._adopt = adopt_session
+        self._projects_snapshot: ProjectsSnapshot | None = (
+            projects_snapshot if (existing is None and adopt_session is None) else None
+        )
+        # Contract: NEVER auto-check current ActiveProjectScope; always start unassigned.
+        self._selected_project_ids: set[str] = set()
         self._agents_by_id: dict[str, dict[str, Any]] = {
             str((a.get("agent") or {}).get("id") or ""): a for a in agents
         }
@@ -126,6 +138,25 @@ class SessionFormDialog(QDialog):
         self._disc_cb = QCheckBox("在协作目录中公开可被发现与邀请 (discoverable)")
         self._disc_cb.setChecked(True if existing is None else False)
         form.addRow("公开策略", self._disc_cb)
+
+        self._projects_row_widget: QWidget | None = None
+        self._projects_summary_lbl: ElidedLabel | None = None
+        self._btn_pick_projects: QPushButton | None = None
+        if self._projects_snapshot is not None:
+            proj_w = QWidget(self)
+            proj_lay = QHBoxLayout(proj_w)
+            proj_lay.setContentsMargins(0, 0, 0, 0)
+            proj_lay.setSpacing(8)
+            self._projects_summary_lbl = ElidedLabel("", object_name="Muted")
+            proj_lay.addWidget(self._projects_summary_lbl, 1)
+            self._btn_pick_projects = QPushButton("选择项目…", proj_w)
+            self._btn_pick_projects.setProperty("variant", "subtle")
+            self._btn_pick_projects.setProperty("compact", "true")
+            self._btn_pick_projects.clicked.connect(self._pick_initial_projects)
+            proj_lay.addWidget(self._btn_pick_projects)
+            self._projects_row_widget = proj_w
+            self._sync_projects_summary()
+            form.addRow("所属项目（可选）", proj_w)
 
         self._ext_id_edit = QLineEdit(preset_external_id or "")
         self._ext_id_edit.setPlaceholderText("留空则在首次唤醒时自动懒绑定")
@@ -258,6 +289,63 @@ class SessionFormDialog(QDialog):
     @property
     def payload(self) -> dict[str, Any] | None:
         return self._payload
+
+    @property
+    def selected_project_ids(self) -> set[str]:
+        return set(self._selected_project_ids)
+
+    def set_selected_project_ids(self, project_ids: list[str] | set[str]) -> None:
+        if self._projects_snapshot is None:
+            self._selected_project_ids.clear()
+            return
+        valid = set()
+        for pid in project_ids:
+            parse_directory_id(pid, "project")
+            valid.add(pid)
+        self._selected_project_ids = valid
+        self._sync_projects_summary()
+
+    def _sync_projects_summary(self) -> None:
+        if self._projects_summary_lbl is None or self._btn_pick_projects is None:
+            return
+        snap = self._projects_snapshot
+        if snap is None or not snap.projects:
+            self._projects_summary_lbl.setText("暂无项目（保持未分组）")
+            self._projects_summary_lbl.setToolTip(
+                "当前工作区尚未创建项目，新建会话将保持未分组。"
+            )
+            self._btn_pick_projects.setEnabled(False)
+            return
+        self._btn_pick_projects.setEnabled(True)
+        if not self._selected_project_ids:
+            self._projects_summary_lbl.setText("未分组（默认不选，不影响目录或权限）")
+            self._projects_summary_lbl.setToolTip(
+                "默认不选即未分组；仅作公共辅助组织，不影响工作目录、权限或上下文。"
+            )
+            return
+        names = [
+            p.name for p in snap.projects if p.id in self._selected_project_ids
+        ] or sorted(self._selected_project_ids)
+        joined = "、".join(names)
+        self._projects_summary_lbl.setText(
+            f"已选 {len(self._selected_project_ids)} 个：{joined}"
+        )
+        self._projects_summary_lbl.setToolTip(f"初始归属项目：{joined}")
+
+    def _pick_initial_projects(self) -> None:
+        if self._projects_snapshot is None:
+            return
+        dlg = SelectInitialProjectsDialog(
+            snapshot=self._projects_snapshot,
+            selected_ids=self._selected_project_ids,
+            parent=self,
+        )
+        try:
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                self._selected_project_ids = dlg.selected_project_ids
+                self._sync_projects_summary()
+        finally:
+            dlg.deleteLater()
 
     def _selected_parent_agent(self) -> dict[str, Any] | None:
         if self._existing is not None:
@@ -481,6 +569,13 @@ class SessionFormDialog(QDialog):
                     ws_root = ws_text
             elif is_pull:
                 ws_root = ws_text or None
+            chosen_pids = (
+                sorted(self._selected_project_ids)
+                if (self._adopt is None and self._selected_project_ids)
+                else []
+            )
+            for pid in chosen_pids:
+                parse_directory_id(pid, "project")
             self._payload = {
                 "operation_id": generate_operation_id("op_ses"),
                 "agent": agent_ref,
@@ -497,6 +592,7 @@ class SessionFormDialog(QDialog):
                     else {}
                 ),
                 **({"adopt_session_id": self._adopt["id"]} if self._adopt else {}),
+                **({"project_ids": chosen_pids} if chosen_pids else {}),
                 "workspace_name": ws_name,
                 "workspace_root": ws_root,
                 "additional_workspaces": (extra_list if supports_extra else None),

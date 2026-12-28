@@ -26,6 +26,7 @@ from multi_agent_mcp.interfaces.desktop.theme import (
     format_ts_ms,
     plain_label,
 )
+from multi_agent_mcp.interfaces.desktop.views.project_state import parse_project_refs
 from multi_agent_mcp.interfaces.desktop.views.reader_primitives import (
     HighlightedPlainText,
     focus_safe_set_visible,
@@ -430,18 +431,22 @@ class CollabInspectorDrawer(QFrame):
     transfer_owner_requested = Signal()
     reset_wakeup_requested = Signal()
     dissolve_group_requested = Signal()
+    manage_projects_requested = Signal()
+    join_group_with_members_requested = Signal()
 
     def __init__(
         self,
         *,
         can_operate_runtime: bool,
         can_inspect_private_history: bool,
+        can_manage_projects: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.setObjectName("InspectorDrawer")
         self._can_operate = can_operate_runtime
         self._can_inspect_private = can_inspect_private_history
+        self._can_manage_projects = can_manage_projects
         self._session_labels: dict[str, QLabel] = {}
         self._session_status: dict[str, str] = {}
 
@@ -516,6 +521,45 @@ class CollabInspectorDrawer(QFrame):
         )
         ov_lay.addWidget(self._overview_lbl)
         gov_outer.addWidget(self._overview_card)
+
+        self._projects_card = QFrame(self._gov_container)
+        self._projects_card.setObjectName("CardMuted")
+        prj_lay = QVBoxLayout(self._projects_card)
+        prj_lay.setContentsMargins(12, 10, 12, 10)
+        prj_lay.setSpacing(6)
+        prj_lay.addWidget(plain_label("所属项目", object_name="SectionTitle"))
+        self._projects_lbl = plain_label(
+            "未分组",
+            object_name="Muted",
+            word_wrap=True,
+            selectable=True,
+        )
+        prj_lay.addWidget(self._projects_lbl)
+        prj_btn_row = QHBoxLayout()
+        prj_btn_row.setContentsMargins(0, 2, 0, 0)
+        prj_btn_row.setSpacing(6)
+        self.btn_manage_projects = QPushButton("管理归属…", self._projects_card)
+        self.btn_manage_projects.setProperty("variant", "subtle")
+        self.btn_manage_projects.setProperty("compact", "true")
+        self.btn_manage_projects.setEnabled(False)
+        self.btn_manage_projects.clicked.connect(self.manage_projects_requested.emit)
+        prj_btn_row.addWidget(self.btn_manage_projects)
+        self.btn_join_with_members = QPushButton(
+            "本群+成员加入项目…", self._projects_card
+        )
+        self.btn_join_with_members.setProperty("compact", "true")
+        self.btn_join_with_members.setEnabled(False)
+        self.btn_join_with_members.setVisible(False)
+        self.btn_join_with_members.clicked.connect(
+            self.join_group_with_members_requested.emit
+        )
+        prj_btn_row.addWidget(self.btn_join_with_members)
+        prj_btn_row.addStretch(1)
+        self._projects_btn_host = QWidget(self._projects_card)
+        self._projects_btn_host.setLayout(prj_btn_row)
+        prj_lay.addWidget(self._projects_btn_host)
+        self._projects_btn_host.setVisible(self._can_manage_projects)
+        gov_outer.addWidget(self._projects_card)
 
         self._wakeup_card = QFrame()
         self._wakeup_card.setObjectName("CardMuted")
@@ -593,6 +637,10 @@ class CollabInspectorDrawer(QFrame):
         )
         self._inv_layout.addWidget(plain_label("当前无邀请记录。", object_name="Muted"))
         self._overview_lbl.setText("请选择左侧会话查看概况。")
+        self._projects_lbl.setText("未分组")
+        self.btn_manage_projects.setEnabled(False)
+        self.btn_join_with_members.setEnabled(False)
+        self.btn_join_with_members.setVisible(False)
         self._wakeup_lbl.setText("-")
         self.set_gov_buttons_enabled(False)
 
@@ -658,6 +706,18 @@ class CollabInspectorDrawer(QFrame):
         if desc:
             ov_lines.append(f"简介：{desc}")
         self._overview_lbl.setText("\n".join(ov_lines))
+
+        proj_refs = parse_project_refs(detail, context="会话详情")
+        if proj_refs:
+            self._projects_lbl.setText(" · ".join(p["name"] for p in proj_refs))
+        else:
+            self._projects_lbl.setText("未分组（暂未加入任何项目）")
+        self.btn_manage_projects.setEnabled(self._can_manage_projects)
+        can_join_members = (
+            self._can_manage_projects and is_group and detail.get("status") == "active"
+        )
+        self.btn_join_with_members.setVisible(can_join_members)
+        self.btn_join_with_members.setEnabled(can_join_members)
 
         ws = detail.get("wakeup_state") or {}
         if ws.get("in_cooldown"):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import AbstractContextManager
+from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
 from multi_agent_mcp.domain.model.agent import (
@@ -21,7 +22,11 @@ from multi_agent_mcp.domain.model.chat import (
     ChatMember,
     MemberDeliveryState,
 )
-from multi_agent_mcp.domain.model.common import DeliveryTiming, Principal
+from multi_agent_mcp.domain.model.common import (
+    DeliveryTiming,
+    NamedEntityRef,
+    Principal,
+)
 from multi_agent_mcp.domain.model.delivery import (
     ChatWakeupState,
     DeliveryGuarantee,
@@ -39,6 +44,12 @@ from multi_agent_mcp.domain.model.message import (
     CommandLedgerEntry,
 )
 from multi_agent_mcp.domain.model.operator import OperatorCredential, OperatorStatus
+from multi_agent_mcp.domain.model.project import (
+    ControlProject,
+    ProjectDirectory,
+    ProjectItemKind,
+    ProjectScope,
+)
 from multi_agent_mcp.domain.model.ticket import (
     AccessTicket,
     AgentEnrollmentToken,
@@ -164,6 +175,7 @@ class AgentSessionRepository(Protocol):
     def list_sessions(
         self,
         *,
+        project_scope: ProjectScope | None = None,
         agent_id: int | None = None,
         enrollment_id: str | None = None,
         discoverable_only: bool = False,
@@ -263,6 +275,24 @@ class TicketRepository(Protocol):
     ) -> tuple[AccessTicket, ...]: ...
 
 
+@dataclass(frozen=True)
+class DirectoryMember:
+    member: ChatMember
+    session: NamedEntityRef | None
+    agent: NamedEntityRef | None
+
+
+@dataclass(frozen=True)
+class ControlChatEntry:
+    chat: Chat
+    participants: tuple[DirectoryMember, ...]
+    message_count: int
+    last_message_at_ms: int | None
+    last_message_preview: str | None
+    pending_invitation_count: int
+    cooldown_until_ms: int | None
+
+
 @runtime_checkable
 class ChatRepository(Protocol):
     def insert(self, chat: Chat) -> None: ...
@@ -276,12 +306,14 @@ class ChatRepository(Protocol):
         chat_kind: ChatKind | None = ChatKind.GROUP,
         status: str | None = None,
         keyword: str | None = None,
-        after_id: int = 0,
+        before_id: int | None = None,
+        project_scope: ProjectScope,
         limit: int = 100,
-    ) -> tuple[Chat, ...]: ...
+    ) -> tuple[ControlChatEntry, ...]: ...
     def list_accessible_for_principal(
         self,
         *,
+        project_scope: ProjectScope | None = None,
         principal: Principal,
         chat_kind: ChatKind | None = None,
         keyword: str | None = None,
@@ -621,7 +653,34 @@ class WakeupStateRepository(Protocol):
 
 
 @runtime_checkable
+class ProjectRepository(Protocol):
+    def list_public(
+        self, *, after_id: int, keyword: str | None, limit: int
+    ) -> tuple[ControlProject, ...]: ...
+    def require(self, project_id: int) -> ControlProject: ...
+    def insert(self, project: ControlProject) -> None: ...
+    def rename(self, project_id: int, name: str, expected_version: int) -> None: ...
+    def delete(self, project_id: int, expected_version: int) -> None: ...
+    def directory(self, *, include_direct: bool) -> ProjectDirectory: ...
+    def affiliations(
+        self, kind: ProjectItemKind, ids: tuple[int, ...]
+    ) -> dict[int, list[ControlProject]]: ...
+    def require_visible(
+        self, kind: ProjectItemKind, ids: tuple[int, ...], *, include_direct: bool
+    ) -> None: ...
+    def assign(
+        self,
+        kind: ProjectItemKind,
+        ids: tuple[int, ...],
+        *,
+        add: tuple[int, ...],
+        remove: tuple[int, ...],
+    ) -> bool: ...
+
+
+@runtime_checkable
 class UnitOfWork(Protocol):
+    projects: ProjectRepository
     agents: AgentRepository
     approvals: ApprovalRepository
     operators: OperatorCredentialRepository

@@ -27,6 +27,7 @@ from multi_agent_mcp.application.invitation.invitation_service import (
 from multi_agent_mcp.application.membership.handlers import (
     transfer_group_ownership_in_tx,
 )
+from multi_agent_mcp.application.registry.project_handlers import apply_projects
 from multi_agent_mcp.domain.canonical import (
     canonical_sha256,
     format_entity_id,
@@ -60,8 +61,10 @@ from multi_agent_mcp.domain.model.chat import (
 from multi_agent_mcp.domain.model.common import (
     IdGeneratorPort,
     NamedEntityRef,
+    Principal,
 )
 from multi_agent_mcp.domain.model.message import AttachmentStatus, ChatEvent
+from multi_agent_mcp.domain.model.project import parse_project_ids, project_ids_field
 from multi_agent_mcp.domain.policy.permission_guard import ChatPermissionGuard
 from multi_agent_mcp.domain.ports.repositories import TransactionManager, UnitOfWork
 from multi_agent_mcp.domain.ports.storage import BlobStorePort
@@ -86,8 +89,12 @@ class CreateChatHandler:
         idempotency: IdempotencyExecutor,
         qualifier: EntityQualifier,
         policy: ServerSecurityPolicy | None = None,
+        on_created: Callable[[ChatKind, int, tuple[str, ...]], None],
+        on_projects_changed: Callable[[ChatKind | None], None],
         on_outbox_enqueued: Callable[[], None] | None = None,
     ) -> None:
+        self._on_created = on_created
+        self._on_projects_changed = on_projects_changed
         self._ids = ids
         self._idempotency = idempotency
         self._qualifier = qualifier
@@ -110,6 +117,7 @@ class CreateChatHandler:
         allow_member_invites: bool = False,
         allow_member_mention_all: bool = False,
         creator_notification_mode: str | None = None,
+        project_ids: list[str] | tuple[str, ...] = (),
     ) -> dict[str, Any]:
         caller.require_tool("chat_manage:create")
         kind_enum = ChatKind(chat_kind)
@@ -124,7 +132,9 @@ class CreateChatHandler:
             else None
         )
 
+        projects = parse_project_ids(project_ids)
         fp_payload = {
+            **project_ids_field(projects),
             "allow_member_invites": allow_member_invites,
             "allow_member_mention_all": allow_member_mention_all,
             "chat_kind": kind_enum.value,
@@ -145,6 +155,41 @@ class CreateChatHandler:
             "title": title.strip() if title else None,
         }
         enqueued_delivery = False
+
+        reused_projects_changed = False
+
+        def reuse_direct(
+            uow: UnitOfWork,
+            existing_dm: Chat,
+            participants: tuple[Principal, Principal],
+        ) -> dict[str, Any]:
+            nonlocal reused_projects_changed
+            existing_members = uow.members.list_by_chat(
+                chat_id=existing_dm.chat_id, active_only=True
+            )
+            if {member.principal for member in existing_members} != set(participants):
+                raise ConflictError("Active direct chat membership changed.")
+            reused_projects_changed = apply_projects(
+                uow, "chat", existing_dm.chat_id, add=projects
+            )
+            return {
+                "chat": NamedEntityRef.of(
+                    existing_dm.title, existing_dm.chat_id, entity_kind="chat"
+                ).to_dict(),
+                "chat_kind": existing_dm.chat_kind.value,
+                "members": [
+                    {
+                        "member": NamedEntityRef.of(
+                            current_member_name(uow, m),
+                            m.member_id,
+                            entity_kind="member",
+                        ).to_dict(),
+                        "role": m.role.value,
+                    }
+                    for m in existing_members
+                ],
+                "reused": True,
+            }
 
         def _exec(uow: UnitOfWork, t_now: int) -> dict[str, Any]:
             nonlocal enqueued_delivery
@@ -173,27 +218,7 @@ class CreateChatHandler:
                 pair_key = make_pair_participants_key(participants[0], participants[1])
                 existing_dm = uow.chats.get_active_direct_by_pair_key(pair_key)
                 if existing_dm is not None:
-                    existing_members = uow.members.list_by_chat(
-                        chat_id=existing_dm.chat_id, active_only=True
-                    )
-                    return {
-                        "chat": NamedEntityRef.of(
-                            existing_dm.title, existing_dm.chat_id, entity_kind="chat"
-                        ).to_dict(),
-                        "chat_kind": existing_dm.chat_kind.value,
-                        "members": [
-                            {
-                                "member": NamedEntityRef.of(
-                                    current_member_name(uow, m),
-                                    m.member_id,
-                                    entity_kind="member",
-                                ).to_dict(),
-                                "role": m.role.value,
-                            }
-                            for m in existing_members
-                        ],
-                        "reused": True,
-                    }
+                    return reuse_direct(uow, existing_dm, participants)
 
                 resolved_title = (
                     title.strip()
@@ -218,31 +243,10 @@ class CreateChatHandler:
                 except ConflictError:
                     existing_dm = uow.chats.get_active_direct_by_pair_key(pair_key)
                     if existing_dm is not None:
-                        existing_members = uow.members.list_by_chat(
-                            chat_id=existing_dm.chat_id, active_only=True
-                        )
-                        return {
-                            "chat": NamedEntityRef.of(
-                                existing_dm.title,
-                                existing_dm.chat_id,
-                                entity_kind="chat",
-                            ).to_dict(),
-                            "chat_kind": existing_dm.chat_kind.value,
-                            "members": [
-                                {
-                                    "member": NamedEntityRef.of(
-                                        current_member_name(uow, m),
-                                        m.member_id,
-                                        entity_kind="member",
-                                    ).to_dict(),
-                                    "role": m.role.value,
-                                }
-                                for m in existing_members
-                            ],
-                            "reused": True,
-                        }
+                        return reuse_direct(uow, existing_dm, participants)
                     raise
 
+                apply_projects(uow, "chat", new_chat_id, add=projects)
                 resolved_entries = [
                     (
                         caller.principal,
@@ -358,6 +362,7 @@ class CreateChatHandler:
             )
 
             uow.chats.insert(chat)
+            apply_projects(uow, "chat", new_chat_id, add=projects)
             owner_member_id = self._ids.next_id()
             owner_member = ChatMember(
                 member_id=owner_member_id,
@@ -467,6 +472,16 @@ class CreateChatHandler:
             action=_exec,
             required_tool="chat_manage:create",
         )
+        if not replayed and not receipt["reused"]:
+            self._on_created(
+                kind_enum,
+                parse_entity_id(receipt["chat"]["id"], entity_kind="chat"),
+                tuple(
+                    inv["target_agent"]["id"] for inv in receipt.get("invitations", ())
+                ),
+            )
+        elif not replayed and reused_projects_changed:
+            self._on_projects_changed(kind_enum)
         if not replayed and enqueued_delivery and self._on_outbox_enqueued is not None:
             self._on_outbox_enqueued()
         return receipt

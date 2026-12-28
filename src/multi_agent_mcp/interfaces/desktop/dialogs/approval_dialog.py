@@ -56,6 +56,10 @@ from multi_agent_mcp.interfaces.desktop.theme import (
     format_ts_ms,
     plain_label,
 )
+from multi_agent_mcp.interfaces.desktop.views.project_state import (
+    parse_original_project_ids,
+    parse_requested_projects,
+)
 
 
 class ApprovalReviewDialog(QDialog):
@@ -99,6 +103,52 @@ class ApprovalReviewDialog(QDialog):
         self._mode_checkboxes: dict[str, QCheckBox] = {}
         self._decided: bool = False
 
+        # Frozen contract: top-level `requested_projects: [{id, name}]` (`name=None` if deleted).
+        self._requested_projects: list[dict[str, str | None]] = (
+            parse_requested_projects(
+                detail, context=f"审批详情 ({self._request_id or self._kind})"
+            )
+        )
+        orig_payload_raw = self._approval.get("original_payload") or {}
+        if self._session_creation is not None:
+            self._original_requested_project_ids: list[str] = (
+                parse_original_project_ids(
+                    self._session_creation.get("project_ids"),
+                    context="工作区创建会话申请",
+                )
+            )
+        elif self._kind == "import_conversation":
+            self._original_requested_project_ids = parse_original_project_ids(
+                orig_payload_raw.get("project_ids"),
+                context="原生对话导入申请",
+            )
+        else:
+            self._original_requested_project_ids = []
+        self._deleted_requested_project_ids: list[str] = [
+            str(p["id"]) for p in self._requested_projects if p["name"] is None
+        ]
+        req_id_set = {str(p["id"]) for p in self._requested_projects}
+        orig_id_set = set(self._original_requested_project_ids)
+        self._projects_mismatch: bool = req_id_set != orig_id_set
+        self._adopt_with_projects: bool = bool(
+            self._kind == "import_conversation"
+            and (orig_payload_raw.get("binding") or {}).get("session")
+            and (self._requested_projects or self._original_requested_project_ids)
+        )
+        if self._projects_mismatch:
+            orig_txt = "、".join(sorted(orig_id_set)) or "无"
+            req_txt = "、".join(sorted(req_id_set)) or "无"
+            self._projects_block_reason: str | None = (
+                f"审批详情中的项目投影（{req_txt}）与原始冻结申请（{orig_txt}）不一致，已禁止批准；请刷新后核对或拒绝重提。"
+            )
+        elif self._deleted_requested_project_ids:
+            deleted_list = "、".join(self._deleted_requested_project_ids)
+            self._projects_block_reason = f"原申请包含已删除的项目（{deleted_list}），无法批准；请拒绝或取消后由申请人重新申请。"
+        elif self._adopt_with_projects:
+            self._projects_block_reason = "该导入申请为原地接管已有身份，不得携带项目归属；请拒绝或取消后重新申请。"
+        else:
+            self._projects_block_reason = None
+
         self.setWindowTitle(f"审批详情 · {self._request_id} ({self._kind})")
         self.setMinimumSize(780, 680)
 
@@ -132,6 +182,19 @@ class ApprovalReviewDialog(QDialog):
                 word_wrap=True,
             )
             body.addWidget(drift_lbl)
+        if (
+            self._projects_mismatch
+            and self._session_creation is None
+            and self._kind != "import_conversation"
+            and self._projects_block_reason
+        ):
+            body.addWidget(
+                plain_label(
+                    self._projects_block_reason,
+                    object_name="DangerBanner",
+                    word_wrap=True,
+                )
+            )
 
         # Metadata box
         meta_box = QGroupBox("申请元数据（系统事实）")
@@ -267,6 +330,9 @@ class ApprovalReviewDialog(QDialog):
                 self._btn_approve.setText("批准接入")
                 self._btn_approve.setAutoDefault(False)
                 self._update_import_action()
+            elif self._projects_block_reason:
+                self._btn_approve.setEnabled(False)
+                self._btn_approve.setToolTip(self._projects_block_reason)
             self._btn_approve.setProperty("variant", "primary")
             self._btn_approve.clicked.connect(self._on_approve)
             foot.addWidget(self._btn_approve)
@@ -291,6 +357,23 @@ class ApprovalReviewDialog(QDialog):
             self._probe_badge.setText("草稿已修改，旧探测结果已失效（可重新探测）")
             self._probe_badge.style().polish(self._probe_badge)
 
+    def _format_requested_projects_text(self) -> str:
+        if not self._requested_projects and not self._original_requested_project_ids:
+            return "未指定（保持未分组）"
+        by_id = {str(entry["id"]): entry["name"] for entry in self._requested_projects}
+        ordered_ids = list(self._original_requested_project_ids) + [
+            pid for pid in by_id if pid not in self._original_requested_project_ids
+        ]
+        parts: list[str] = []
+        for pid in ordered_ids:
+            if pid not in by_id:
+                parts.append(f"{pid}（缺少投影）")
+            elif by_id[pid] is None:
+                parts.append(f"{pid}（已删除）")
+            else:
+                parts.append(f"{by_id[pid]} ({pid})")
+        return "、".join(parts)
+
     def _build_import_review(self, body: QVBoxLayout, orig: dict[str, Any]) -> None:
         box = QGroupBox("导入已有原生对话")
         form = QFormLayout(box)
@@ -313,6 +396,22 @@ class ApprovalReviewDialog(QDialog):
         form.addRow(
             "原生对话 ID", plain_label(orig["external_session_id"], selectable=True)
         )
+        form.addRow(
+            "申请归属项目（只读）",
+            plain_label(
+                self._format_requested_projects_text(),
+                word_wrap=True,
+                selectable=True,
+            ),
+        )
+        if self._projects_block_reason:
+            form.addRow(
+                plain_label(
+                    self._projects_block_reason,
+                    object_name="DangerBanner",
+                    word_wrap=True,
+                )
+            )
         final = self._approval.get("final_payload") or {}
         self._adopt_ref = orig["binding"]["session"]
         proposed_name = (self._adopt_ref or {}).get("name") or orig.get("name") or ""
@@ -352,7 +451,9 @@ class ApprovalReviewDialog(QDialog):
 
     def _update_import_action(self, *_: Any) -> None:
         self._confirm_import.setEnabled(self.probe_valid)
-        if not self._btn_probe.isEnabled():
+        if self._projects_block_reason:
+            hint = self._projects_block_reason
+        elif not self._btn_probe.isEnabled():
             hint = "正在核验原生对话…"
         elif (
             not self.probe_valid
@@ -376,7 +477,9 @@ class ApprovalReviewDialog(QDialog):
         self._btn_approve.setToolTip(hint)
         self._probe_badge.setText(hint or "已核验并确认，可以批准接入。")
         self._probe_badge.setObjectName(
-            "StatusPillOk" if self.probe_valid else "StatusPillWarn"
+            "StatusPillOk"
+            if (self.probe_valid and not self._projects_block_reason)
+            else "StatusPillWarn"
         )
         self._probe_badge.style().polish(self._probe_badge)
 
@@ -600,6 +703,15 @@ class ApprovalReviewDialog(QDialog):
         field("初始化内容（首次输入）", intent["initial_prompt"] or "—")
         field("模型", intent["model"])
         field("运行参数", json.dumps(intent["runtime_config"], ensure_ascii=False))
+        field("申请归属项目（只读）", self._format_requested_projects_text())
+        if self._projects_block_reason:
+            form.addRow(
+                plain_label(
+                    self._projects_block_reason,
+                    object_name="DangerBanner",
+                    word_wrap=True,
+                )
+            )
         for index, entry in enumerate(intent["workspaces"]):
             role = "主目录" if index == 0 else f"附加目录 {index}"
             state = "申请新增" if entry["add"] else "已登记"
@@ -865,6 +977,9 @@ class ApprovalReviewDialog(QDialog):
         self._dispatcher.submit(_work, on_success=_ok, on_error=_err)
 
     def _on_approve(self) -> None:
+        if self._projects_block_reason:
+            QMessageBox.warning(self, "无法批准", self._projects_block_reason)
+            return
         try:
             body = self.build_approve_request_body()
         except ValueError as exc:

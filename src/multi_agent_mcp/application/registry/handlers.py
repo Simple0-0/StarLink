@@ -27,6 +27,10 @@ from multi_agent_mcp.application.registry.native_identity import (
     NativeConversationIndex,
     host_for_namespace,
 )
+from multi_agent_mcp.application.registry.project_handlers import (
+    apply_projects,
+    project_refs,
+)
 from multi_agent_mcp.domain.canonical import (
     format_entity_id,
     normalize_workspace_path,
@@ -68,6 +72,7 @@ from multi_agent_mcp.domain.model.agent import (
     transport_from_dict,
 )
 from multi_agent_mcp.domain.model.approval import ApprovalStatus
+from multi_agent_mcp.domain.model.chat import ChatKind
 from multi_agent_mcp.domain.model.collaboration import AgentIdentity, validated_profile
 from multi_agent_mcp.domain.model.common import (
     DeliveryTiming,
@@ -84,6 +89,11 @@ from multi_agent_mcp.domain.model.delivery import (
     SessionRuntimeLease,
 )
 from multi_agent_mcp.domain.model.invitation import InvitationStatus
+from multi_agent_mcp.domain.model.project import (
+    ProjectDelta,
+    parse_project_ids,
+    project_ids_field,
+)
 from multi_agent_mcp.domain.model.ticket import (
     AccessTicket,
     TicketOrigin,
@@ -918,13 +928,16 @@ class CreateSessionHandler:
         additional_workspaces: list[str] | tuple[str, ...] | None = None,
         model: str | None = None,
         runtime_config: dict[str, Any] | None = None,
+        project_ids: list[str] | tuple[str, ...] = (),
     ) -> dict[str, Any]:
         _require_control_actor(caller)
         if workspace_name is not None and workspace_root is not None:
             raise ValidationError(
                 "Specify at most one of `workspace_name` or `workspace_root`."
             )
+        projects = parse_project_ids(project_ids)
         fp_payload: dict[str, Any] = {
+            **project_ids_field(projects),
             "additional_workspaces": (
                 list(additional_workspaces) if additional_workspaces else []
             ),
@@ -974,6 +987,7 @@ class CreateSessionHandler:
                 require_model_for_managed=False,
             )
             uow.sessions.insert(session)
+            apply_projects(uow, "session", session.session_id, add=projects)
             return {
                 "session_detail": serialize_session(
                     session, agent=agent, include_runtime_details=True
@@ -1339,16 +1353,27 @@ class GetSelfSessionHandler:
             agent = uow.agents.get_by_id(session.agent_id)
             if agent is None:
                 raise NotFoundError("Parent RegisteredAgent was not found.")
-            return own_agent_profile(session, agent)
+            return {
+                **own_agent_profile(session, agent),
+                "projects": project_refs(uow, "session", session.session_id),
+            }
 
 
 _UNSET: Any = object()
 
 
 class UpdateSelfProfileHandler:
-    """`self_profile`: updates caller's own `name` and/or `description`, plus display `workspace_root`/`model` for pull_only."""
+    """Update only the authenticated profile and its project memberships."""
 
-    def __init__(self, *, idempotency: IdempotencyExecutor) -> None:
+    def __init__(
+        self,
+        *,
+        idempotency: IdempotencyExecutor,
+        on_directory_updated: Callable[[], None],
+        on_projects_changed: Callable[[ChatKind | None], None],
+    ) -> None:
+        self._on_directory_updated = on_directory_updated
+        self._on_projects_changed = on_projects_changed
         self._idempotency = idempotency
 
     def handle(
@@ -1360,25 +1385,31 @@ class UpdateSelfProfileHandler:
         description: Any = _UNSET,
         workspace_root: Any = _UNSET,
         model: Any = _UNSET,
+        add_project_ids: list[str] | tuple[str, ...] = (),
+        remove_project_ids: list[str] | tuple[str, ...] = (),
     ) -> dict[str, Any]:
         caller.require_tool("self_profile")
-        changes = validated_profile(
-            {
-                field: value
-                for field, value in (
-                    ("name", name),
-                    ("role_description", description),
-                    ("workspace_root", workspace_root),
-                    ("model", model),
-                )
-                if value is not _UNSET
-            }
-        )
+        delta = ProjectDelta.parse(add_project_ids, remove_project_ids)
+        fields = {
+            field: value
+            for field, value in (
+                ("name", name),
+                ("role_description", description),
+                ("workspace_root", workspace_root),
+                ("model", model),
+            )
+            if value is not _UNSET
+        }
+        if not fields and not delta:
+            raise ValidationError("Supply a profile field or a project change.")
+        changes = validated_profile(fields) if fields else {}
         if "role_description" in changes:
             changes["description"] = changes.pop("role_description")
         target_session_id = caller.session.session_id
+        projects_changed = False
 
         def _exec(uow: UnitOfWork, t_now: int) -> dict[str, Any]:
+            nonlocal projects_changed
             existing = uow.sessions.get_by_id(target_session_id)
             if existing is None or existing.status is not AgentSessionStatus.ACTIVE:
                 raise NotFoundError("Authenticated Agent is no longer active.")
@@ -1393,6 +1424,9 @@ class UpdateSelfProfileHandler:
                 raise PermissionDeniedError(
                     "Only active_fetch Agents may self-report display workspace_root or model via self_profile."
                 )
+            projects_changed = apply_projects(
+                uow, "session", target_session_id, add=delta.add, remove=delta.remove
+            )
             updated = dataclasses.replace(existing, **changes)
             if updated == existing:
                 return own_agent_profile(existing, agent)
@@ -1402,14 +1436,18 @@ class UpdateSelfProfileHandler:
             uow.sessions.update(updated, expected_version=existing.version)
             return own_agent_profile(updated, agent)
 
-        receipt, _ = self._idempotency.execute(
+        receipt, replayed = self._idempotency.execute(
             caller=caller,
             command_name="self_profile",
             operation_id=operation_id,
-            fingerprint_payload=changes,
+            fingerprint_payload={**changes, **delta.fingerprint()},
             action=_exec,
             required_tool="self_profile",
         )
+        if not replayed and changes:
+            self._on_directory_updated()
+        if not replayed and projects_changed:
+            self._on_projects_changed(None)
         return receipt
 
 

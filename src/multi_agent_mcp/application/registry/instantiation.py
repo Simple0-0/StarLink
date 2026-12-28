@@ -13,6 +13,10 @@ from multi_agent_mcp.application.common.entity_qualifier import EntityQualifier
 from multi_agent_mcp.application.common.idempotency import IdempotencyExecutor
 from multi_agent_mcp.application.common.security_policy import ServerSecurityPolicy
 from multi_agent_mcp.application.registry.handlers import CreateSessionHandler
+from multi_agent_mcp.application.registry.project_handlers import (
+    apply_projects,
+    require_projects,
+)
 from multi_agent_mcp.application.registry.targeted_requests import (
     insert_targeted_request,
 )
@@ -42,6 +46,7 @@ from multi_agent_mcp.domain.model.agent import (
 )
 from multi_agent_mcp.domain.model.approval import ApprovalKind
 from multi_agent_mcp.domain.model.common import NamedEntityRef
+from multi_agent_mcp.domain.model.project import parse_project_ids, project_ids_field
 from multi_agent_mcp.domain.model.workspace_selection import (
     SessionCreationIntent,
     SessionWorkspaces,
@@ -62,6 +67,7 @@ class ManagedAgentInstantiation:
         policy: ServerSecurityPolicy,
         drivers: AgentDriverRegistry,
         sessions: CreateSessionHandler,
+        on_directory_updated: Callable[[], None],
         on_approval_updated: Callable[[str], None],
     ) -> None:
         self._tx = tx
@@ -69,6 +75,7 @@ class ManagedAgentInstantiation:
         self._policy = policy
         self._drivers = drivers
         self._sessions = sessions
+        self._on_directory_updated = on_directory_updated
         self._on_approval_updated = on_approval_updated
 
     def _instantiability_status(
@@ -180,6 +187,7 @@ class ManagedAgentInstantiation:
         permission_mode: str | None = None,
         effort: str | None = None,
         sandbox: bool | None = None,
+        project_ids: list[str] | tuple[str, ...] = (),
     ) -> dict[str, Any]:
         """`agent_instantiate`: creates a brand-new discoverable managed AgentSession or requests approval for the missing directories."""
         caller.require_tool("agent_instantiate")
@@ -231,7 +239,9 @@ class ManagedAgentInstantiation:
                     "`sandbox` may only be set to true to tighten isolation (cannot relax environment isolation)."
                 )
 
+        projects = parse_project_ids(project_ids)
         fp_payload = {
+            **project_ids_field(projects),
             "additional_workspaces": [w.to_dict() for w in extras],
             "agent": agent_ref.to_dict(),
             "description": clean_desc,
@@ -341,7 +351,9 @@ class ManagedAgentInstantiation:
                 require_model_for_managed=True,
             )
             if workspaces.additions:
+                require_projects(uow, projects)
                 intent: SessionCreationIntent = {
+                    **project_ids_field(projects),
                     "session": NamedEntityRef.of(
                         session.name, session.session_id, entity_kind="session"
                     ).to_dict(),
@@ -367,6 +379,7 @@ class ManagedAgentInstantiation:
                 return {"status": "pending_approval", "request_id": request.request_id}
 
             uow.sessions.insert(session)
+            apply_projects(uow, "session", session.session_id, add=projects)
             return {
                 "status": "created",
                 "additional_workspaces": [e.name for e in resolved_extras],
@@ -392,6 +405,8 @@ class ManagedAgentInstantiation:
         )
         if not replayed and receipt["status"] == "pending_approval":
             self._on_approval_updated(receipt["request_id"])
+        elif not replayed:
+            self._on_directory_updated()
         return receipt
 
     @staticmethod

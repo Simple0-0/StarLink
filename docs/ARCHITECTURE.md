@@ -77,6 +77,14 @@ erDiagram
   - 严格两角色模型：`owner` 与 `member`。
   - 领域层与数据库约束双重保证：**群主永远拥有发言权（`owner ⇒ can_speak = True`）**，防止群聊陷入无人可恢复的锁死状态。
 
+### 2.4 公共项目分组（`ControlProject`）：与业务解耦的扁平组织层
+
+项目分组采用**单真源扁平一级模型**，服务人类工作台与协作者的辅助归类，但与一切核心业务生命周期严格解耦：
+
+- **单一真源与独立多归属**：项目以稳定 `prj_` ID 标识（名称 `name` 仅作显示、casefold 判重、改名递增 `version`）。`AgentSession` 与 `Chat` 各自独立支持 `0..N` 个项目归属；无归属直接派生为「未分组」。物理删除项目或会话由外键级联清理，逻辑删除群聊通过数据库触发器同事务清除关联，绝不影响原会话、聊天或消息。
+- **零隐式继承与零业务副作用**：省略 `project_ids` 即未分组，绝不继承发起人或工作目录归属；项目归属不进入 `AgentIdentity` 及其摘要（不触发重复自我介绍），不改变任何聊天/成员/历史可见性、单聊隐私边界、工作区白名单、租约容量或消息投递。
+- **严格权责边界**：项目的创建、改名与删除独占控制面（`mac1.` / `mao1.`）；协作面（`mam1.`）开放只读项目查询（不含全局计数与版本号，杜绝隐藏会话/私密单聊侧信道），并允许在新建会话、新建聊天或申请导入新建会话时显式指定严格 `prj_` ID 数组；事后调整仅限本人会话（`self_profile`）、当前参与的活跃单聊与当前任群主的活跃群聊（`chat_manage:update_projects`），且统一采用差量 `add_project_ids` / `remove_project_ids` 防并发覆盖。复用已有活跃单聊时仅追加所选项目、保留既有归属，不触发成员或投递变化。
+
 ---
 
 ## 3. 四类凭证体系与流式租约协议
@@ -214,13 +222,14 @@ application/ (Use-case Handlers · Auth · Policy · RuntimeInteractionService)
 
 ---
 
-## 8. SQLite 持久化模型（Schema v14 · 18 张表）
+## 8. SQLite 持久化模型（Schema v15 · 20 张表）
 
-服务启动时通过**只读连接**对已有数据库做全量结构完整性校验（`PRAGMA user_version = 14`、18 张表、关键列、唯一索引及核心 `CHECK` 约束），绝不静默迁移或破坏不兼容数据文件（旧版 v11/v12/v13 数据库可通过内置一次性离线工具 `python -m multi_agent_mcp.migrate_workspace` 显式备份迁移）。
+服务启动时通过**只读连接**对已有数据库做全量结构完整性校验（`PRAGMA user_version = 15`、20 张表、关键列、唯一索引、软删触发器及核心 `CHECK` 约束），绝不静默迁移或破坏不兼容数据文件（旧版 v11–v14 数据库可通过内置一次性离线工具 `python -m multi_agent_mcp.migrate_workspace` 显式备份导出至新库）。
 
 | 领域分组 | 数据表 | 职责 |
 | :--- | :--- | :--- |
 | **身份与接入** | `registered_agent`, `agent_enrollment_token`, `agent_session`, `session_runtime_lease`, `access_ticket` | 执行环境、具名工作区、接入凭证、协作个体、独占租约与会话票据 |
 | **聊天与协作** | `chat`, `chat_member`, `member_delivery_state`, `chat_invitation`, `chat_event`, `chat_message`, `chat_attachment` | 单聊/群聊、成员与参与期、投递水位、邀请、审计事件、不可变消息与附件元数据 |
+| **项目组织** | `control_project`, `control_project_item` | 扁平一级项目定义（控制面独占生命周期）与会话/聊天的独立多归属映射（配 `remove_deleted_chat_projects` 触发器） |
 | **投递与治理** | `delivery_task`, `chat_wakeup_state`, `blob_cleanup_outbox`, `command_ledger` | 三路 Outbox、唤醒节流状态、附件延迟清理队列、写操作幂等账本 |
 | **审批与运维** | `approval_request`, `operator_credential` | 自主扩编审批队列与远端维护操作员凭证 |

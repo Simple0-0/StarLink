@@ -4,15 +4,20 @@ from __future__ import annotations
 
 from typing import Any
 
-from multi_agent_mcp.application.common.caller import CallerContext
+from multi_agent_mcp.application.common.caller import (
+    CallerContext,
+    revalidate_live_ticket_and_lease,
+)
 from multi_agent_mcp.application.common.entity_qualifier import (
     EntityQualifier,
     current_member_name,
     member_identity,
 )
 from multi_agent_mcp.application.execution_status import ExecutionStatusService
+from multi_agent_mcp.application.registry.project_handlers import project_refs
 from multi_agent_mcp.domain.canonical import (
     format_entity_id,
+    now_ms,
     parse_optional_after_id,
 )
 from multi_agent_mcp.domain.errors import ValidationError
@@ -22,6 +27,7 @@ from multi_agent_mcp.domain.model.chat import (
 )
 from multi_agent_mcp.domain.model.collaboration import AgentIdentity
 from multi_agent_mcp.domain.model.common import NamedEntityRef
+from multi_agent_mcp.domain.model.project import ProjectScope, parse_directory_id
 from multi_agent_mcp.domain.ports.repositories import TransactionManager
 
 
@@ -35,6 +41,7 @@ class ListDiscoverableSessionsHandler:
         self,
         *,
         caller: CallerContext,
+        project_id: str | None = None,
         keyword: str | None = None,
         after_id: str | None = None,
         limit: int = 50,
@@ -44,7 +51,15 @@ class ListDiscoverableSessionsHandler:
             raise ValidationError("limit must be between 1 and 200.")
         after_int = parse_optional_after_id(after_id, entity_kind="agent")
         page = await self._status.page(
-            caller=caller, keyword=keyword, after_id=after_int, limit=limit
+            caller=caller,
+            keyword=keyword,
+            after_id=after_int,
+            limit=limit,
+            project_scope=ProjectScope(
+                "project", parse_directory_id(project_id, "project")
+            )
+            if project_id is not None
+            else None,
         )
         return {
             "next_after_id": (
@@ -73,6 +88,7 @@ class ListChatsHandler:
         *,
         caller: CallerContext,
         chat_kind: str | None = None,
+        project_id: str | None = None,
         keyword: str | None = None,
         after_id: str | None = None,
         limit: int = 50,
@@ -82,9 +98,23 @@ class ListChatsHandler:
             raise ValidationError("limit must be between 1 and 200.")
         kind_enum = ChatKind(chat_kind) if chat_kind is not None else None
         after_int = parse_optional_after_id(after_id, entity_kind="chat")
+        scope = (
+            ProjectScope("project", parse_directory_id(project_id, "project"))
+            if project_id is not None
+            else None
+        )
         with self._tx.read() as uow:
+            revalidate_live_ticket_and_lease(
+                uow,
+                ticket_id=caller.ticket.ticket_id,
+                required_tool="collab_query:chats",
+                current_ms=now_ms(),
+            )
+            if scope and scope.project_id is not None:
+                uow.projects.require(scope.project_id)
             chats = uow.chats.list_accessible_for_principal(
                 principal=caller.principal,
+                project_scope=scope,
                 chat_kind=kind_enum,
                 keyword=keyword,
                 after_id=after_int,
@@ -225,6 +255,7 @@ class GetChatDetailHandler:
                     q.chat.title, q.chat.chat_id, entity_kind="chat"
                 ).to_dict(),
                 "chat_kind": q.chat.chat_kind.value,
+                "projects": project_refs(uow, "chat", q.chat.chat_id),
                 "members": members_out,
                 "profile": {
                     "description": q.chat.description,

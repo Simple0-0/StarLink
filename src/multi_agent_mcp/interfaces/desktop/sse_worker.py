@@ -159,6 +159,9 @@ class SseSignalThread(QThread):
                                 event_name = line[6:].strip()
                             elif line.startswith("data:"):
                                 data_lines.append(line[5:].strip())
+                        # A graceful end of the stream also leaves a gap before reconnect.
+                        if not self._stop_event.is_set():
+                            self.disconnected.emit("实时信号流已结束")
             except httpx.HTTPError as exc:
                 if not self._stop_event.is_set():
                     self.disconnected.emit(str(exc))

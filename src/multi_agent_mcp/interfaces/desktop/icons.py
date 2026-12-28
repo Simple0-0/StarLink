@@ -178,6 +178,16 @@ def _draw_outbox(p: QPainter, s: float) -> None:
     p.drawLine(QPointF(s * 0.65, s * 0.30), QPointF(s * 0.50, s * 0.16))
 
 
+def _draw_native_conversations(p: QPainter, s: float) -> None:
+    # Isolated native transcript terminal frame with prompt chevron & line
+    p.drawRoundedRect(
+        QRectF(s * 0.16, s * 0.18, s * 0.68, s * 0.64), s * 0.12, s * 0.12
+    )
+    p.drawLine(QPointF(s * 0.30, s * 0.39), QPointF(s * 0.43, s * 0.50))
+    p.drawLine(QPointF(s * 0.43, s * 0.50), QPointF(s * 0.30, s * 0.61))
+    p.drawLine(QPointF(s * 0.52, s * 0.61), QPointF(s * 0.70, s * 0.61))
+
+
 def _draw_settings(p: QPainter, s: float) -> None:
     # Clean sliders icon (more crisp at 16px than a toothed gear)
     for y, knob_x in ((0.28, 0.36), (0.50, 0.64), (0.72, 0.42)):
@@ -190,6 +200,7 @@ _NAV_DRAWERS: dict[str, Callable[[QPainter, float], None]] = {
     "approvals": _draw_approvals,
     "runtime_interactions": _draw_runtime_interactions,
     "groups": _draw_groups,
+    "native_conversations": _draw_native_conversations,
     "agents": _draw_agents,
     "sessions": _draw_sessions,
     "tickets": _draw_tickets,

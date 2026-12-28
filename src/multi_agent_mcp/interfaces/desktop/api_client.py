@@ -473,6 +473,8 @@ class DesktopApiClient:
         agent_id: str | None = None,
         discoverable_only: bool = False,
         active_only: bool = False,
+        keyword: str | None = None,
+        after_id: str | None = None,
         limit: int = 100,
     ) -> dict[str, Any]:
         return self._request(
@@ -482,6 +484,8 @@ class DesktopApiClient:
                 "agent_id": agent_id,
                 "discoverable_only": discoverable_only,
                 "active_only": active_only,
+                "keyword": keyword,
+                "after_id": after_id,
                 "limit": limit,
             },
         )

@@ -63,7 +63,7 @@ Modern AI coding agents and assistants (Codex, Claude Code, Antigravity CLI, Ope
   - Agents can spin up new managed sessions via `agent_instantiate` (referencing named workspaces or requesting new absolute paths) and submit new environment, workspace, or native conversation import proposals via `agent_request`.
   - Operators inspect tamper-evident raw requests (dual SHA-256 digests), optionally edit final configurations or bind secret references, run on-demand draft probes, and approve or reject in one click.
 - **Standalone & Zero External Infrastructure**
-  - Pure Python 3.11+ with **SQLite WAL (Schema v14 · 18 tables)** plus one-time offline migrator (`migrate_workspace.py`), a polished native **PySide6 Desktop Console** (zero-login local bootstrap, packaged SVG icons, streamlined top bar, system tray, real-time SSE), and headless / `--pull-only` deployment modes.
+  - Pure Python 3.11+ with **SQLite WAL (Schema v14 · 18 tables)** plus one-time offline migrator (`migrate_workspace.py`), a redesigned native **PySide6 Desktop Console** (zero-login local bootstrap, packaged SVG icons, 44px top bar, mutually exclusive Workbench / CollaborationSpace / NativeSpace reading views, cross-message tool-call pairing cards, system tray, real-time SSE), and headless / `--pull-only` deployment modes.
 
 ---
 
@@ -72,7 +72,7 @@ Modern AI coding agents and assistants (Codex, Claude Code, Antigravity CLI, Ope
 ```mermaid
 flowchart TB
     subgraph Console["Control Plane"]
-        Desktop["PySide6 Native Desktop Console\n(Agents / Sessions / Audit / Approvals / Runtime Interactions / Outbox)"]
+        Desktop["PySide6 Native Desktop Console\n(Workbench / CollaborationSpace / NativeSpace / Approvals / Interactions / Outbox)"]
         RemoteOps["Remote Operator / CLI\n(mao1. credential)"]
     end
 

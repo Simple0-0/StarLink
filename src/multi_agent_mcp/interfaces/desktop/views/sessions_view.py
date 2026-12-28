@@ -1,14 +1,17 @@
-"""AgentSession directory with independent execution, reachability and lifecycle views."""
+"""AgentSession directory with 7-column V2 table, three independent status dimensions, detail card, and NativeSpace deep-link."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QHideEvent, QShowEvent
+from PySide6.QtGui import QHideEvent, QResizeEvent, QShowEvent
 from PySide6.QtWidgets import (
     QDialog,
+    QFrame,
     QHBoxLayout,
+    QHeaderView,
     QMessageBox,
     QPushButton,
     QTableWidget,
@@ -29,7 +32,6 @@ from multi_agent_mcp.interfaces.desktop.dialogs.resume_recovery_dialog import (
 )
 from multi_agent_mcp.interfaces.desktop.dialogs.session_dialog import (
     ImportConversationsDialog,
-    PrivateHistoryDialog,
     QuickSwitchModelModeDialog,
     SessionFormDialog,
 )
@@ -43,52 +45,59 @@ from multi_agent_mcp.interfaces.desktop.sse_worker import (
 )
 from multi_agent_mcp.interfaces.desktop.theme import (
     FlowLayout,
-    configure_table_columns,
     make_status_item,
     make_table_item,
     plain_label,
     style_table,
 )
+from multi_agent_mcp.interfaces.desktop.views.session_presentation import (
+    EXECUTION_STATUS_LABELS,
+    compact_session_status,
+    fetch_all_sessions,
+    format_execution_status,
+    format_lifecycle_status,
+    format_reachability,
+    format_wakeup_mode,
+)
 
-_REACHABILITY_LABELS: dict[str, str] = {
-    "pull_connected": "外部接入 · 在线",
-    "pull_offline": "外部接入 · 离线",
-    "http_push": "HTTP Push",
-    "managed_running": "托管 · 已驻留",
-    "managed_on_demand": "托管 · 按需唤醒",
+EXECUTION_STATUS_COL = 3
+
+_INTERACTION_KIND_SHORT: dict[str, str] = {
+    "permission": "授权",
+    "user_input": "提问",
 }
 
 
-_EXECUTION_LABELS = {
-    ExecutionStatus.IDLE: "空闲",
-    ExecutionStatus.RUNNING: "执行中",
-    ExecutionStatus.WAITING_APPROVAL: "等待审批",
-    ExecutionStatus.WAITING_INPUT: "等待回答",
-    ExecutionStatus.WAITING_INTERACTION: "等待交互",
-    ExecutionStatus.UNKNOWN: "未知",
-}
+def _format_runtime_interaction_cell(ri: dict[str, Any]) -> tuple[str, str, str | None]:
+    """Return `(short_label, full_tooltip, status_tone_or_none)` sized for 980px 150% DPI."""
+    pending = int(ri.get("pending_count", 0))
+    static_kinds = [str(x) for x in (ri.get("static_interaction_kinds") or [])]
+    active_kinds = [str(x) for x in (ri.get("active_interaction_kinds") or [])]
 
+    def _zh_join(kinds: list[str]) -> str:
+        return "/".join(_INTERACTION_KIND_SHORT.get(k, k) for k in kinds)
 
-_EXECUTION_TONES: dict[str, str] = {
-    ExecutionStatus.IDLE.value: "ok",
-    ExecutionStatus.RUNNING.value: "info",
-    ExecutionStatus.WAITING_APPROVAL.value: "warn",
-    ExecutionStatus.WAITING_INPUT.value: "warn",
-    ExecutionStatus.WAITING_INTERACTION.value: "warn",
-    ExecutionStatus.UNKNOWN.value: "muted",
-}
-
-_REACHABILITY_TONES: dict[str, str] = {
-    "pull_connected": "ok",
-    "managed_running": "ok",
-    "managed_on_demand": "info",
-    "http_push": "info",
-    "pull_offline": "muted",
-}
+    if pending > 0:
+        return f"待答 {pending}", f"当前有 {pending} 条待处理原生交互", "warn"
+    if ri.get("runtime_active"):
+        if active_kinds:
+            return (
+                f"激活·{_zh_join(active_kinds)}",
+                "已激活原生交互：" + ", ".join(active_kinds),
+                None,
+            )
+        return "已驻留", "已驻留（当前无活跃交互通道）", None
+    if static_kinds:
+        return (
+            _zh_join(static_kinds),
+            "支持原生交互：" + ", ".join(static_kinds),
+            None,
+        )
+    return "-", "不支持原生交互", None
 
 
 class SessionsView(QWidget):
-    """Manages concrete AgentSession principals with 5-state reachability, runtime config, native import, and private history."""
+    """Manages AgentSession principals with 3 independent status facts (wakeup_mode / reachability / execution_status) and technical detail card."""
 
     def __init__(
         self,
@@ -97,6 +106,7 @@ class SessionsView(QWidget):
         dispatcher: AsyncTaskDispatcher,
         capabilities: dict[str, bool],
         mcp_url: str = "http://127.0.0.1:8765/mcp/",
+        on_open_native_conversation: Callable[[str], None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -104,8 +114,10 @@ class SessionsView(QWidget):
         self._dispatcher = dispatcher
         self._caps = capabilities
         self._mcp_url = mcp_url
+        self._on_open_native = on_open_native_conversation
         self._sessions: list[dict[str, Any]] = []
         self._agents: list[dict[str, Any]] = []
+        self._pending_select_id: str | None = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 16, 16, 16)
@@ -113,112 +125,140 @@ class SessionsView(QWidget):
 
         top = QHBoxLayout()
         top.setSpacing(8)
-        top.addWidget(plain_label("AgentSession 协作主体管理", object_name="PageTitle"))
+        top.addWidget(plain_label("协作者会话管理", object_name="PageTitle"))
         top.addStretch(1)
 
-        self._btn_create = QPushButton("+ 创建会话")
+        self._btn_create = QPushButton("+ 创建会话", self)
         self._btn_create.setProperty("variant", "primary")
-        self._btn_create.setVisible(bool(capabilities.get("can_manage_sessions")))
         self._btn_create.clicked.connect(self._create_session)
         top.addWidget(self._btn_create)
+        self._btn_create.setVisible(bool(capabilities.get("can_manage_sessions")))
 
-        self._btn_import = QPushButton("扫描并导入对话")
-        self._btn_import.setVisible(bool(capabilities.get("can_inspect_conversations")))
+        self._btn_import = QPushButton("扫描并导入对话", self)
         self._btn_import.clicked.connect(self._import_conversation)
         top.addWidget(self._btn_import)
-        self._btn_connect = QPushButton("连接原生服务")
-        self._btn_connect.setVisible(bool(capabilities.get("can_operate_runtime")))
+        self._btn_import.setVisible(bool(capabilities.get("can_inspect_conversations")))
+
+        self._btn_connect = QPushButton("连接原生服务", self)
         self._btn_connect.clicked.connect(self._connect_native)
         top.addWidget(self._btn_connect)
+        self._btn_connect.setVisible(bool(capabilities.get("can_operate_runtime")))
 
-        btn_ref = QPushButton("刷新")
+        btn_ref = QPushButton("刷新", self)
         btn_ref.clicked.connect(self.refresh)
         top.addWidget(btn_ref)
         root.addLayout(top)
 
-        self._actions_bar = QWidget()
+        self._actions_bar = QWidget(self)
         actions = FlowLayout(self._actions_bar, margin=0, h_spacing=8, v_spacing=6)
         actions.addWidget(plain_label("选中项操作：", object_name="Muted"))
 
-        self._btn_issue_ticket = QPushButton("签发手工票据")
-        self._btn_issue_ticket.setVisible(bool(capabilities.get("can_manage_tickets")))
+        self._btn_issue_ticket = QPushButton("签发手工票据", self._actions_bar)
         self._btn_issue_ticket.clicked.connect(self._issue_ticket_for_selected)
         actions.addWidget(self._btn_issue_ticket)
+        self._btn_issue_ticket.setVisible(bool(capabilities.get("can_manage_tickets")))
 
-        self._btn_switch_model = QPushButton("模型 / 模式")
-        self._btn_switch_model.setVisible(bool(capabilities.get("can_manage_sessions")))
+        self._btn_switch_model = QPushButton("模型 / 模式", self._actions_bar)
         self._btn_switch_model.clicked.connect(self._switch_model_mode_selected)
         actions.addWidget(self._btn_switch_model)
+        self._btn_switch_model.setVisible(bool(capabilities.get("can_manage_sessions")))
 
-        self._btn_edit = QPushButton("编辑 / 工作区")
-        self._btn_edit.setVisible(bool(capabilities.get("can_manage_sessions")))
+        self._btn_edit = QPushButton("编辑 / 工作区", self._actions_bar)
         self._btn_edit.clicked.connect(self._edit_selected)
         actions.addWidget(self._btn_edit)
+        self._btn_edit.setVisible(bool(capabilities.get("can_manage_sessions")))
 
-        self._btn_probe_ws = QPushButton("探测工作目录")
-        self._btn_probe_ws.setVisible(bool(capabilities.get("can_operate_runtime")))
+        self._btn_probe_ws = QPushButton("探测工作目录", self._actions_bar)
         self._btn_probe_ws.clicked.connect(self._probe_selected_workspace)
         actions.addWidget(self._btn_probe_ws)
+        self._btn_probe_ws.setVisible(bool(capabilities.get("can_operate_runtime")))
 
-        self._btn_priv = QPushButton("私有轨迹")
-        self._btn_priv.setVisible(bool(capabilities.get("can_inspect_private_history")))
-        self._btn_priv.clicked.connect(self._open_private_history)
-        actions.addWidget(self._btn_priv)
+        self._btn_open_native = QPushButton("打开原生对话 ↗", self._actions_bar)
+        self._btn_open_native.setProperty("variant", "native_subtle")
+        self._btn_open_native.clicked.connect(self._open_native_conversation)
+        actions.addWidget(self._btn_open_native)
+        self._btn_open_native.setVisible(
+            bool(capabilities.get("can_inspect_private_history"))
+        )
 
-        self._btn_reset_resume = QPushButton("关联 / 重置续接凭证")
+        self._btn_reset_resume = QPushButton("关联 / 重置续接凭证", self._actions_bar)
+        self._btn_reset_resume.clicked.connect(self._reset_resume_secret_selected)
+        actions.addWidget(self._btn_reset_resume)
         self._btn_reset_resume.setVisible(
             bool(capabilities.get("can_recover_session_identity"))
         )
-        self._btn_reset_resume.clicked.connect(self._reset_resume_secret_selected)
-        actions.addWidget(self._btn_reset_resume)
 
-        self._btn_close = QPushButton("关闭会话")
-        self._btn_close.setVisible(bool(capabilities.get("can_manage_sessions")))
+        self._btn_close = QPushButton("关闭会话", self._actions_bar)
         self._btn_close.clicked.connect(self._close_selected)
         actions.addWidget(self._btn_close)
+        self._btn_close.setVisible(bool(capabilities.get("can_manage_sessions")))
 
-        self._btn_delete = QPushButton("删除会话")
+        self._btn_delete = QPushButton("删除会话", self._actions_bar)
         self._btn_delete.setProperty("variant", "danger")
-        self._btn_delete.setVisible(bool(capabilities.get("can_manage_sessions")))
         self._btn_delete.clicked.connect(self._delete_selected)
         actions.addWidget(self._btn_delete)
+        self._btn_delete.setVisible(bool(capabilities.get("can_manage_sessions")))
         root.addWidget(self._actions_bar)
 
-        self._table = QTableWidget(0, 11)
+        # V2 7-column main table: dedicated responsive column sizing for 980-1360px at 100%-150% DPI
+        self._table = QTableWidget(0, 7)
         self._table.setHorizontalHeaderLabels(
             [
-                "会话名称",
-                "Session ID",
+                "协作者会话",
+                "接收方式",
+                "连接状态",
                 "执行状态",
-                "所属执行环境",
-                "可达性状态",
+                "执行环境",
                 "模型 / 模式",
                 "运行交互",
-                "公开可发现",
-                "会话状态",
-                "外部对话 ID",
-                "工作目录",
             ]
         )
         style_table(self._table)
-        configure_table_columns(
-            self._table,
-            [
-                ("interactive", 168),
-                ("interactive", 136),
-                ("contents", None),
-                ("interactive", 156),
-                ("interactive", 142),
-                ("interactive", 168),
-                ("contents", None),
-                ("contents", None),
-                ("contents", None),
-                ("interactive", 130),
-                ("stretch", None),
-            ],
-        )
+        self._table.setWordWrap(True)
+        self._table.setTextElideMode(Qt.TextElideMode.ElideMiddle)
+        self._table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        row_h = max(48, self._table.fontMetrics().lineSpacing() * 2 + 14)
+        self._table.verticalHeader().setDefaultSectionSize(row_h)
+        header = self._table.horizontalHeader()
+        header.setMinimumSectionSize(52)
+        header.setStretchLastSection(False)
+        for col in range(7):
+            header.setSectionResizeMode(
+                col,
+                QHeaderView.ResizeMode.Stretch
+                if col == 5
+                else QHeaderView.ResizeMode.Interactive,
+            )
+        self._sync_table_column_widths()
         self._table.currentCellChanged.connect(self._on_row_changed)
         root.addWidget(self._table, 1)
+
+        # Bottom Technical Detail Card for selected session
+        self._detail_card = QFrame()
+        self._detail_card.setObjectName("CardMuted")
+        dc_lay = QVBoxLayout(self._detail_card)
+        dc_lay.setContentsMargins(12, 10, 12, 10)
+        dc_lay.setSpacing(4)
+
+        dc_hdr = QHBoxLayout()
+        dc_hdr.setSpacing(8)
+        self._detail_title_lbl = plain_label(
+            "选中会话技术详情", object_name="SectionTitle"
+        )
+        dc_hdr.addWidget(self._detail_title_lbl, 1)
+        self._detail_status_pill = plain_label("", object_name="StatusPillMuted")
+        self._detail_status_pill.setVisible(False)
+        dc_hdr.addWidget(self._detail_status_pill)
+        dc_lay.addLayout(dc_hdr)
+
+        self._detail_meta_lbl = plain_label(
+            "在上方列表选中一个协作者会话，以查看 Session ID、外部原生对话 ID、工作目录、公开策略与职责说明。",
+            object_name="Muted",
+            word_wrap=True,
+            selectable=True,
+        )
+        dc_lay.addWidget(self._detail_meta_lbl)
+        root.addWidget(self._detail_card)
 
         self._loading = False
         self._refresh_requested = False
@@ -228,11 +268,44 @@ class SessionsView(QWidget):
 
     def showEvent(self, event: QShowEvent) -> None:
         super().showEvent(event)
+        self._sync_table_column_widths()
         self._status_timer.start()
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self._sync_table_column_widths()
+
+    def _sync_table_column_widths(self) -> None:
+        """Keep all 7 columns strictly within the viewport width across 980px-1360px & 100%-150% DPI."""
+        vp_w = self._table.viewport().width()
+        if vp_w <= 0:
+            vp_w = max(720, self.width() - 32)
+        if vp_w <= 820:
+            # Compact 980x620 (incl. 150% DPI where viewport ~762px): fixed sum 586px, col 5 stretches ~176px
+            fixed = {0: 152, 1: 80, 2: 102, 3: 72, 4: 96, 6: 84}
+        else:
+            fixed = {0: 176, 1: 92, 2: 118, 3: 80, 4: 116, 6: 96}
+        # Scale down gently if viewport is even narrower so sum + col5 never overflows
+        fixed_sum = sum(fixed.values())
+        min_model_w = 120
+        if fixed_sum + min_model_w > vp_w and fixed_sum > 0:
+            ratio = max(0.7, (vp_w - min_model_w) / float(fixed_sum))
+            fixed = {c: max(54, int(w * ratio)) for c, w in fixed.items()}
+        for col, width in fixed.items():
+            self._table.setColumnWidth(col, width)
 
     def hideEvent(self, event: QHideEvent) -> None:
         self._status_timer.stop()
         super().hideEvent(event)
+
+    def select_session_by_id(self, session_id: str) -> bool:
+        self._pending_select_id = session_id
+        for idx, s in enumerate(self._sessions):
+            if str((s.get("session") or {}).get("id") or "") == session_id:
+                self._table.setCurrentCell(idx, 0)
+                self._pending_select_id = None
+                return True
+        return False
 
     def _poll_status(self) -> None:
         if self.isVisible() and not self._loading:
@@ -256,68 +329,95 @@ class SessionsView(QWidget):
             return True
 
         def _work() -> tuple[dict[str, Any], list[dict[str, Any]]]:
-            sess = self._api.list_sessions(active_only=False, limit=100)
+            collected = fetch_all_sessions(self._api, active_only=False, page_limit=100)
             ags: list[dict[str, Any]] = []
             if not background and self._caps.get("can_list_agents"):
                 ags = list(
                     self._api.list_agents(include_disabled=True).get("agents") or []
                 )
-            return sess, ags
+            return {"sessions": collected}, ags
 
         def _ok(pair: tuple[dict[str, Any], list[dict[str, Any]]]) -> None:
             if not _finish():
                 return
-            selected = ((self._selected() or {}).get("session") or {}).get("id")
+            selected = self._pending_select_id or (
+                (self._selected() or {}).get("session") or {}
+            ).get("id")
             sess_res, ags = pair
             self._sessions = list(sess_res.get("sessions") or [])
             if not background:
                 self._agents = ags
+
             current = -1
             self._table.setRowCount(len(self._sessions))
             for r, s in enumerate(self._sessions):
                 sref = s.get("session") or {}
                 aref = s.get("agent") or {}
-                if selected and selected == sref.get("id"):
+                sid_txt = str(sref.get("id") or "")
+                sname = str(sref.get("name") or "")
+                if selected and selected == sid_txt:
                     current = r
-                exec_status = s["execution_status"]
-                exec_key = (
-                    exec_status.value
-                    if isinstance(exec_status, ExecutionStatus)
-                    else str(exec_status)
+
+                # Col 0: Session Name + ID (always distinguishes duplicate names right in the table)
+                closed_tag = " [已关闭]" if s.get("status") == "closed" else ""
+                disp_cell = (
+                    f"{sname}{closed_tag}\n{sid_txt}"
+                    if sid_txt
+                    else f"{sname}{closed_tag}"
+                )
+                self._table.setItem(
+                    r,
+                    0,
+                    make_table_item(
+                        disp_cell,
+                        tooltip=f"{sname}\nSession ID: {sid_txt}",
+                    ),
+                )
+
+                # Col 1: Wakeup mode (接收方式) — compact Chinese label + full tooltip
+                wmode_raw = str(s.get("wakeup_mode") or "").strip()
+                full_w_lbl, w_tone = format_wakeup_mode(wmode_raw)
+                short_w_lbl, short_reach_txt, _ = compact_session_status(s)
+                self._table.setItem(
+                    r,
+                    1,
+                    make_status_item(short_w_lbl, w_tone, tooltip=full_w_lbl),
+                )
+
+                # Col 2: Reachability (连接状态) — compact Chinese label + full tooltip (NO guessed native port)
+                reach_raw = str(s.get("reachability") or "").strip()
+                full_reach_txt, reach_tone = format_reachability(
+                    reach_raw,
+                    is_auto_enrolled=bool(s.get("is_auto_enrolled")),
+                    enrollment_identity_kind=s.get("enrollment_identity_kind"),
                 )
                 self._table.setItem(
                     r,
                     2,
                     make_status_item(
-                        _EXECUTION_LABELS[exec_status],
-                        _EXECUTION_TONES.get(exec_key, "muted"),
-                    ),
-                )
-                sname = str(sref.get("name") or "")
-                sid_txt = str(sref.get("id") or "")
-                self._table.setItem(r, 0, make_table_item(sname, tooltip=sname))
-                self._table.setItem(
-                    r, 1, make_table_item(sid_txt, tooltip=sid_txt, mono=True)
-                )
-                env_txt = str(
-                    aref.get("name") or aref.get("id") or s.get("agent_id") or "-"
-                )
-                self._table.setItem(r, 3, make_table_item(env_txt, tooltip=env_txt))
-                reach = str(s.get("reachability") or "")
-                reach_txt = _REACHABILITY_LABELS.get(reach, reach or "-")
-                if s.get("is_auto_enrolled") and s.get("enrollment_identity_kind"):
-                    reach_txt = f"{reach_txt} [{s['enrollment_identity_kind']}]"
-                self._table.setItem(
-                    r,
-                    4,
-                    make_status_item(
-                        reach_txt,
-                        _REACHABILITY_TONES.get(reach, "muted"),
-                        tooltip=reach_txt,
+                        short_reach_txt,
+                        reach_tone,
+                        tooltip=full_reach_txt,
                         align=Qt.AlignmentFlag.AlignLeft
                         | Qt.AlignmentFlag.AlignVCenter,
                     ),
                 )
+
+                # Col 3: Execution status (执行状态) — independent fact #3
+                exec_lbl, exec_tone = format_execution_status(s.get("execution_status"))
+                self._table.setItem(
+                    r,
+                    EXECUTION_STATUS_COL,
+                    make_status_item(exec_lbl, exec_tone),
+                )
+
+                # Col 4: RegisteredAgent
+                env_txt = str(
+                    aref.get("name") or aref.get("id") or s.get("agent_id") or "-"
+                )
+                self._table.setItem(r, 4, make_table_item(env_txt, tooltip=env_txt))
+
+                # Col 5: Model / Mode
                 rt_summary = format_session_runtime_summary(
                     s.get("driver_kind"),
                     s.get("model"),
@@ -326,77 +426,33 @@ class SessionsView(QWidget):
                 self._table.setItem(
                     r, 5, make_table_item(rt_summary, tooltip=rt_summary)
                 )
+
+                # Col 6: Runtime interaction summary (compact Chinese text, full detail in tooltip)
                 ri = s.get("runtime_interaction") or {}
-                ri_pending = int(ri.get("pending_count", 0))
-                ri_static = list(ri.get("static_interaction_kinds") or [])
-                ri_active = list(ri.get("active_interaction_kinds") or [])
-                if ri_pending > 0:
-                    ri_txt = f"待答 {ri_pending}"
-                    ri_item = make_status_item(ri_txt, "warn", tooltip=ri_txt)
-                elif ri.get("runtime_active"):
-                    ri_txt = (
-                        "已激活(" + ",".join(ri_active) + ")"
-                        if ri_active
-                        else "已驻留(无交互)"
+                ri_short, ri_tip, ri_tone = _format_runtime_interaction_cell(ri)
+                if ri_tone is not None:
+                    ri_item = make_status_item(ri_short, ri_tone, tooltip=ri_tip)
+                elif ri_short == "-":
+                    ri_item = make_table_item(
+                        "-",
+                        tooltip=ri_tip,
+                        align=Qt.AlignmentFlag.AlignCenter,
+                        muted=True,
                     )
-                    ri_item = make_table_item(ri_txt, tooltip=ri_txt)
-                elif ri_static:
-                    ri_txt = "支持:" + ",".join(ri_static)
-                    ri_item = make_table_item(ri_txt, tooltip=ri_txt, muted=True)
                 else:
                     ri_item = make_table_item(
-                        "-", align=Qt.AlignmentFlag.AlignCenter, muted=True
+                        ri_short,
+                        tooltip=ri_tip,
+                        align=Qt.AlignmentFlag.AlignCenter,
+                        muted=not bool(ri.get("runtime_active")),
                     )
                 self._table.setItem(r, 6, ri_item)
-                self._table.setItem(
-                    r,
-                    7,
-                    make_table_item(
-                        "是" if s.get("discoverable") else "否",
-                        align=Qt.AlignmentFlag.AlignCenter,
-                    ),
-                )
-                sess_st = str(s.get("status") or "active")
-                self._table.setItem(
-                    r,
-                    8,
-                    make_status_item(sess_st, "ok" if sess_st == "active" else "muted"),
-                )
-                ext_txt = str(s.get("external_session_id") or "（待懒绑定）")
-                self._table.setItem(
-                    r,
-                    9,
-                    make_table_item(
-                        ext_txt,
-                        tooltip=ext_txt,
-                        mono=bool(s.get("external_session_id")),
-                        muted=not bool(s.get("external_session_id")),
-                    ),
-                )
-                primary_ws = s.get("workspace_root")
-                extra_ws = list(s.get("additional_workspaces") or [])
-                if primary_ws:
-                    ws_label = (
-                        f"{primary_ws} (+{len(extra_ws)} 附加)"
-                        if extra_ws
-                        else str(primary_ws)
-                    )
-                else:
-                    ws_label = "-"
-                ws_tip = ws_label
-                if primary_ws and extra_ws:
-                    ws_tip = (
-                        "主目录: "
-                        + str(primary_ws)
-                        + "\n附加目录 (--add-dir):\n"
-                        + "\n".join(str(x) for x in extra_ws)
-                    )
-                ws_item = make_table_item(
-                    ws_label, tooltip=ws_tip, mono=bool(primary_ws)
-                )
-                self._table.setItem(r, 10, ws_item)
+
+            if current >= 0:
+                self._pending_select_id = None
             if self._table.currentRow() != current:
                 self._table.setCurrentCell(current, 0 if current >= 0 else -1)
+            self._sync_table_column_widths()
             self._on_row_changed(self._table.currentRow(), 0, -1, 0)
 
         def _err(exc: BaseException) -> None:
@@ -406,9 +462,9 @@ class SessionsView(QWidget):
                 session["execution_status"] = ExecutionStatus.UNKNOWN.value
                 self._table.setItem(
                     row,
-                    2,
+                    EXECUTION_STATUS_COL,
                     make_status_item(
-                        _EXECUTION_LABELS[ExecutionStatus.UNKNOWN], "muted"
+                        EXECUTION_STATUS_LABELS[ExecutionStatus.UNKNOWN.value], "muted"
                     ),
                 )
             if not background:
@@ -433,6 +489,49 @@ class SessionsView(QWidget):
             if not can_manual_ticket
             else "为手工创建的 pull_only / http_push 会话签发独立 AccessTicket (mam1.)。"
         )
+        self._btn_open_native.setEnabled(item is not None)
+        self._update_detail_card(item)
+
+    def _update_detail_card(self, item: dict[str, Any] | None) -> None:
+        if item is None:
+            self._detail_title_lbl.setText("选中会话技术详情")
+            self._detail_status_pill.setVisible(False)
+            self._detail_meta_lbl.setText(
+                "在上方列表选中一个协作者会话，以查看 Session ID、外部原生对话 ID、工作目录、公开策略与职责说明。"
+            )
+            return
+
+        sref = item.get("session") or {}
+        sname = str(sref.get("name") or "-")
+        sid = str(sref.get("id") or "-")
+        sess_st = str(item.get("status") or "active")
+        st_zh = format_lifecycle_status(sess_st)
+        self._detail_title_lbl.setText(f"技术详情 · {sname}")
+        self._detail_status_pill.setText(st_zh)
+        self._detail_status_pill.setObjectName(
+            "StatusPillOk" if sess_st == "active" else "StatusPillMuted"
+        )
+        self._detail_status_pill.style().unpolish(self._detail_status_pill)
+        self._detail_status_pill.style().polish(self._detail_status_pill)
+        self._detail_status_pill.setVisible(True)
+
+        ext_id = str(item.get("external_session_id") or "待懒绑定")
+        disc = "公开可发现" if item.get("discoverable") else "仅受邀可见"
+        primary_ws = str(item.get("workspace_root") or "未指定")
+        extra_ws = [str(x) for x in (item.get("additional_workspaces") or [])]
+        ws_line = (
+            f"{primary_ws}  (+{len(extra_ws)} 附加: {', '.join(extra_ws)})"
+            if extra_ws
+            else primary_ws
+        )
+        lines = [
+            f"Session ID: {sid}  ·  外部原生对话 ID: {ext_id}  ·  公开策略: {disc}",
+            f"工作目录: {ws_line}",
+        ]
+        desc = str(item.get("description") or "").strip()
+        if desc:
+            lines.append(f"职责说明: {desc}")
+        self._detail_meta_lbl.setText("\n".join(lines))
 
     def _connect_native(self) -> None:
         from PySide6.QtWidgets import QInputDialog, QLineEdit
@@ -548,7 +647,7 @@ class SessionsView(QWidget):
             return
         if item.get("status") != "active":
             QMessageBox.warning(
-                self, "不可签发", "仅 active 状态的 AgentSession 可以签发手工票据。"
+                self, "不可签发", "仅活跃状态的 AgentSession 可以签发手工票据。"
             )
             return
         ref = item.get("session") or {}
@@ -723,20 +822,14 @@ class SessionsView(QWidget):
             ),
         )
 
-    def _open_private_history(self) -> None:
+    def _open_native_conversation(self) -> None:
         item = self._selected()
         if item is None:
             QMessageBox.information(self, "提示", "请先选中一个 AgentSession。")
             return
-        ref = item.get("session") or {}
-        dlg = PrivateHistoryDialog(
-            api=self._api,
-            dispatcher=self._dispatcher,
-            session_id=str(ref.get("id") or ""),
-            session_name=str(ref.get("name") or ""),
-            parent=self,
-        )
-        dlg.exec()
+        sid = str((item.get("session") or {}).get("id") or "")
+        if sid and self._on_open_native is not None:
+            self._on_open_native(sid)
 
     def _reset_resume_secret_selected(self) -> None:
         item = self._selected()

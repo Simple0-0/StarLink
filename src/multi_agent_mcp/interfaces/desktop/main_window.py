@@ -1,4 +1,11 @@
-"""Main native PySide6 desktop console shell with Approvals badge, monitoring, dual-layer credentials, and zero-login local mode."""
+"""StarLink V2 MainWindow: 44px pure TopStatusBar + strictly mutually exclusive 3-page RootStage.
+
+Hard navigation invariants:
+- Page 0 (`WorkbenchShell`): sole global NavRail (204px / 184px narrow) + 7 management views
+- Page 1 (`CollaborationSpace`): global NavRail completely absent; sole left chat directory + reading stage + on-demand right drawer
+- Page 2 (`NativeSpace`): global NavRail completely absent; sole left purple-slate directory + isolated reading stage + on-demand right drawer
+- Zero dual-nav, zero collapsed icon rail, zero horizontal module tabs in TopStatusBar.
+"""
 
 from __future__ import annotations
 
@@ -6,7 +13,7 @@ from collections.abc import Callable
 from typing import Any
 
 from PySide6.QtCore import QSize, Qt, QTimer
-from PySide6.QtGui import QCloseEvent
+from PySide6.QtGui import QCloseEvent, QKeySequence, QResizeEvent, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -43,7 +50,14 @@ from multi_agent_mcp.interfaces.desktop.views.approvals_view import ApprovalsVie
 from multi_agent_mcp.interfaces.desktop.views.groups_monitor_view import (
     GroupsMonitorView,
 )
+from multi_agent_mcp.interfaces.desktop.views.native_conversations_view import (
+    NativeConversationsView,
+)
 from multi_agent_mcp.interfaces.desktop.views.outbox_view import OutboxView
+from multi_agent_mcp.interfaces.desktop.views.reader_primitives import (
+    NARROW_BREAKPOINT_PX,
+    ReturnOrigin,
+)
 from multi_agent_mcp.interfaces.desktop.views.runtime_interactions_view import (
     RuntimeInteractionsView,
 )
@@ -51,9 +65,12 @@ from multi_agent_mcp.interfaces.desktop.views.sessions_view import SessionsView
 from multi_agent_mcp.interfaces.desktop.views.settings_view import SettingsView
 from multi_agent_mcp.interfaces.desktop.views.tickets_view import TicketsView
 
+_NAV_WIDTH_WIDE_PX = 204
+_NAV_WIDTH_NARROW_PX = 184
+
 
 class MainWindow(QMainWindow):
-    """Control-Plane native desktop console consuming `/api/v1` and `/api/v1/control/events/stream`."""
+    """Control-Plane native desktop console with mutually exclusive 3-stage navigation and strict focus isolation."""
 
     def __init__(
         self,
@@ -90,8 +107,10 @@ class MainWindow(QMainWindow):
         self._pending_approval_count: int = 0
         self._pending_interaction_count: int = 0
         self._last_interaction_revision: int = -1
+        self._active_workbench_tab: str = "settings"
+        self._saved_collab_state: dict[str, Any] | None = None
 
-        self.setWindowTitle(f"Multi-Agent MCP 控制台 · {profile.name}")
+        self.setWindowTitle(f"StarLink · Multi-Agent MCP 控制台 · {profile.name}")
         self.setWindowIcon(build_app_icon())
         self.resize(1260, 790)
         self.setMinimumSize(980, 620)
@@ -100,66 +119,50 @@ class MainWindow(QMainWindow):
 
         central = QWidget()
         self.setCentralWidget(central)
-        outer = QHBoxLayout(central)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(0)
+        root_col = QVBoxLayout(central)
+        root_col.setContentsMargins(0, 0, 0, 0)
+        root_col.setSpacing(0)
 
-        # === Left Navigation Rail ===
-        nav_rail = QWidget()
-        nav_rail.setObjectName("NavRail")
-        nav_rail.setFixedWidth(192)
-        nav_lay = QVBoxLayout(nav_rail)
-        nav_lay.setContentsMargins(10, 12, 10, 12)
-        nav_lay.setSpacing(4)
-
-        brand = QWidget()
-        brand.setObjectName("NavBrand")
-        brand_lay = QHBoxLayout(brand)
-        brand_lay.setContentsMargins(6, 4, 6, 12)
-        brand_lay.setSpacing(10)
-        logo_lbl = QLabel()
-        logo_lbl.setPixmap(build_app_icon().pixmap(QSize(28, 28)))
-        logo_lbl.setFixedSize(28, 28)
-        brand_lay.addWidget(logo_lbl)
-        brand_text = QVBoxLayout()
-        brand_text.setContentsMargins(0, 0, 0, 0)
-        brand_text.setSpacing(1)
-        brand_text.addWidget(
-            plain_label("Multi-Agent MCP", object_name="NavBrandTitle")
-        )
-        brand_text.addWidget(plain_label("控制面工作台", object_name="NavBrandSub"))
-        brand_lay.addLayout(brand_text, 1)
-        nav_lay.addWidget(brand)
-
-        # === Right Workspace Area: Top Status Bar + Stacked Views ===
-        right_shell = QWidget()
-        right_lay = QVBoxLayout(right_shell)
-        right_lay.setContentsMargins(0, 0, 0, 0)
-        right_lay.setSpacing(0)
-
+        # === 44px Pure Top Status Bar (ZERO module navigation tabs) ===
         top_bar = QWidget()
         top_bar.setObjectName("TopBar")
-        top_bar.setFixedHeight(52)
+        top_bar.setFixedHeight(44)
         tb = QHBoxLayout(top_bar)
-        tb.setContentsMargins(16, 8, 16, 8)
-        tb.setSpacing(10)
+        tb.setContentsMargins(14, 6, 14, 6)
+        tb.setSpacing(8)
+
+        mark_lbl = QLabel()
+        mark_lbl.setPixmap(build_app_icon().pixmap(QSize(20, 20)))
+        mark_lbl.setFixedSize(20, 20)
+        tb.addWidget(mark_lbl)
+
+        tb.addWidget(plain_label("StarLink", object_name="SectionTitle"))
+
+        div = QFrame()
+        div.setObjectName("TopBarDivider")
+        div.setFixedHeight(16)
+        tb.addWidget(div)
 
         workspace_lbl = ElidedLabel(profile.name, object_name="SectionTitle")
         workspace_lbl.setToolTip(f"当前工作区：{profile.name}\nMCP 地址：{mcp_url}")
         workspace_lbl.setSizePolicy(
             QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred
         )
-        workspace_lbl.setMinimumWidth(110)
+        workspace_lbl.setMinimumWidth(96)
         tb.addWidget(workspace_lbl)
-
-        div = QFrame()
-        div.setObjectName("TopBarDivider")
-        div.setFixedHeight(18)
-        tb.addWidget(div)
 
         tb.addWidget(plain_label(server_mode_label, object_name="StatusPillOk"))
         self._sse_pill = plain_label("实时连接中...", object_name="StatusPillInfo")
         tb.addWidget(self._sse_pill)
+
+        if self._caps.get("can_observe_groups") and not self._caps.get(
+            "can_observe_direct_chats"
+        ):
+            priv_pill = plain_label("单聊隐私隔离", object_name="StatusPillNative")
+            priv_pill.setToolTip(
+                "已关闭单聊观测：单聊消息及参与单聊者的原生轨迹均受隐私保护。"
+            )
+            tb.addWidget(priv_pill)
 
         auth_mode = me_payload.get("auth_mode")
         if auth_mode == "local_console":
@@ -175,7 +178,7 @@ class MainWindow(QMainWindow):
         actor_lbl.setSizePolicy(
             QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
         )
-        actor_lbl.setMinimumWidth(68)
+        actor_lbl.setMinimumWidth(64)
         tb.addWidget(actor_lbl, 1)
 
         btn_copy_mcp = QPushButton("复制 MCP 地址")
@@ -186,42 +189,104 @@ class MainWindow(QMainWindow):
         btn_switch = QPushButton("切换连接")
         btn_switch.clicked.connect(on_switch_connection)
         tb.addWidget(btn_switch)
-        right_lay.addWidget(top_bar)
+        root_col.addWidget(top_bar)
 
-        self._stack = QStackedWidget()
+        # === Mutually Exclusive 3-Page RootStage ===
+        self._root_stage = QStackedWidget()
+        root_col.addWidget(self._root_stage, 1)
+
+        # Page 0: WorkbenchShell (Global NavRail + 7 management views)
+        self._workbench_shell = QWidget()
+        wb_row = QHBoxLayout(self._workbench_shell)
+        wb_row.setContentsMargins(0, 0, 0, 0)
+        wb_row.setSpacing(0)
+
+        self._nav_rail = QWidget()
+        self._nav_rail.setObjectName("NavRail")
+        self._nav_rail.setFixedWidth(_NAV_WIDTH_WIDE_PX)
+        nav_lay = QVBoxLayout(self._nav_rail)
+        nav_lay.setContentsMargins(10, 12, 10, 12)
+        nav_lay.setSpacing(4)
+
+        brand = QWidget()
+        brand.setObjectName("NavBrand")
+        brand_lay = QHBoxLayout(brand)
+        brand_lay.setContentsMargins(6, 4, 6, 10)
+        brand_lay.setSpacing(10)
+        logo_lbl = QLabel()
+        logo_lbl.setPixmap(build_app_icon().pixmap(QSize(26, 26)))
+        logo_lbl.setFixedSize(26, 26)
+        brand_lay.addWidget(logo_lbl)
+        brand_text = QVBoxLayout()
+        brand_text.setContentsMargins(0, 0, 0, 0)
+        brand_text.setSpacing(1)
+        brand_text.addWidget(plain_label("StarLink", object_name="NavBrandTitle"))
+        brand_text.addWidget(plain_label("控制面工作台", object_name="NavBrandSub"))
+        brand_lay.addLayout(brand_text, 1)
+        nav_lay.addWidget(brand)
+
+        self._workbench_stack = QStackedWidget()
         self._nav_buttons: dict[str, QPushButton] = {}
-        self._nav_indices: dict[str, int] = {}
+        self._workbench_indices: dict[str, int] = {}
+        self._root_indices: dict[str, int] = {}
 
         self.approvals_view: ApprovalsView | None = None
         self.runtime_interactions_view: RuntimeInteractionsView | None = None
         self.groups_view: GroupsMonitorView | None = None
+        self.native_view: NativeConversationsView | None = None
         self.agents_view: AgentsView | None = None
         self.sessions_view: SessionsView | None = None
         self.tickets_view: TicketsView | None = None
         self.outbox_view: OutboxView | None = None
 
-        def _add_tab(key: str, label: str, widget: QWidget) -> None:
-            idx = self._stack.addWidget(widget)
+        def _add_space_entry(key: str, label: str, space_kind: str) -> None:
+            btn = QPushButton(f"{label}  ›")
+            btn.setObjectName("NavBtn")
+            btn.setProperty("spaceEntry", space_kind)
+            btn.setIcon(build_nav_icon(key, active=False))
+            btn.setIconSize(QSize(16, 16))
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _c=False, k=key: self.select_tab(k))
+            nav_lay.addWidget(btn)
+            self._nav_buttons[key] = btn
+
+        def _add_workbench_tab(key: str, label: str, widget: QWidget) -> None:
+            idx = self._workbench_stack.addWidget(widget)
             btn = QPushButton(label)
             btn.setObjectName("NavBtn")
             btn.setIcon(build_nav_icon(key, active=False))
             btn.setIconSize(QSize(16, 16))
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.clicked.connect(lambda _checked=False, k=key: self.select_tab(k))
+            btn.clicked.connect(lambda _c=False, k=key: self.select_tab(k))
             nav_lay.addWidget(btn)
             self._nav_buttons[key] = btn
-            self._nav_indices[key] = idx
+            self._workbench_indices[key] = idx
 
-        has_collab_section = any(
+        # Space Entries in Global Nav (entering them hides WorkbenchShell/NavRail completely!)
+        can_groups = bool(self._caps.get("can_observe_groups"))
+        can_native = bool(self._caps.get("can_inspect_private_history"))
+        if can_groups or can_native:
+            nav_lay.addWidget(
+                plain_label("阅读与观测空间", object_name="NavSectionLabel")
+            )
+        if can_groups:
+            obs_label = (
+                "协作观测" if self._caps.get("can_observe_direct_chats") else "群聊观测"
+            )
+            _add_space_entry("groups", obs_label, "collab")
+        if can_native:
+            _add_space_entry("native_conversations", "原生对话", "native")
+
+        # Approvals & Runtime Interactions
+        has_ops_section = any(
             (
                 self._caps.get("can_manage_approvals", True),
                 self._caps.get("can_respond_runtime_interactions"),
-                self._caps.get("can_observe_groups"),
-                self._caps.get("can_inspect_private_history"),
             )
         )
-        if has_collab_section:
-            nav_lay.addWidget(plain_label("审批与协作", object_name="NavSectionLabel"))
+        if has_ops_section:
+            nav_lay.addSpacing(4)
+            nav_lay.addWidget(plain_label("审批与交互", object_name="NavSectionLabel"))
 
         if self._caps.get("can_manage_approvals", True):
             self.approvals_view = ApprovalsView(
@@ -229,29 +294,22 @@ class MainWindow(QMainWindow):
                 dispatcher=self._dispatcher,
                 on_pending_count_changed=self._update_approval_badge,
             )
-            _add_tab("approvals", "审批中心", self.approvals_view)
+            _add_workbench_tab("approvals", "审批中心", self.approvals_view)
 
         if self._caps.get("can_respond_runtime_interactions"):
             self.runtime_interactions_view = RuntimeInteractionsView(
                 api=api,
                 dispatcher=self._dispatcher,
                 on_pending_count_changed=self._update_interaction_badge,
+                on_open_native_conversation=(
+                    self._open_native_from_runtime_interactions if can_native else None
+                ),
             )
-            _add_tab("runtime_interactions", "运行交互", self.runtime_interactions_view)
+            _add_workbench_tab(
+                "runtime_interactions", "运行交互", self.runtime_interactions_view
+            )
 
-        if self._caps.get("can_observe_groups") or self._caps.get(
-            "can_inspect_private_history"
-        ):
-            self.groups_view = GroupsMonitorView(
-                api=api,
-                dispatcher=self._dispatcher,
-                capabilities=self._caps,
-            )
-            obs_label = (
-                "协作观测" if self._caps.get("can_observe_direct_chats") else "群聊观测"
-            )
-            _add_tab("groups", obs_label, self.groups_view)
-
+        # Runtime & Credentials
         has_runtime_section = any(
             (
                 self._caps.get("can_list_agents"),
@@ -270,7 +328,7 @@ class MainWindow(QMainWindow):
                 capabilities=self._caps,
                 mcp_url=mcp_url,
             )
-            _add_tab("agents", "执行环境 Agents", self.agents_view)
+            _add_workbench_tab("agents", "执行环境 Agents", self.agents_view)
 
         if self._caps.get("can_manage_sessions") or self._caps.get("can_list_agents"):
             self.sessions_view = SessionsView(
@@ -278,8 +336,11 @@ class MainWindow(QMainWindow):
                 dispatcher=self._dispatcher,
                 capabilities=self._caps,
                 mcp_url=mcp_url,
+                on_open_native_conversation=(
+                    self._open_native_from_sessions if can_native else None
+                ),
             )
-            _add_tab("sessions", "AgentSessions", self.sessions_view)
+            _add_workbench_tab("sessions", "协作者会话", self.sessions_view)
 
         if self._caps.get("can_manage_tickets"):
             self.tickets_view = TicketsView(
@@ -287,13 +348,13 @@ class MainWindow(QMainWindow):
                 dispatcher=self._dispatcher,
                 mcp_url=mcp_url,
             )
-            _add_tab("tickets", "协作凭证", self.tickets_view)
+            _add_workbench_tab("tickets", "协作凭证", self.tickets_view)
 
         if self._caps.get("can_list_agents"):
             self.outbox_view = OutboxView(
                 api=api, dispatcher=self._dispatcher, capabilities=self._caps
             )
-            _add_tab("outbox", "投递监控 Outbox", self.outbox_view)
+            _add_workbench_tab("outbox", "投递监控 Outbox", self.outbox_view)
 
         nav_lay.addStretch(1)
         nav_sep = QFrame()
@@ -315,17 +376,51 @@ class MainWindow(QMainWindow):
             on_switch_connection=on_switch_connection,
             on_restart_local_server=on_restart_local_server,
         )
-        _add_tab("settings", "服务与设置", self.settings_view)
+        _add_workbench_tab("settings", "服务与设置", self.settings_view)
 
-        right_lay.addWidget(self._stack, 1)
-        outer.addWidget(nav_rail)
-        outer.addWidget(right_shell, 1)
+        wb_row.addWidget(self._nav_rail)
+        wb_row.addWidget(self._workbench_stack, 1)
+
+        self._root_indices["workbench"] = self._root_stage.addWidget(
+            self._workbench_shell
+        )
+
+        # Page 1: CollaborationSpace (strictly mutually exclusive with WorkbenchShell)
+        if can_groups:
+            self.groups_view = GroupsMonitorView(
+                api=api,
+                dispatcher=self._dispatcher,
+                capabilities=self._caps,
+                on_return_to_workbench=self._return_to_workbench,
+                on_open_native_conversation=(
+                    self._open_native_from_collab if can_native else None
+                ),
+            )
+            self._root_indices["collab"] = self._root_stage.addWidget(self.groups_view)
+
+        # Page 2: NativeSpace (strictly mutually exclusive with WorkbenchShell & CollaborationSpace)
+        if can_native:
+            self.native_view = NativeConversationsView(
+                api=api,
+                dispatcher=self._dispatcher,
+                capabilities=self._caps,
+                on_return=self._handle_native_return,
+                on_return_to_workbench=self._return_to_workbench,
+                on_open_session_manage=self._open_session_in_workbench,
+                on_open_settings=lambda: self.select_tab("settings"),
+            )
+            self._root_indices["native"] = self._root_stage.addWidget(self.native_view)
+
+        # Global window shortcuts for quick return
+        sc_home = QShortcut(QKeySequence("Alt+Home"), self)
+        sc_home.activated.connect(self._return_to_workbench)
+        sc_back = QShortcut(QKeySequence("Alt+Backspace"), self)
+        sc_back.activated.connect(self._handle_alt_back)
 
         self._fallback_timer = QTimer(self)
         self._fallback_timer.setInterval(5000)
         self._fallback_timer.timeout.connect(self._poll_active_tab)
 
-        # Low-frequency summary reconciler active even while SSE is connected (protects against bounded SSE queue drops)
         self._interaction_reconcile_timer = QTimer(self)
         self._interaction_reconcile_timer.setInterval(15000)
         self._interaction_reconcile_timer.timeout.connect(
@@ -338,29 +433,173 @@ class MainWindow(QMainWindow):
             if self.runtime_interactions_view is not None:
                 self._interaction_reconcile_timer.start()
 
-        default_tab = (
-            "groups"
-            if "groups" in self._nav_indices
-            else next(iter(self._nav_indices.keys()))
-        )
-        self.select_tab(default_tab)
+        # V2 default workbench tab when returning from CollaborationSpace: 协作者会话 ("sessions")
+        if "sessions" in self._workbench_indices:
+            self._active_workbench_tab = "sessions"
+        elif "approvals" in self._workbench_indices:
+            self._active_workbench_tab = "approvals"
+        else:
+            self._active_workbench_tab = next(iter(self._workbench_indices.keys()))
+
+        # V2 default landing page: CollaborationSpace when observable, otherwise WorkbenchShell
+        if self.groups_view is not None:
+            self.select_tab("groups")
+        else:
+            self.select_tab(self._active_workbench_tab)
+
         self.refresh_pending_approvals_badge(notify_on_increase=False)
         self._reconcile_runtime_interactions_summary()
 
+    # ------------------------------------------------------------------
+    # Public Navigation & RootStage API
+    # ------------------------------------------------------------------
+
     def visible_nav_keys(self) -> list[str]:
-        return list(self._nav_indices.keys())
+        return list(self._nav_buttons.keys())
+
+    def active_root_page(self) -> str:
+        cur_idx = self._root_stage.currentIndex()
+        for name, idx in self._root_indices.items():
+            if idx == cur_idx:
+                return name
+        return "workbench"
 
     def select_tab(self, key: str) -> None:
-        if key not in self._nav_indices:
+        if key == "groups" and self.groups_view is not None:
+            self._switch_root("collab")
+            self.groups_view.on_activated()
             return
-        self._stack.setCurrentIndex(self._nav_indices[key])
+        if key == "native_conversations" and self.native_view is not None:
+            self.native_view.set_return_origin(
+                ReturnOrigin(
+                    root="workbench",
+                    tab=self._active_workbench_tab,
+                    label="工作台",
+                )
+            )
+            self._switch_root("native")
+            self.native_view.on_activated()
+            return
+        if key not in self._workbench_indices:
+            return
+        self._active_workbench_tab = key
+        self._switch_root("workbench")
+        self._workbench_stack.setCurrentIndex(self._workbench_indices[key])
         for k, btn in self._nav_buttons.items():
             is_active = k == key
             btn.setProperty("active", "true" if is_active else "false")
             btn.setIcon(build_nav_icon(k, active=is_active))
             btn.style().unpolish(btn)
             btn.style().polish(btn)
-        self._refresh_tab(key)
+        self._refresh_workbench_tab(key)
+
+    def open_native_conversation(
+        self,
+        session_id: str,
+        *,
+        origin: ReturnOrigin,
+    ) -> None:
+        if self.native_view is None:
+            return
+        if origin.root == "collab" and self.groups_view is not None:
+            self._saved_collab_state = self.groups_view.capture_view_state()
+        self._switch_root("native")
+        self.native_view.open_session(session_id, return_origin=origin)
+
+    def _switch_root(self, target: str) -> None:
+        idx = self._root_indices.get(target)
+        if idx is None:
+            return
+        # Clear focus if it currently lives inside an outgoing root page
+        focused = QApplication.focusWidget()
+        current_page = self._root_stage.currentWidget()
+        if (
+            focused is not None
+            and current_page is not None
+            and (focused is current_page or current_page.isAncestorOf(focused))
+        ):
+            focused.clearFocus()
+        self._root_stage.setCurrentIndex(idx)
+
+    def _return_to_workbench(self) -> None:
+        self.select_tab(self._active_workbench_tab)
+
+    def _handle_alt_back(self) -> None:
+        root = self.active_root_page()
+        if root == "native" and self.native_view is not None:
+            self._handle_native_return(self.native_view.return_origin)
+        elif root == "collab":
+            self._return_to_workbench()
+
+    def _open_native_from_sessions(self, session_id: str) -> None:
+        self.open_native_conversation(
+            session_id,
+            origin=ReturnOrigin(root="workbench", tab="sessions", label="协作者会话"),
+        )
+
+    def _open_native_from_runtime_interactions(self, session_id: str) -> None:
+        self.open_native_conversation(
+            session_id,
+            origin=ReturnOrigin(
+                root="workbench", tab="runtime_interactions", label="运行交互"
+            ),
+        )
+
+    def _open_native_from_collab(self, session_id: str, source_chat_id: str) -> None:
+        self.open_native_conversation(
+            session_id,
+            origin=ReturnOrigin(
+                root="collab",
+                chat_id=source_chat_id or None,
+                label="协作观测",
+            ),
+        )
+
+    def _handle_native_return(self, origin: ReturnOrigin) -> None:
+        if origin.root == "collab" and self.groups_view is not None:
+            self._switch_root("collab")
+            restored = self.groups_view.restore_view_state(self._saved_collab_state)
+            if not restored:
+                # Chat may have been dissolved or hidden by privacy toggle — safe fallback refresh
+                self.groups_view.refresh_all()
+            return
+        target_tab = (
+            origin.tab
+            if origin.tab and origin.tab in self._workbench_indices
+            else self._active_workbench_tab
+        )
+        self.select_tab(target_tab)
+
+    def _open_session_in_workbench(self, session_id: str) -> None:
+        if "sessions" not in self._workbench_indices or self.sessions_view is None:
+            self._return_to_workbench()
+            return
+        self.select_tab("sessions")
+        self.sessions_view.select_session_by_id(session_id)
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        target_w = (
+            _NAV_WIDTH_NARROW_PX
+            if self.width() <= NARROW_BREAKPOINT_PX
+            else _NAV_WIDTH_WIDE_PX
+        )
+        if self._nav_rail.width() != target_w:
+            self._nav_rail.setFixedWidth(target_w)
+
+    # ------------------------------------------------------------------
+    # Badges, Polling, SSE & Lifecycle
+    # ------------------------------------------------------------------
+
+    def _sync_space_urgent_badges(self) -> None:
+        if self.groups_view is not None:
+            self.groups_view.set_urgent_badge(
+                self._pending_approval_count, self._pending_interaction_count
+            )
+        if self.native_view is not None:
+            self.native_view.set_urgent_badge(
+                self._pending_approval_count, self._pending_interaction_count
+            )
 
     def _update_approval_badge(
         self, pending_count: int, *, notify_on_increase: bool = False
@@ -374,6 +613,7 @@ class MainWindow(QMainWindow):
                 if self._pending_approval_count > 0
                 else "审批中心"
             )
+        self._sync_space_urgent_badges()
         if (
             notify_on_increase
             and self._pending_approval_count > prev
@@ -384,7 +624,6 @@ class MainWindow(QMainWindow):
     def refresh_pending_approvals_badge(
         self, *, notify_on_increase: bool = False
     ) -> None:
-        """Query authoritative server `pending_count` (NEVER blindly +1 on SSE signals)."""
         if "approvals" not in self._nav_buttons:
             return
 
@@ -406,9 +645,9 @@ class MainWindow(QMainWindow):
                 if self._pending_interaction_count > 0
                 else "运行交互"
             )
+        self._sync_space_urgent_badges()
 
     def _reconcile_runtime_interactions_summary(self) -> None:
-        """Lightweight limit=1 summary check catching queue drops or same-count revision changes."""
         if "runtime_interactions" not in self._nav_buttons:
             return
 
@@ -427,22 +666,21 @@ class MainWindow(QMainWindow):
             if (
                 changed
                 and self.runtime_interactions_view is not None
-                and self._stack.currentIndex()
-                == self._nav_indices.get("runtime_interactions")
+                and self.active_root_page() == "workbench"
+                and self._workbench_stack.currentIndex()
+                == self._workbench_indices.get("runtime_interactions")
             ):
                 self.runtime_interactions_view.refresh()
 
         self._dispatcher.submit(_work, on_success=_ok)
 
-    def _refresh_tab(self, key: str) -> None:
+    def _refresh_workbench_tab(self, key: str) -> None:
         if key == "approvals" and self.approvals_view is not None:
             self.approvals_view.refresh()
         elif (
             key == "runtime_interactions" and self.runtime_interactions_view is not None
         ):
             self.runtime_interactions_view.refresh()
-        elif key == "groups" and self.groups_view is not None:
-            self.groups_view.refresh_all()
         elif key == "agents" and self.agents_view is not None:
             self.agents_view.refresh()
         elif key == "sessions" and self.sessions_view is not None:
@@ -455,11 +693,16 @@ class MainWindow(QMainWindow):
             self.settings_view.refresh()
 
     def _poll_active_tab(self) -> None:
-        cur_idx = self._stack.currentIndex()
-        for k, idx in self._nav_indices.items():
-            if idx == cur_idx:
-                self._refresh_tab(k)
-                break
+        root = self.active_root_page()
+        if root == "collab" and self.groups_view is not None:
+            self.groups_view.handle_group_signal("")
+        elif root == "workbench":
+            cur_idx = self._workbench_stack.currentIndex()
+            for k, idx in self._workbench_indices.items():
+                if idx == cur_idx:
+                    self._refresh_workbench_tab(k)
+                    break
+        # Note: NativeSpace intentionally does NOT poll all native sources in the background
         self.refresh_pending_approvals_badge(notify_on_increase=False)
 
     def _start_sse(self) -> None:
@@ -485,10 +728,18 @@ class MainWindow(QMainWindow):
         self._api.close()
 
     def _on_sse_connected(self) -> None:
+        reconnecting = self._fallback_timer.isActive()
         self._fallback_timer.stop()
         self._sse_pill.setObjectName("StatusPillOk")
         self._sse_pill.setText("实时信号已连接")
+        self._sse_pill.style().unpolish(self._sse_pill)
         self._sse_pill.style().polish(self._sse_pill)
+        if (
+            reconnecting
+            and self.groups_view is not None
+            and self.active_root_page() == "collab"
+        ):
+            self.groups_view.handle_group_signal("")
         self.refresh_pending_approvals_badge(notify_on_increase=False)
         self._reconcile_runtime_interactions_summary()
 
@@ -497,13 +748,16 @@ class MainWindow(QMainWindow):
             self._fallback_timer.start()
         self._sse_pill.setObjectName("StatusPillWarn")
         self._sse_pill.setText("重连中（轮询兜底）")
+        self._sse_pill.style().unpolish(self._sse_pill)
         self._sse_pill.style().polish(self._sse_pill)
 
     def _on_approval_updated(self, _request_id: str) -> None:
         self.refresh_pending_approvals_badge(notify_on_increase=True)
         if (
             self.approvals_view is not None
-            and self._stack.currentIndex() == self._nav_indices.get("approvals")
+            and self.active_root_page() == "workbench"
+            and self._workbench_stack.currentIndex()
+            == self._workbench_indices.get("approvals")
         ):
             self.approvals_view.refresh()
 
@@ -511,31 +765,34 @@ class MainWindow(QMainWindow):
         self._reconcile_runtime_interactions_summary()
         if (
             self.runtime_interactions_view is not None
-            and self._stack.currentIndex()
-            == self._nav_indices.get("runtime_interactions")
+            and self.active_root_page() == "workbench"
+            and self._workbench_stack.currentIndex()
+            == self._workbench_indices.get("runtime_interactions")
         ):
             self.runtime_interactions_view.refresh()
 
     def _on_workspace_group_updated(self, chat_id: str) -> None:
-        if (
-            self.groups_view is not None
-            and self._stack.currentIndex() == self._nav_indices.get("groups")
-        ):
+        if self.groups_view is not None and self.active_root_page() == "collab":
             self.groups_view.handle_group_signal(chat_id)
 
     def _on_directory_updated(self) -> None:
-        cur_idx = self._stack.currentIndex()
-        if self.groups_view is not None and cur_idx == self._nav_indices.get("groups"):
-            self.groups_view.refresh_all()
-        elif self.agents_view is not None and cur_idx == self._nav_indices.get(
+        root = self.active_root_page()
+        if root == "collab" and self.groups_view is not None:
+            self.groups_view.handle_group_signal("")
+            return
+        if root == "native" and self.native_view is not None:
+            self.native_view.refresh_directory()
+            return
+        cur_idx = self._workbench_stack.currentIndex()
+        if self.agents_view is not None and cur_idx == self._workbench_indices.get(
             "agents"
         ):
             self.agents_view.refresh()
-        elif self.sessions_view is not None and cur_idx == self._nav_indices.get(
+        elif self.sessions_view is not None and cur_idx == self._workbench_indices.get(
             "sessions"
         ):
             self.sessions_view.refresh()
-        elif self.tickets_view is not None and cur_idx == self._nav_indices.get(
+        elif self.tickets_view is not None and cur_idx == self._workbench_indices.get(
             "tickets"
         ):
             self.tickets_view.refresh()
@@ -543,12 +800,20 @@ class MainWindow(QMainWindow):
     def _on_delivery_updated(self) -> None:
         if (
             self.outbox_view is not None
-            and self._stack.currentIndex() == self._nav_indices.get("outbox")
+            and self.active_root_page() == "workbench"
+            and self._workbench_stack.currentIndex()
+            == self._workbench_indices.get("outbox")
         ):
             self.outbox_view.refresh()
 
     def _handle_session_invalidated(self) -> None:
         self.stop_background_tasks()
+        if self.groups_view is not None:
+            self.groups_view.clear_state()
+        if self.native_view is not None:
+            self.native_view.clear_state()
+        if self.runtime_interactions_view is not None:
+            self.runtime_interactions_view.clear_state()
         QMessageBox.warning(
             self,
             "维护凭证已失效",

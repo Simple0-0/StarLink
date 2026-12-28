@@ -63,7 +63,7 @@
   - 任意已认证 Agent 可通过 `agent_instantiate` 按具名工作区或目标路径创建新的托管协作者，或通过 `agent_request` 申请登记新执行环境、追加共享工作区或申请导入指定原生对话。
   - 人类在桌面端「审批中心」查看未篡改的原始申请与 SHA-256 摘要，可按需修改最终参数、绑定密钥引用、执行连通探测后一键批准或拒绝。
 - **零外部依赖开箱即用**
-  - 纯 Python 3.11+、零宿主耦合、单文件 **SQLite WAL（Schema v14 · 18 张表）** 持久化（附带一次性离线迁移工具 `migrate_workspace.py`），以及全新打磨的 **PySide6 原生桌面工作台**（免登自举、矢量图标、顶栏布局优化、系统托盘常驻、实时 SSE 刷新），也可纯无头模式（含 `--pull-only` 轻量通信内核模式）独立部署。
+  - 纯 Python 3.11+、零宿主耦合、单文件 **SQLite WAL（Schema v14 · 18 张表）** 持久化（附带一次性离线迁移工具 `migrate_workspace.py`），以及全新架构的 **PySide6 原生桌面工作台**（免登自举、矢量图标、44px 极简顶栏、工作台 / 协作观测空间 / 原生对话空间三页互斥切换、跨消息工具调用配对卡片、系统托盘常驻、实时 SSE 刷新），也可纯无头模式（含 `--pull-only` 轻量通信内核模式）独立部署。
 
 ---
 
@@ -72,7 +72,7 @@
 ```mermaid
 flowchart TB
     subgraph Console["控制面 · Control Plane"]
-        Desktop["PySide6 原生桌面工作台\n(Agents / 会话 / 观测 / 审批 / 运行交互 / Outbox)"]
+        Desktop["PySide6 原生桌面工作台\n(工作台 / 协作观测空间 / 原生对话空间 / 审批 / 运行交互 / Outbox)"]
         RemoteOps["远端维护客户端 / CLI\n(mao1. 凭证)"]
     end
 

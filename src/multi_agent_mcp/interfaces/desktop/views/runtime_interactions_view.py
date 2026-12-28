@@ -70,12 +70,14 @@ class RuntimeInteractionsView(QWidget):
         api: DesktopApiClient,
         dispatcher: AsyncTaskDispatcher,
         on_pending_count_changed: Callable[[int], None] | None = None,
+        on_open_native_conversation: Callable[[str], None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._api = api
         self._dispatcher = dispatcher
         self._on_pending_count_changed = on_pending_count_changed
+        self._on_open_native = on_open_native_conversation
         self._items: list[dict[str, Any]] = []
         self._selected_id: str | None = None
         self._last_revision: int = -1
@@ -280,7 +282,13 @@ class RuntimeInteractionsView(QWidget):
             ):
                 self._reset_detail_pane("交互详情不可用。")
                 return
-            self._replace_detail(_InteractionCard(detail, self._dispatch_submit))
+            self._replace_detail(
+                _InteractionCard(
+                    detail,
+                    self._dispatch_submit,
+                    on_open_native_conversation=self._on_open_native,
+                )
+            )
 
         def _err(exc: BaseException) -> None:
             if seq != self._detail_seq:
@@ -346,12 +354,15 @@ class _InteractionCard(QWidget):
         self,
         detail: dict[str, Any],
         submit: Callable[[_InteractionCard, dict[str, Any]], None],
+        *,
+        on_open_native_conversation: Callable[[str], None] | None = None,
     ) -> None:
         super().__init__()
         self.interaction_id = detail["interaction_id"]
         self.version = detail["version"]
         self.status = detail["status"]
         self._submit = submit
+        self._on_open_native = on_open_native_conversation
         self._grant_checkboxes: dict[str, QCheckBox] = {}
         self._scope_combo: QComboBox | None = None
         self._question_controls: list[dict[str, Any]] = []
@@ -394,6 +405,20 @@ class _InteractionCard(QWidget):
                 selectable=True,
             )
         )
+        sid = str(detail.get("session_id") or "")
+        if sid and self._on_open_native is not None:
+            link_row = QHBoxLayout()
+            link_row.setContentsMargins(0, 2, 0, 0)
+            btn_native = QPushButton("查看原生对话上下文 ↗")
+            btn_native.setProperty("variant", "native_subtle")
+            btn_native.setAutoDefault(False)
+            btn_native.setDefault(False)
+            btn_native.clicked.connect(
+                lambda _c=False, target_sid=sid: self._on_open_native(target_sid)  # type: ignore[misc]
+            )
+            link_row.addWidget(btn_native)
+            link_row.addStretch(1)
+            ml.addLayout(link_row)
         self._detail_layout.addWidget(meta_box)
 
         if not can_respond:

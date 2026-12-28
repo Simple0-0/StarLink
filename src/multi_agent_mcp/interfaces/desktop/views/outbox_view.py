@@ -73,11 +73,11 @@ class OutboxView(QWidget):
         self._status_filter.currentIndexChanged.connect(self.refresh)
         top.addWidget(self._status_filter)
 
-        self._btn_reset_cb = QPushButton("重置所选群聊唤醒冷却")
-        self._btn_reset_cb.setVisible(bool(capabilities.get("can_operate_runtime")))
+        self._btn_reset_cb = QPushButton("重置所选群聊唤醒冷却", self)
         self._btn_reset_cb.setEnabled(False)
         self._btn_reset_cb.clicked.connect(self._reset_selected_cb)
         top.addWidget(self._btn_reset_cb)
+        self._btn_reset_cb.setVisible(bool(capabilities.get("can_operate_runtime")))
 
         btn_ref = QPushButton("刷新")
         btn_ref.clicked.connect(self.refresh)

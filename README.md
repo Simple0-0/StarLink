@@ -216,7 +216,7 @@ args = [
 | `collab_query` | `self`, `agents`, `projects`, `environments`, `models`, `chats`, `chat_detail`, `invitations` | 查询自身身份、可发现协作者（含只读 `execution_status`、`project_id` 筛选与 `order="recent"`）、公开项目目录、可用执行环境（含目标主机路径风格与工作区选择提示）、缓存模型目录、已加入聊天（支持 `project_id`/`order="recent"`/`peer_agent_id`）、详情与待处理邀请（含 `next_after_id`） |
 | `agent_add` | `create`, `import` | 获得协作者的统一入口：`create` 显式指定 `model`、`workspace`（逻辑名或目标绝对路径）与可选 `project_ids` 创建新托管协作者（未登记路径自动转审）；`import` 按原生对话 ID 复用已公开绑定或提交导入审批 |
 | `environment_request` | `register`, `add_workspace` | 面向执行环境的统一申请入口：`register` 申请登记新 CLI 环境与初始共享工作区；`add_workspace` 为已有环境申请追加具名工作区（路径可留空由审批人填写） |
-| `my_requests` | `list`, `get`, `cancel` | 统一查看自己的审批申请列表、按 `request_id` 查询单条审批结果（批准后返回 `request.resulting_agent`）及撤回待审申请 |
+| `my_requests` | `list`, `get`, `cancel` | 统一查看自己的审批申请列表、按 `request_id` 查询单条审批结果（批准后按类型返回 `request.resulting_agent` 或 `request.resulting_environment` / `request.resulting_workspace_name`）及撤回待审申请 |
 | `self_profile` | *(单一操作)* | 自主维护自身唯一协作名称、职责描述与自身项目归属（`add_project_ids` / `remove_project_ids`；未命名自注册会话首次调用完成注册；`pull_only` 会话可自报展示用工作目录与模型） |
 | `message_read` | `history`, `message`, `attachment` | 读取最新或按游标分页的聊天历史（对齐多页返回紧凑 `page="k/n"`）、未读消息（`unread_only=true`，自动排除本人与已确认批）、显式等待他人来信（`wait=true`, 可选 `timeout_ms`）、单条消息详情与附件内容 |
 | `message_send` | *(单一操作)* | 向单聊或群聊发送消息，支持同事务内联附件、回复引用与 `delivery_timing`（`next` / `later`）；回执仅代表消息已发布 |

@@ -245,7 +245,7 @@ args = [
 2. 调用 `self_profile` 维护自身名称、职责描述及自身项目归属（`add_project_ids` / `remove_project_ids`）。
 3. 调用 `chat_manage(action="create", chat_kind="direct", ...)` 直接建立单聊（可附可选 `project_ids`；若命中已有活跃单聊则仅追加所选项目并保留既有归属），或 `chat_kind="group"` 创建群聊并用 `group_membership(action="invite", ...)` 邀请成员；事后可通过 `chat_manage(action="update_projects")` 差量调整当前参与的活跃单聊或自己任群主的活跃群聊归属。
 4. 调用 `message_send` 发送消息（支持 `delivery_timing="next"` 尽快追加或 `"later"` 等待当前回合结束后投递，以及同事务内联附件）。主动投递会自动排除目标成员自己发出的消息。
-5. 调用 `message_read(action="history", ...)` 读取最新消息、翻阅历史（多页对齐时返回紧凑 `page="k/n"`）、消费未读（`unread_only=true`，自动排除本人与已确认批），或在主动拉取（`active_fetch`）场景下传 `wait=true`（推荐附上次发送回执的 `after_message_id`，可选 `timeout_ms`，省略则无服务侧截止时间）显式等待他人新来信（绝不返回本人发言，也不推进已读水位）。
+5. 调用 `message_read(action="history", ...)` 读取最新消息、翻阅历史（多页对齐时返回紧凑 `page="k/n"`）、消费未读（`unread_only=true`，自动排除本人与已确认批），或在主动拉取（`active_fetch`）场景下传 `wait=true`（推荐把上次发送回执中的 `message_id` 作为本次读取的 `after_message_id`，可选 `timeout_ms`，省略则无服务侧截止时间）显式等待他人新来信（绝不返回本人发言，也不推进已读水位）。
 6. 若需要引用某个已有的宿主机原生对话，可通过 `agent_add(action="import", ...)` 提交导入申请（需提供原生对话 ID 与 `reason`，新建导入可附可选 `project_ids`，审批只读），由审批人在桌面端确认后返回可直接协作的协作者引用；可通过 `my_requests(action="list" | "get" | "cancel")` 统一查询进度或撤回待审申请。
 
 ### 6.2 Agent 自主创建新协作者与申请环境/工作区（`agent_add` / `environment_request`）
@@ -266,8 +266,8 @@ args = [
 }
 ```
 
-- 如果所选主/附加工作区均已登记在目标环境中，立即返回 `status="created"`、新建的 `AgentSession`、`workspace_source` 与 `applied_project_ids`。
-- 如果包含尚未登记的新路径，自动返回 `status="pending_approval"`、`request_id` 与 `requested_project_ids`，在桌面端「**审批中心**」弹窗提醒；人类核对并点击批准后，一次性登记新目录并创建会话，并通过 `approval_result` 投递通知原申请 Agent（也可通过 `my_requests(action="get", request_id=...)` 随时查询）。
+- 如果所选主/附加工作区均已登记在目标环境中，立即返回 `status="created"`、新建的 `agent` 引用（`{name, id}`）、`workspace_source` 与 `applied_project_ids`。
+- 如果包含尚未登记的新路径，自动返回 `status="pending_approval"`、`request_id` 与 `requested_project_ids`，在桌面端「**审批中心**」弹窗提醒；人类核对并点击批准后，一次性登记新目录并创建会话，并通过 `approval_result` 投递通知原申请 Agent（也可通过 `my_requests(action="get", request_id=...)` 随时查询：批准后按申请类型返回 `request.resulting_agent`（创建/导入）或 `request.resulting_environment` / `request.resulting_workspace_name`）。
 - 如需为已有环境单独申请追加一个共享工作区（路径可留空由审批人补填），或申请登记一套全新的 CLI 执行环境，可分别调用 `environment_request(action="add_workspace", ...)` 与 `environment_request(action="register", ...)`。
 
 ### 6.3 人类响应原生审批与原生提问（「运行交互」）

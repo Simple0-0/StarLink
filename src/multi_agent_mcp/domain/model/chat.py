@@ -354,7 +354,6 @@ class MemberDeliveryState:
     binding_status: MemberDeliveryBindingStatus
     notification_mode: NotificationMode
     delivered_through_sequence: int
-    notified_scan_sequence: int
     version: int
     created_at_ms: int
     updated_at_ms: int
@@ -379,16 +378,9 @@ class MemberDeliveryState:
         require_positive_int(
             self.delivered_through_sequence, field_name="delivered_through_sequence"
         )
-        require_positive_int(
-            self.notified_scan_sequence, field_name="notified_scan_sequence"
-        )
         if self.delivered_through_sequence < self.joined_after_sequence:
             raise ValidationError(
                 "delivered_through_sequence must be >= joined_after_sequence."
-            )
-        if self.notified_scan_sequence < self.joined_after_sequence:
-            raise ValidationError(
-                "notified_scan_sequence must be >= joined_after_sequence."
             )
         require_non_negative_int(self.version, field_name="version")
         require_positive_int(self.created_at_ms, field_name="created_at_ms")

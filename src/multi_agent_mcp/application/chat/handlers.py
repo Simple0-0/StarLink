@@ -64,7 +64,11 @@ from multi_agent_mcp.domain.model.common import (
     Principal,
 )
 from multi_agent_mcp.domain.model.message import AttachmentStatus, ChatEvent
-from multi_agent_mcp.domain.model.project import parse_project_ids, project_ids_field
+from multi_agent_mcp.domain.model.project import (
+    parse_project_ids,
+    project_ids_field,
+    public_project_ids,
+)
 from multi_agent_mcp.domain.policy.permission_guard import ChatPermissionGuard
 from multi_agent_mcp.domain.ports.repositories import TransactionManager, UnitOfWork
 from multi_agent_mcp.domain.ports.storage import BlobStorePort
@@ -189,6 +193,7 @@ class CreateChatHandler:
                     for m in existing_members
                 ],
                 "reused": True,
+                "applied_project_ids": public_project_ids(projects),
             }
 
         def _exec(uow: UnitOfWork, t_now: int) -> dict[str, Any]:
@@ -297,7 +302,6 @@ class CreateChatHandler:
                             binding_status=MemberDeliveryBindingStatus.ACTIVE,
                             notification_mode=effective_notif,
                             delivered_through_sequence=1,
-                            notified_scan_sequence=1,
                             version=0,
                             created_at_ms=t_now,
                             updated_at_ms=t_now,
@@ -337,6 +341,7 @@ class CreateChatHandler:
                     "chat_kind": chat.chat_kind.value,
                     "members": created_members,
                     "reused": False,
+                    "applied_project_ids": public_project_ids(projects),
                 }
 
             # === Branch B: GroupChat (creator joins as OWNER; initial_members become formal pending invitations) ===
@@ -388,7 +393,6 @@ class CreateChatHandler:
                     binding_status=MemberDeliveryBindingStatus.ACTIVE,
                     notification_mode=owner_notif,
                     delivered_through_sequence=1,
-                    notified_scan_sequence=1,
                     version=0,
                     created_at_ms=t_now,
                     updated_at_ms=t_now,
@@ -462,6 +466,7 @@ class CreateChatHandler:
                     }
                 ],
                 "reused": False,
+                "applied_project_ids": public_project_ids(projects),
             }
 
         receipt, replayed = self._idempotency.execute(
@@ -493,10 +498,12 @@ class UpdateChatHandler:
     def __init__(
         self,
         *,
+        on_committed: Callable[[Chat], None],
         idempotency: IdempotencyExecutor,
         qualifier: EntityQualifier,
         guard: ChatPermissionGuard,
     ) -> None:
+        self._on_committed = on_committed
         self._idempotency = idempotency
         self._qualifier = qualifier
         self._guard = guard
@@ -534,10 +541,14 @@ class UpdateChatHandler:
             "title": clean_title,
         }
 
+        changed: Chat | None = None
+
         def _exec(uow: UnitOfWork, t_now: int) -> dict[str, Any]:
+            nonlocal changed
             q = self._qualifier.qualify_chat_member_caller(
                 uow, caller=caller, chat_ref=chat_ref
             )
+            changed = q.chat
             self._guard.require_can_update_chat(chat=q.chat, actor=q.member)
             assert isinstance(q.chat, GroupChat)
             updated_chat = dataclasses.replace(
@@ -589,7 +600,7 @@ class UpdateChatHandler:
                 },
             }
 
-        receipt, _ = self._idempotency.execute(
+        receipt, replayed = self._idempotency.execute(
             caller=caller,
             command_name="chat_manage:update",
             operation_id=operation_id,
@@ -597,6 +608,8 @@ class UpdateChatHandler:
             action=_exec,
             required_tool="chat_manage:update",
         )
+        if not replayed and changed is not None:
+            self._on_committed(changed)
         return receipt
 
 
@@ -608,6 +621,7 @@ class DeleteChatHandler:
         *,
         tx: TransactionManager,
         ids: IdGeneratorPort,
+        on_committed: Callable[[Chat], None],
         idempotency: IdempotencyExecutor,
         qualifier: EntityQualifier,
         guard: ChatPermissionGuard,
@@ -615,6 +629,7 @@ class DeleteChatHandler:
     ) -> None:
         self._tx = tx
         self._ids = ids
+        self._on_committed = on_committed
         self._idempotency = idempotency
         self._qualifier = qualifier
         self._guard = guard
@@ -632,10 +647,14 @@ class DeleteChatHandler:
         fp_payload = {"chat": chat_ref.to_dict()}
         blobs_to_delete: list[str] = []
 
+        changed: Chat | None = None
+
         def _exec(uow: UnitOfWork, t_now: int) -> dict[str, Any]:
+            nonlocal changed
             q = self._qualifier.qualify_chat_member_caller(
                 uow, caller=caller, chat_ref=chat_ref
             )
+            changed = q.chat
             self._guard.require_can_delete_chat(chat=q.chat, actor=q.member)
 
             require_chat_transition(q.chat.status, ChatStatus.DELETING)
@@ -730,6 +749,8 @@ class DeleteChatHandler:
                             reason="chat_delete_blob_cleanup",
                             now_ms=now_ms(),
                         )
+        if not replayed and changed is not None:
+            self._on_committed(changed)
         return receipt
 
 
@@ -741,12 +762,16 @@ class ControlPlaneGroupGovernanceHandler:
         *,
         tx: TransactionManager,
         ids: IdGeneratorPort,
+        on_transfer: Callable[[int], None],
+        on_dissolve: Callable[[int], None],
         idempotency: IdempotencyExecutor,
         blobs: BlobStorePort,
     ) -> None:
         self._tx = tx
         self._ids = ids
         self._idempotency = idempotency
+        self._on_transfer = on_transfer
+        self._on_dissolve = on_dissolve
         self._blobs = blobs
 
     @staticmethod
@@ -821,13 +846,15 @@ class ControlPlaneGroupGovernanceHandler:
                 ).to_dict(),
             }
 
-        receipt, _ = self._idempotency.execute(
+        receipt, replayed = self._idempotency.execute(
             caller=caller,
             command_name="control_group_emergency_transfer_owner",
             operation_id=operation_id,
             fingerprint_payload=fp_payload,
             action=_exec,
         )
+        if not replayed:
+            self._on_transfer(chat_id)
         return receipt
 
     def emergency_dissolve_group(
@@ -940,4 +967,6 @@ class ControlPlaneGroupGovernanceHandler:
                             reason="emergency_dissolve_blob_cleanup",
                             now_ms=now_ms(),
                         )
+        if not replayed:
+            self._on_dissolve(chat_id)
         return receipt

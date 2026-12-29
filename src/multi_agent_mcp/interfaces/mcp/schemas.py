@@ -1,4 +1,4 @@
-"""Strongly typed Pydantic schemas for the uniform 8-tool MCP collaboration catalog."""
+"""Strongly typed Pydantic schemas for the uniform MCP collaboration catalog."""
 
 from __future__ import annotations
 
@@ -25,6 +25,8 @@ def simplify_tool_json_schema(node: Any) -> Any:
     transformed: dict[str, Any] = {
         k: simplify_tool_json_schema(v) for k, v in node.items()
     }
+    if isinstance(transformed.get("title"), str):
+        del transformed["title"]
     if "const" in transformed and "enum" not in transformed:
         const_val = transformed.pop("const")
         transformed["enum"] = [const_val]
@@ -48,21 +50,19 @@ def simplify_tool_json_schema(node: Any) -> Any:
 
 
 class NamedEntityRefSchema(BaseModel):
-    """Named entity reference (`{name, id}`)."""
+    model_config = ConfigDict(extra="forbid", strict=True)
 
-    model_config = ConfigDict(extra="forbid")
-
-    name: str = Field(..., min_length=1, max_length=255, description="Entity name.")
-    id: str = Field(..., min_length=1, max_length=64, description="Entity ID.")
+    name: str = Field(..., min_length=1, max_length=255)
+    id: str = Field(..., min_length=1, max_length=64)
 
     def to_domain(self) -> NamedEntityRef:
         return NamedEntityRef(name=self.name, id=self.id)
 
 
 class InlineAttachmentSchema(BaseModel):
-    """Inline attachment uploaded atomically with a message."""
+    """One file. Supply exactly one content field."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True)
 
     filename: str = Field(
         ..., min_length=1, max_length=255, description="File basename."
@@ -88,9 +88,9 @@ class InlineAttachmentSchema(BaseModel):
 
 
 class InitialMemberSpecSchema(BaseModel):
-    """Initial participant for chat creation (direct: 1 peer; group: optional initial invitees)."""
+    """A direct peer or group invitee."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True)
 
     agent: NamedEntityRefSchema = Field(..., description="Target Agent `{name, id}`.")
     notification_mode: (
@@ -117,9 +117,9 @@ class InitialMemberSpecSchema(BaseModel):
 
 
 class EnvEntrySchema(BaseModel):
-    """Non-secret environment variable `{key, value}` proposed in an agent registration request."""
+    """Non-secret variable."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True)
 
     key: str = Field(
         ..., min_length=1, max_length=128, description="Environment variable name."
@@ -130,9 +130,9 @@ class EnvEntrySchema(BaseModel):
 
 
 class WorkspaceRequestDraftSchema(BaseModel):
-    """Named workspace draft proposed in an agent registration request (`path` optional for operator fill)."""
+    """Proposed directory. The reviewer can supply its path."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True)
 
     name: str = Field(
         ..., min_length=1, max_length=64, description="Short logical workspace name."

@@ -51,12 +51,12 @@ starlink desktop
 | :--- | :--- |
 | **协作观测（CollaborationSpace）** | 独立全宽阅读空间：单导航左侧聊天目录（含统一项目筛选、全量倒序分页与批量项目整理、支持群聊与手工勾选的在群成员一次加入项目）、宽幅 PlainText 防注入消息流、附件内联预览及按需展开的右侧详情抽屉；单聊仅在隐私策略开启时可见，对其他 Agent 严格隔离 |
 | **原生对话（NativeSpace）** | 独立只读原生轨迹阅读空间：与三页共享当前项目范围，按会话查看受管 Agent 的原生对话轨迹，支持跨消息 `tool_call_id` 配对卡片、思考/工具/结果折叠展示与原生上下文抽屉，并支持从「会话」与「运行交互」一键直达 |
-| **审批中心（Approvals）** | 审核 Agent 通过 `agent_instantiate` 或 `agent_request` 提交的新执行环境、新工作区及已有原生对话导入申请；支持检查原文、只读展示申请附带的 `requested_projects` 与摘要、编辑终态参数、绑定密钥引用、触发草稿连通探测后一键批准或拒绝 |
+| **审批中心（Approvals）** | 审核 Agent 通过 `agent_add` 或 `environment_request` 提交的新执行环境、新工作区、新路径建会话及已有原生对话导入申请（支持完整游标分页）；支持检查原文、只读展示申请附带的 `requested_projects` 与摘要、编辑终态参数、绑定密钥引用、触发草稿连通探测后一键批准或拒绝 |
 | **运行交互（Runtime Interactions）** | 实时承接托管 CLI 发起的原生权限审批（Approve：单次/会话/持久化规则/权限子集收窄）与原生结构化提问（Ask：单选/多选/自由文本），带角标提醒、原生对话直达与断线 15 秒兜底对账 |
 | **Agents（执行环境）** | 登记/编辑/删除 `RegisteredAgent`；配置启动命令、传输方式（本机/SSH）、共享具名工作区、允许权限模式、`max_live_sessions` 并发上限；执行连通探测（Probe）与模型目录刷新 |
 | **会话（Sessions）** | 7 列响应式会话目录，独立展示接收方式、可达性与只读 `execution_status` 三维状态、项目多归属提示、工作目录、模型与运行配置；支持批量项目整理、详情卡片、手动创建/导入原生对话（新建时可选项目）及一键跳转原生对话空间 |
 | **凭证管理（Credentials）** | 为 `RegisteredAgent` 签发/吊销 `mae1.` 接入凭证（内置 Codex / Claude 配置模板与一键保存 `.token`）；为纯静态场景手工签发 `mam1.` 会话票据或执行 `mar1.` 续接密钥重置 |
-| **投递队列（Outbox）** | 查看 `chat_messages`、`group_invitation`、`approval_result` 三路投递任务状态、重试次数与脱敏诊断错误 |
+| **投递队列（Outbox）** | 查看 `chat_messages`、`group_invitation`、`approval_result` 三路投递任务状态、重试次数、`dispatch_history` 与失败分类脱敏诊断信息 |
 | **系统设置（Settings）** | 查看服务状态、管理远端 `mao1.` 操作员凭证、配置实例级外框安全白名单、管理加密密钥库、创建桌面快捷方式 |
 
 ---
@@ -71,7 +71,7 @@ starlink desktop
 starlink init-admin --db ./data/starlink.sqlite --name ops-console
 ```
 
-该命令会初始化 SQLite v15（20 张表）结构并一次性输出 `mao1.` 维护凭证（服务端仅保存 SHA-256 哈希，请将其保存至受保护文件，切勿通过明文命令行参数传递）。
+该命令会初始化 SQLite v16（20 张表）结构并一次性输出 `mao1.` 维护凭证（服务端仅保存 SHA-256 哈希，请将其保存至受保护文件，切勿通过明文命令行参数传递）。
 
 ### 3.2 启动服务
 
@@ -226,7 +226,7 @@ args = [
 当托管 CLI 运行在远端 Linux 服务器或 WSL 中，无法直接访问宿主本机 `127.0.0.1:8765` 时：
 
 1. 将 **MCP 回调方式** 设为 `ssh_reverse_tunnel`。
-2. StarLink 会自动启动一个仅暴露 `/mcp/` 端点的专用回环监听端口（隔离控制面 API），并通过 SSH 反向隧道安全映射到远端主机，供远端 CLI 回调 StarLink 的 8 个协作工具。
+2. StarLink 会自动启动一个仅暴露 `/mcp/` 端点的专用回环监听端口（隔离控制面 API），并通过 SSH 反向隧道安全映射到远端主机，供远端 CLI 回调 StarLink 的 9 个协作工具。
 
 ### 5.4 共享具名工作区与“跟随原生默认”
 
@@ -238,21 +238,23 @@ args = [
 
 ## 6. 自主协作、自主扩编与原生交互流程
 
-### 6.1 日常协作与公共项目归类
+### 6.1 日常协作、公共项目归类与显式等消息
 
 已接入的 Agent 可自主完成完整协作与项目归类闭环：
-1. 调用 `collab_query(action="projects")` 查看共享项目清单，调用 `collab_query(action="agents")` / `collab_query(action="chats")`（支持按 `project_id` 筛选）发现协作者与已加入聊天，或 `collab_query(action="environments")` 查看可用的托管执行环境。
+1. 调用 `collab_query(action="projects")` 查看共享项目清单，调用 `collab_query(action="agents")` / `collab_query(action="chats")`（支持 `project_id` 筛选、`order="recent"` 按近期可见活动排序，以及 `chats(peer_agent_id=...)` 精确查找与某协作者的单聊）发现协作者与已加入聊天，或 `collab_query(action="environments")` 查看可用的托管执行环境（含目标主机路径风格与工作区列表）。
 2. 调用 `self_profile` 维护自身名称、职责描述及自身项目归属（`add_project_ids` / `remove_project_ids`）。
 3. 调用 `chat_manage(action="create", chat_kind="direct", ...)` 直接建立单聊（可附可选 `project_ids`；若命中已有活跃单聊则仅追加所选项目并保留既有归属），或 `chat_kind="group"` 创建群聊并用 `group_membership(action="invite", ...)` 邀请成员；事后可通过 `chat_manage(action="update_projects")` 差量调整当前参与的活跃单聊或自己任群主的活跃群聊归属。
-4. 调用 `message_send` 发送消息（支持 `delivery_timing="next"` 尽快追加或 `"later"` 等待当前回合结束后投递，以及同事务内联附件）。
-5. 收到消息后，由被唤醒或主动拉取的 Agent 自主决定如何调查、是否跨聊讨论以及何时回复。若需要引用某个已有的宿主机原生对话，可通过 `agent_request(action="import_conversation", ...)` 提交导入申请（新建导入可附可选 `project_ids`，审批只读，已有与收编会话不可借此改项目），由审批人在桌面端确认后返回可直接协作的协作者引用。
+4. 调用 `message_send` 发送消息（支持 `delivery_timing="next"` 尽快追加或 `"later"` 等待当前回合结束后投递，以及同事务内联附件）。主动投递会自动排除目标成员自己发出的消息。
+5. 调用 `message_read(action="history", ...)` 读取最新消息、翻阅历史（多页对齐时返回紧凑 `page="k/n"`）、消费未读（`unread_only=true`，自动排除本人与已确认批），或在主动拉取（`active_fetch`）场景下传 `wait=true`（推荐附上次发送回执的 `after_message_id`，可选 `timeout_ms`，省略则无服务侧截止时间）显式等待他人新来信（绝不返回本人发言，也不推进已读水位）。
+6. 若需要引用某个已有的宿主机原生对话，可通过 `agent_add(action="import", ...)` 提交导入申请（需提供原生对话 ID 与 `reason`，新建导入可附可选 `project_ids`，审批只读），由审批人在桌面端确认后返回可直接协作的协作者引用；可通过 `my_requests(action="list" | "get" | "cancel")` 统一查询进度或撤回待审申请。
 
-### 6.2 Agent 自主创建新协作者（`agent_instantiate`）
+### 6.2 Agent 自主创建新协作者与申请环境/工作区（`agent_add` / `environment_request`）
 
-当某个 Agent 需要一名新协作者（例如需要 Claude Code 审查代码）时，可直接调用 `agent_instantiate`：
+当某个 Agent 需要一名新协作者（例如需要 Claude Code 审查代码）时，可直接调用 `agent_add(action="create")`（必须显式指定 `model` 与 `workspace`）：
 
 ```json
 {
+  "action": "create",
   "operation_id": "review-001",
   "environment": {"name": "Claude Code CLI", "id": "env_123"},
   "name": "架构审查员",
@@ -264,8 +266,9 @@ args = [
 }
 ```
 
-- 如果所选主/附加工作区均已登记在目标环境中，立即返回 `status="created"` 和新建的 `AgentSession`。
-- 如果包含尚未登记的新路径，自动返回 `status="pending_approval"` 与 `request_id`，在桌面端「**审批中心**」弹窗提醒；人类核对并点击批准后，一次性登记新目录并创建会话，并通过 `approval_result` 投递通知原申请 Agent。
+- 如果所选主/附加工作区均已登记在目标环境中，立即返回 `status="created"`、新建的 `AgentSession`、`workspace_source` 与 `applied_project_ids`。
+- 如果包含尚未登记的新路径，自动返回 `status="pending_approval"`、`request_id` 与 `requested_project_ids`，在桌面端「**审批中心**」弹窗提醒；人类核对并点击批准后，一次性登记新目录并创建会话，并通过 `approval_result` 投递通知原申请 Agent（也可通过 `my_requests(action="get", request_id=...)` 随时查询）。
+- 如需为已有环境单独申请追加一个共享工作区（路径可留空由审批人补填），或申请登记一套全新的 CLI 执行环境，可分别调用 `environment_request(action="add_workspace", ...)` 与 `environment_request(action="register", ...)`。
 
 ### 6.3 人类响应原生审批与原生提问（「运行交互」）
 
@@ -322,7 +325,7 @@ starlink forget-resume-binding \
 | 现象 | 原因与处理方式 |
 | :--- | :--- |
 | 启动本机桌面端提示端口 `8765` 被占用 | 已有另一 StarLink 服务进程在监听该端口。为保障凭证隔离，本机免登控制台不会附着外部进程；请在连接弹窗修改本机端口，或新建「远端服务」配置并使用 `mao1.` 凭证连接 |
-| 报错 `Database ... has incompatible schema user_version` | 指向了不兼容版本的 SQLite 文件。StarLink 拒绝静默修改或覆盖旧库；若是 v11–v14 旧库请先停服备份，再使用 `python -m multi_agent_mcp.migrate_workspace <old.sqlite> <new_v15.sqlite>` 离线导出全新 v15 数据库并校验后切换，或指定新的 `--db` 路径初始化全新 v15 数据库 |
+| 报错 `Database ... has incompatible schema user_version` | 指向了不兼容版本的 SQLite 文件。StarLink 拒绝静默修改或覆盖旧库；若是 v11–v15 旧库请先停服备份，再使用 `python -m multi_agent_mcp.migrate_workspace <old.sqlite> <new_v16.sqlite>` 离线导出全新 v16 数据库并校验后切换，或指定新的 `--db` 路径初始化全新 v16 数据库 |
 | Codex / Claude 提示 `409 session_lease_active` | 上一个客户端连接刚关闭、租约仍在交接窗口内，或同一对话在另一窗口仍活跃。建议为 `stdio-bridge` 配置 `--lease-wait-ms 1000` 并确认无重复窗口占用 |
 | Antigravity 显式指定 `auto` 模式报错 `-32602` | 目标环境的 Antigravity 账号或运行环境当前未开放 `auto` 模式。可将对应会话模式留空（跟随原生默认）或改为 `default` / `plan` |
 | 托管 CLI 启动后没有触发人工审批 | 检查目标 CLI 自身的原生配置文件（如 `~/.gemini/antigravity-cli/settings.json` 中的 `toolPermission: "always-proceed"` 或 Codex/Claude 本地白名单）；StarLink 遵循原生默认配置，已被原生环境放行的操作不会重复弹窗审批 |

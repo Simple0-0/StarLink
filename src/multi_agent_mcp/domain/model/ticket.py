@@ -16,7 +16,7 @@ from multi_agent_mcp.domain.errors import ValidationError
 from multi_agent_mcp.domain.model.common import Principal
 
 # ---------------------------------------------------------------------------
-# Authoritative uniform MCP collaboration tool catalog (8 tools, 31 actions)
+# Authoritative uniform MCP collaboration tool catalog (9 tools, 32 actions)
 # ---------------------------------------------------------------------------
 
 CollaborationQueryAction = Literal[
@@ -28,7 +28,6 @@ CollaborationQueryAction = Literal[
     "chats",
     "chat_detail",
     "invitations",
-    "requests",
 ]
 
 ChatManagementAction = Literal[
@@ -40,36 +39,37 @@ ChatManagementAction = Literal[
     "update_projects",
 ]
 
+AgentAddAction = Literal["create", "import"]
+EnvironmentRequestAction = Literal["register", "add_workspace"]
+MyRequestAction = Literal["list", "get", "cancel"]
+MessageReadAction = Literal["history", "message", "attachment"]
+GroupMembershipAction = Literal[
+    "invite",
+    "cancel_invite",
+    "accept_invite",
+    "reject_invite",
+    "update_member",
+    "remove",
+]
+
 MCP_TOOL_ACTIONS: dict[str, tuple[str, ...]] = {
     "collab_query": get_args(CollaborationQueryAction),
-    "agent_instantiate": (),
-    "agent_request": ("register", "add_workspace", "import_conversation", "cancel"),
+    "agent_add": get_args(AgentAddAction),
+    "environment_request": get_args(EnvironmentRequestAction),
+    "my_requests": get_args(MyRequestAction),
     "self_profile": (),
-    "message_read": ("history", "message", "attachment"),
+    "message_read": get_args(MessageReadAction),
     "message_send": (),
     "chat_manage": get_args(ChatManagementAction),
-    "group_membership": (
-        "invite",
-        "cancel_invite",
-        "accept_invite",
-        "reject_invite",
-        "update_member",
-        "remove",
-    ),
+    "group_membership": get_args(GroupMembershipAction),
 }
 
 ALL_MCP_TOOL_NAMES: frozenset[str] = frozenset(MCP_TOOL_ACTIONS.keys())
-assert len(ALL_MCP_TOOL_NAMES) == 8, (
-    f"Expected exactly 8 MCP tools, got {len(ALL_MCP_TOOL_NAMES)}"
-)
 
 COLLAB_CAPABILITIES: frozenset[str] = frozenset(
     (tool if not actions else f"{tool}:{a}")
     for tool, actions in MCP_TOOL_ACTIONS.items()
     for a in (actions if actions else ("",))
-)
-assert len(COLLAB_CAPABILITIES) == 31, (
-    f"Expected exactly 31 MCP collaboration capabilities, got {len(COLLAB_CAPABILITIES)}"
 )
 
 

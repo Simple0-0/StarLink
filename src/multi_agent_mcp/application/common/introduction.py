@@ -6,17 +6,18 @@ import json
 from dataclasses import dataclass
 from typing import Any
 
-from multi_agent_mcp.application.common.caller import (
-    CallerContext,
-    revalidate_live_ticket_and_lease,
-)
-from multi_agent_mcp.domain.canonical import canonical_json_str, now_ms
+from multi_agent_mcp.domain.canonical import canonical_json_str
+from multi_agent_mcp.domain.errors import ConflictError
 from multi_agent_mcp.domain.model.agent import (
     AgentSession,
     AgentWakeupMode,
     RegisteredAgent,
 )
-from multi_agent_mcp.domain.model.collaboration import AgentIdentity
+from multi_agent_mcp.domain.model.collaboration import (
+    AgentIdentity,
+    EnvironmentAccess,
+    SessionAccess,
+)
 from multi_agent_mcp.domain.ports.repositories import UnitOfWork
 
 
@@ -27,7 +28,9 @@ class AgentIntroduction:
 
     @classmethod
     def pending(
-        cls, session: AgentSession, environment: RegisteredAgent
+        cls,
+        session: AgentSession | SessionAccess,
+        environment: RegisteredAgent | EnvironmentAccess,
     ) -> AgentIntroduction | None:
         identity = AgentIdentity.of(session, environment)
         previous = session.presented_identity_sha256
@@ -66,20 +69,8 @@ class AgentIntroduction:
         return payload
 
 
-def pull_introduction(
-    uow: UnitOfWork, caller: CallerContext, tool: str
-) -> dict[str, Any]:
-    """Attach only to a private read of actual incoming content, inside its transaction."""
-    if caller.agent.wakeup_mode is not AgentWakeupMode.PULL_ONLY:
-        return {}
-    _, session, environment = revalidate_live_ticket_and_lease(
-        uow, ticket_id=caller.ticket.ticket_id, required_tool=tool, current_ms=now_ms()
-    )
-    return present_to_reader(uow, session, environment)
-
-
 def present_to_reader(
-    uow: UnitOfWork, session: AgentSession, environment: RegisteredAgent
+    uow: UnitOfWork, session: SessionAccess, environment: EnvironmentAccess
 ) -> dict[str, Any]:
     """The caller owns the write transaction and has validated the live reader."""
     if environment.wakeup_mode is not AgentWakeupMode.PULL_ONLY:
@@ -87,5 +78,9 @@ def present_to_reader(
     intro = AgentIntroduction.pending(session, environment)
     if not intro:
         return {}
-    uow.sessions.record_identity(session, intro.identity.digest)
-    return {"agent_context": intro.content(session)}
+    # Only actual introductions need the private input. Read it under this same writer.
+    live = uow.sessions.get_by_id(session.session_id)
+    if live is None or live.version != session.version:
+        raise ConflictError("Profile changed during introduction.")
+    uow.sessions.record_identity(live, intro.identity.digest)
+    return {"agent_context": intro.content(live)}

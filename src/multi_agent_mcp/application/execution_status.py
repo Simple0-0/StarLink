@@ -63,6 +63,12 @@ class ObservedSession:
     projects: tuple[ControlProject, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class ObservedPage:
+    items: tuple[ObservedSession, ...]
+    has_more: bool
+
+
 @dataclass(frozen=True)
 class _ProbeKey:
     session_id: int
@@ -119,14 +125,19 @@ class ExecutionStatusService:
         discoverable_only: bool = False,
         active_only: bool = True,
         project_scope: ProjectScope | None = None,
-    ) -> tuple[ObservedSession, ...]:
+        recent: bool = False,
+    ) -> ObservedPage:
         peer = isinstance(caller, CallerContext)
+        if recent and (not peer or after_id):
+            raise PermissionDeniedError(
+                "Recent contacts require a collaborating caller and no cursor."
+            )
         if peer and project_scope is not None and project_scope.mode != "project":
             raise PermissionDeniedError(
                 "Agent discovery can filter by one public project only."
             )
 
-        def load() -> list[_Entry]:
+        def load() -> tuple[list[_Entry], bool]:
             with self._tx.read() as uow:
                 if isinstance(caller, CallerContext):
                     revalidate_live_ticket_and_lease(
@@ -149,8 +160,13 @@ class ExecutionStatusService:
                     active_only=peer or active_only,
                     keyword=keyword,
                     after_id=after_id,
-                    limit=limit,
+                    recent_for=caller.principal
+                    if recent and isinstance(caller, CallerContext)
+                    else None,
+                    limit=limit if recent else limit + 1,
                 )
+                more = len(rows) > limit
+                rows = rows[:limit]
                 affiliations = (
                     uow.projects.affiliations(
                         "session", tuple(s.session_id for s in rows)
@@ -159,26 +175,24 @@ class ExecutionStatusService:
                     else None
                 )
                 entries = []
-                agents: dict[int, RegisteredAgent] = {}
+                agents = uow.agents.by_ids(tuple({s.agent_id for s in rows}))
+                leases = uow.runtime_leases.by_session_ids(
+                    tuple(s.session_id for s in rows)
+                )
                 for row in rows:
-                    if row.agent_id not in agents:
-                        agent = uow.agents.get_by_id(row.agent_id)
-                        if agent is None:
-                            raise ValueError("Missing registered environment")
-                        agents[row.agent_id] = agent
                     entries.append(
                         _Entry(
                             row,
                             agents[row.agent_id],
-                            uow.runtime_leases.get_by_session(row.session_id),
+                            leases.get(row.session_id),
                             tuple(affiliations[row.session_id])
                             if affiliations is not None
                             else (),
                         )
                     )
-                return entries
+                return entries, more
 
-        entries = await asyncio.to_thread(load)
+        entries, more = await self._tx.run(load)
         targets = {}
         for entry in entries:
             _, source = self._source(entry)
@@ -186,9 +200,10 @@ class ExecutionStatusService:
                 targets[self._key(entry, source)] = (entry.agent, source)
         results = {}
         if targets:
-            results = await self._observe(targets)
-            # A slow remote observation must not publish a now-hidden or rebound peer.
-            entries = await asyncio.to_thread(load)
+            results, waited = await self._observe(targets)
+            if waited:
+                # Reapply visibility, ranking and binding after any suspension.
+                entries, more = await self._tx.run(load)
         observed = []
         for entry in entries:
             snapshot, source = self._source(entry)
@@ -210,7 +225,7 @@ class ExecutionStatusService:
                     entry.projects,
                 )
             )
-        return tuple(observed)
+        return ObservedPage(tuple(observed), more)
 
     @staticmethod
     def _key(entry: _Entry, target: NativeExecutionTarget) -> _ProbeKey:
@@ -295,9 +310,9 @@ class ExecutionStatusService:
 
     async def _observe(
         self, targets: dict[_ProbeKey, tuple[RegisteredAgent, NativeExecutionTarget]]
-    ) -> dict[_ProbeKey, ExecutionStatus]:
+    ) -> tuple[dict[_ProbeKey, ExecutionStatus], bool]:
         if self._closed:
-            return {}
+            return {}, False
         now = monotonic()
         self._cache = {key: item for key, item in self._cache.items() if item[0] > now}
         results = {}
@@ -325,7 +340,7 @@ class ExecutionStatusService:
             for task in done:
                 if not task.cancelled():
                     results.update(task.result())
-        return results
+        return results, bool(tasks)
 
     async def _probe(
         self, agent: RegisteredAgent, batch: dict[_ProbeKey, NativeExecutionTarget]

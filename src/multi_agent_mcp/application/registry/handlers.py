@@ -375,11 +375,13 @@ class RegisterAgentHandler:
         *,
         tx: TransactionManager,
         ids: IdGeneratorPort,
+        on_committed: Callable[[], None],
         idempotency: IdempotencyExecutor,
         policy: ServerSecurityPolicy,
     ) -> None:
         self._tx = tx
         self._ids = ids
+        self._on_committed = on_committed
         self._idempotency = idempotency
         self._policy = policy
 
@@ -540,13 +542,15 @@ class RegisterAgentHandler:
             )
             return {"agent_detail": serialize_agent(agent, live_sessions=0)}
 
-        receipt, _ = self._idempotency.execute(
+        receipt, replayed = self._idempotency.execute(
             caller=caller,
             command_name="control_agent_register",
             operation_id=operation_id,
             fingerprint_payload=fp_payload,
             action=_exec,
         )
+        if not replayed:
+            self._on_committed()
         return receipt
 
 
@@ -556,10 +560,12 @@ class UpdateAgentHandler:
     def __init__(
         self,
         *,
+        on_committed: Callable[[], None],
         idempotency: IdempotencyExecutor,
         qualifier: EntityQualifier,
         policy: ServerSecurityPolicy,
     ) -> None:
+        self._on_committed = on_committed
         self._idempotency = idempotency
         self._qualifier = qualifier
         self._policy = policy
@@ -759,13 +765,15 @@ class UpdateAgentHandler:
             uow.agents.update(updated, expected_version=existing.version)
             return {"agent_detail": serialize_agent(updated)}
 
-        receipt, _ = self._idempotency.execute(
+        receipt, replayed = self._idempotency.execute(
             caller=caller,
             command_name="control_agent_update",
             operation_id=operation_id,
             fingerprint_payload=fp_payload,
             action=_exec,
         )
+        if not replayed:
+            self._on_committed()
         return receipt
 
 
@@ -773,9 +781,11 @@ class SetAgentStatusHandler:
     def __init__(
         self,
         *,
+        on_committed: Callable[[], None],
         idempotency: IdempotencyExecutor,
         qualifier: EntityQualifier,
     ) -> None:
+        self._on_committed = on_committed
         self._idempotency = idempotency
         self._qualifier = qualifier
         self._on_agent_disabled: Callable[[int], None] | None = None
@@ -827,6 +837,8 @@ class SetAgentStatusHandler:
             fingerprint_payload=fp_payload,
             action=_exec,
         )
+        if not replayed:
+            self._on_committed()
         if not replayed and disabled_agent_ids and self._on_agent_disabled is not None:
             self._on_agent_disabled(disabled_agent_ids[0])
         return receipt
@@ -904,11 +916,13 @@ class CreateSessionHandler:
         self,
         *,
         ids: IdGeneratorPort,
+        on_committed: Callable[[], None],
         idempotency: IdempotencyExecutor,
         qualifier: EntityQualifier,
         policy: ServerSecurityPolicy | None = None,
     ) -> None:
         self._ids = ids
+        self._on_committed = on_committed
         self._idempotency = idempotency
         self._qualifier = qualifier
         self._policy = policy or ServerSecurityPolicy()
@@ -994,13 +1008,15 @@ class CreateSessionHandler:
                 )
             }
 
-        receipt, _ = self._idempotency.execute(
+        receipt, replayed = self._idempotency.execute(
             caller=caller,
             command_name="control_session_create",
             operation_id=operation_id,
             fingerprint_payload=fp_payload,
             action=_exec,
         )
+        if not replayed:
+            self._on_committed()
         return receipt
 
     def prepare_session(
@@ -1079,10 +1095,12 @@ class UpdateSessionHandler:
     def __init__(
         self,
         *,
+        on_committed: Callable[[], None],
         idempotency: IdempotencyExecutor,
         qualifier: EntityQualifier,
         policy: ServerSecurityPolicy | None = None,
     ) -> None:
+        self._on_committed = on_committed
         self._idempotency = idempotency
         self._qualifier = qualifier
         self._policy = policy or ServerSecurityPolicy()
@@ -1320,6 +1338,8 @@ class UpdateSessionHandler:
             fingerprint_payload=fp_payload,
             action=_exec,
         )
+        if not replayed:
+            self._on_committed()
         if not replayed and closed_session_ids and self._on_session_closed is not None:
             self._on_session_closed(closed_session_ids[0])
         if not replayed and fresh_evicted_leases:
@@ -1650,7 +1670,10 @@ class IssueTicketHandler:
 
 
 class RevokeTicketHandler:
-    def __init__(self, *, idempotency: IdempotencyExecutor) -> None:
+    def __init__(
+        self, *, on_committed: Callable[[str], None], idempotency: IdempotencyExecutor
+    ) -> None:
+        self._on_committed = on_committed
         self._idempotency = idempotency
 
     def handle(
@@ -1679,13 +1702,15 @@ class RevokeTicketHandler:
                 uow.tickets.update(ticket, expected_version=ticket.version - 1)
             return {"ticket": serialize_ticket_metadata(ticket)}
 
-        receipt, _ = self._idempotency.execute(
+        receipt, replayed = self._idempotency.execute(
             caller=caller,
             command_name="control_ticket_revoke",
             operation_id=operation_id,
             fingerprint_payload=fp_payload,
             action=_exec,
         )
+        if not replayed:
+            self._on_committed(ticket_id)
         return receipt
 
 
@@ -1766,10 +1791,12 @@ class DeleteAgentHandler:
     def __init__(
         self,
         *,
+        on_committed: Callable[[tuple[str, ...], tuple[str, ...]], None],
         idempotency: IdempotencyExecutor,
         qualifier: EntityQualifier,
         policy: ServerSecurityPolicy | None = None,
     ) -> None:
+        self._on_committed = on_committed
         self._idempotency = idempotency
         self._qualifier = qualifier
         self._policy = policy or ServerSecurityPolicy()
@@ -1953,6 +1980,11 @@ class DeleteAgentHandler:
             action=_exec,
         )
         if not replayed:
+            self._on_committed(
+                tuple(receipt["deleted_ticket_ids"]),
+                tuple(receipt["cancelled_invitation_chat_ids"]),
+            )
+        if not replayed:
             if self._on_session_closed is not None:
                 for sid in deleted_session_ids:
                     self._on_session_closed(sid)
@@ -1972,9 +2004,11 @@ class DeleteSessionHandler:
     def __init__(
         self,
         *,
+        on_committed: Callable[[tuple[str, ...], tuple[str, ...]], None],
         idempotency: IdempotencyExecutor,
         qualifier: EntityQualifier,
     ) -> None:
+        self._on_committed = on_committed
         self._idempotency = idempotency
         self._qualifier = qualifier
         self._on_session_closed: Callable[[int], None] | None = None
@@ -2045,6 +2079,11 @@ class DeleteSessionHandler:
             fingerprint_payload=fp_payload,
             action=_exec,
         )
+        if not replayed:
+            self._on_committed(
+                tuple(receipt["deleted_ticket_ids"]),
+                tuple(receipt["cancelled_invitation_chat_ids"]),
+            )
         if not replayed and deleted_session_ids and self._on_session_closed is not None:
             self._on_session_closed(deleted_session_ids[0])
         return receipt
@@ -2053,7 +2092,10 @@ class DeleteSessionHandler:
 class DeleteTicketHandler:
     """Control-Plane permanent deletion of revoked AccessTickets."""
 
-    def __init__(self, *, idempotency: IdempotencyExecutor) -> None:
+    def __init__(
+        self, *, on_committed: Callable[[], None], idempotency: IdempotencyExecutor
+    ) -> None:
+        self._on_committed = on_committed
         self._idempotency = idempotency
 
     def handle(
@@ -2078,13 +2120,15 @@ class DeleteTicketHandler:
             uow.tickets.delete(ticket.ticket_id)
             return {"deleted_ticket_id": ticket.ticket_id}
 
-        receipt, _ = self._idempotency.execute(
+        receipt, replayed = self._idempotency.execute(
             caller=caller,
             command_name="ticket_delete",
             operation_id=operation_id,
             fingerprint_payload=fp_payload,
             action=_exec,
         )
+        if not replayed:
+            self._on_committed()
         return receipt
 
 
@@ -2111,12 +2155,17 @@ class InspectAgentRuntimeHandler:
         workspace_root: str | None = None,
     ) -> dict[str, Any]:
         _require_control_actor(caller)
-        with self._tx.read() as uow:
-            agent = uow.agents.get_by_id(agent_id)
-            if agent is None:
-                raise NotFoundError(
-                    f"RegisteredAgent id '{format_entity_id(agent_id, entity_kind='agent')}' was not found."
-                )
+
+        def load_environment():
+            with self._tx.read() as uow:
+                agent = uow.agents.get_by_id(agent_id)
+                if agent is None:
+                    raise NotFoundError(
+                        f"RegisteredAgent id '{format_entity_id(agent_id, entity_kind='agent')}' was not found."
+                    )
+            return agent
+
+        agent = await self._tx.run(load_environment)
         is_posix = agent.transport_kind is TransportKind.SSH_PROCESS
         norm_filter_ws: str | None = None
         if workspace_root is not None and workspace_root.strip():
@@ -2160,17 +2209,22 @@ class InspectAgentRuntimeHandler:
             summaries = await driver.list_conversations(
                 agent=agent, workspace_root=norm_filter_ws
             )
-        with self._tx.read() as uow:
-            current = uow.agents.get_by_id(agent_id)
-            if current is None or current.version != agent.version:
-                raise ConflictError(
-                    "The execution environment changed during native lookup."
+
+        def resolve_owners():
+            with self._tx.read() as uow:
+                current = uow.agents.get_by_id(agent_id)
+                if current is None or current.version != agent.version:
+                    raise ConflictError(
+                        "The execution environment changed during native lookup."
+                    )
+                index = NativeConversationIndex(
+                    uow,
+                    agent.native_conversation_namespace(),
+                    external_id=key if external_session_id is not None else None,
                 )
-            index = NativeConversationIndex(
-                uow,
-                agent.native_conversation_namespace(),
-                external_id=key if external_session_id is not None else None,
-            )
+            return index
+
+        index = await self._tx.run(resolve_owners)
         filtered_items: list[dict[str, Any]] = []
         filtered_unverified_count = 0
         for s in summaries:
@@ -2219,32 +2273,37 @@ class InspectAgentRuntimeHandler:
         limit: int = 100,
     ) -> dict[str, Any]:
         _require_control_actor(caller)
-        with self._tx.read() as uow:
-            session = uow.sessions.get_by_id(session_id)
-            if session is None:
-                raise NotFoundError(
-                    f"AgentSession id '{format_entity_id(session_id, entity_kind='session')}' was not found."
-                )
-            if (
-                not self._policy.allow_control_plane_direct_chat_audit
-                and uow.members.has_any_direct_chat_membership(session.principal)
-            ):
-                raise PermissionDeniedError(
-                    "Private execution history is protected because this AgentSession participates (or has participated) in a private DirectChat.",
-                    code=DomainErrorCode.DIRECT_CHAT_PRIVACY_PROTECTED,
-                )
-            if session.external_session_id is None:
-                return {
-                    "messages": [],
-                    "session": NamedEntityRef.of(
-                        session.name, session.session_id, entity_kind="session"
-                    ).to_dict(),
-                }
-            agent = uow.agents.get_by_id(session.agent_id)
-            if agent is None:
-                raise NotFoundError(
-                    f"RegisteredAgent id '{session.agent_id}' was not found."
-                )
+
+        def load_target():
+            with self._tx.read() as uow:
+                session = uow.sessions.get_by_id(session_id)
+                if session is None:
+                    raise NotFoundError(
+                        f"AgentSession id '{format_entity_id(session_id, entity_kind='session')}' was not found."
+                    )
+                if (
+                    not self._policy.allow_control_plane_direct_chat_audit
+                    and uow.members.has_any_direct_chat_membership(session.principal)
+                ):
+                    raise PermissionDeniedError(
+                        "Private execution history is protected because this AgentSession participates (or has participated) in a private DirectChat.",
+                        code=DomainErrorCode.DIRECT_CHAT_PRIVACY_PROTECTED,
+                    )
+                agent = uow.agents.get_by_id(session.agent_id)
+                if agent is None:
+                    raise NotFoundError(
+                        f"RegisteredAgent id '{session.agent_id}' was not found."
+                    )
+            return session, agent
+
+        session, agent = await self._tx.run(load_target)
+        if session.external_session_id is None:
+            return {
+                "messages": [],
+                "session": NamedEntityRef.of(
+                    session.name, session.session_id, entity_kind="session"
+                ).to_dict(),
+            }
         driver = self._drivers.require(agent.driver_kind)
         if not driver.capabilities.supports_managed_execution:
             raise ValidationError(

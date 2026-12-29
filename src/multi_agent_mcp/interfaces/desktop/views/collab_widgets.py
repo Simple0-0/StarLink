@@ -26,6 +26,10 @@ from multi_agent_mcp.interfaces.desktop.theme import (
     format_ts_ms,
     plain_label,
 )
+from multi_agent_mcp.interfaces.desktop.views.delivery_diagnostics import (
+    MemberDeliveryFacts,
+    validate_control_group_detail_members,
+)
 from multi_agent_mcp.interfaces.desktop.views.project_state import parse_project_refs
 from multi_agent_mcp.interfaces.desktop.views.reader_primitives import (
     HighlightedPlainText,
@@ -665,14 +669,15 @@ class CollabInspectorDrawer(QFrame):
             detail.get("status") == "active", is_group=is_group
         )
 
+        member_facts = validate_control_group_detail_members(detail, context="会话详情")
         self._session_labels.clear()
         self._clear_layout(self._members_layout)
         if not members:
             self._members_layout.addWidget(
                 plain_label("暂无成员记录。", object_name="Muted")
             )
-        for m in members:
-            self._members_layout.addWidget(self._build_member_card(m, event_seq))
+        for m, facts in zip(members, member_facts, strict=True):
+            self._members_layout.addWidget(self._build_member_card(m, facts, event_seq))
 
         # Render invitations
         self._clear_layout(self._inv_layout)
@@ -732,7 +737,9 @@ class CollabInspectorDrawer(QFrame):
             )
         self._wakeup_lbl.setText(wk_txt)
 
-    def _build_member_card(self, m: dict[str, Any], event_seq: int) -> QFrame:
+    def _build_member_card(
+        self, m: dict[str, Any], facts: MemberDeliveryFacts, event_seq: int
+    ) -> QFrame:
         card = QFrame()
         card.setObjectName("Card")
         lay = QVBoxLayout(card)
@@ -756,6 +763,12 @@ class CollabInspectorDrawer(QFrame):
         top.addWidget(
             plain_label(disp_name, object_name="MessageSender", word_wrap=True), 1
         )
+        mode_pill_obj = (
+            "StatusPillInfo"
+            if facts.delivery_mode == "auto_receive"
+            else "StatusPillMuted"
+        )
+        top.addWidget(plain_label(facts.delivery_mode_label, object_name=mode_pill_obj))
         role_str = str(m.get("role") or "member")
         top.addWidget(
             plain_label(
@@ -792,43 +805,74 @@ class CollabInspectorDrawer(QFrame):
             lay.addWidget(status_label)
             status_label.setVisible(bool(status_label.text()))
 
-        # Dual watermark visual bars
-        read_seq = max(0, int(m.get("read_through_sequence") or 0))
-        deliv_seq = max(0, int(m.get("delivered_through_sequence") or 0))
-        unread = max(0, int(m.get("unread_count") or 0))
-        scale = max(1, event_seq, read_seq, deliv_seq)
+        # Separate v16 facts: R (read_through), D (delivered_through), H (latest_delivered), unread_count
+        read_seq = facts.read_through_sequence
+        deliv_seq = facts.delivered_through_sequence
+        latest_seq = facts.latest_delivered_sequence
+        unread = facts.unread_count
+        latest_txt = str(latest_seq) if latest_seq is not None else "无"
+        scale = max(1, event_seq, read_seq, deliv_seq, latest_seq or 0)
 
-        wm_lbl = plain_label(
-            f"已读 {read_seq} / 已投递 {deliv_seq} / 总序 {event_seq}"
-            + (f"（未读 {unread}）" if unread > 0 else "（已追平）"),
+        unread_txt = f"实际未读 {unread} 条" if unread > 0 else "实际未读 0（已追平）"
+        wm_read_lbl = plain_label(
+            f"连续已读 {read_seq} / 总序 {event_seq} · {unread_txt}",
             object_name="MessageMeta",
             word_wrap=True,
         )
-        lay.addWidget(wm_lbl)
+        lay.addWidget(wm_read_lbl)
+
+        if facts.delivery_mode == "active_fetch":
+            deliv_summary = f"主动获取（不安排自动投递）· 连续投递 {deliv_seq} · 最高已确认 {latest_txt}"
+            deliv_tip = "主动获取不安排自动投递，未读仅统计待获取的他人消息。"
+        elif facts.delivery_mode == "auto_receive":
+            gap_note = (
+                f"（后续批次已确认至 {latest_seq}，不代表全部失败）"
+                if facts.has_confirmed_gap
+                else ""
+            )
+            deliv_summary = f"连续投递 {deliv_seq} · 最高已确认 {latest_txt}{gap_note}"
+            deliv_tip = (
+                f"连续投递 {deliv_seq} / {event_seq} · 最高已确认 {latest_txt}；"
+                "具体投递状态见投递 Outbox。"
+            )
+        else:
+            deliv_summary = (
+                f"接收方式不可判 · 连续投递 {deliv_seq} · 最高已确认 {latest_txt}"
+            )
+            deliv_tip = "主体已删除或接收方式不可判，仅显示已记录进度。"
+
+        wm_deliv_lbl = plain_label(
+            deliv_summary,
+            object_name="Muted",
+            word_wrap=True,
+        )
+        wm_deliv_lbl.setToolTip(deliv_tip)
+        lay.addWidget(wm_deliv_lbl)
 
         bar_read = QProgressBar()
         bar_read.setRange(0, scale)
         bar_read.setValue(min(scale, read_seq))
         bar_read.setTextVisible(False)
         bar_read.setFixedHeight(6)
-        bar_read.setToolTip(f"已读水位：{read_seq} / {event_seq}")
+        bar_read.setToolTip(f"连续已读：{read_seq} / {event_seq} · 实际未读：{unread}")
         bar_read.setStyleSheet(
             "QProgressBar { background: #E2E8F0; border: none; border-radius: 3px; }"
             "QProgressBar::chunk { background: #2356D8; border-radius: 3px; }"
         )
         lay.addWidget(bar_read)
 
-        bar_deliv = QProgressBar()
-        bar_deliv.setRange(0, scale)
-        bar_deliv.setValue(min(scale, deliv_seq))
-        bar_deliv.setTextVisible(False)
-        bar_deliv.setFixedHeight(5)
-        bar_deliv.setToolTip(f"已投递水位：{deliv_seq} / {event_seq}")
-        bar_deliv.setStyleSheet(
-            "QProgressBar { background: #F1F5F9; border: none; border-radius: 2px; }"
-            "QProgressBar::chunk { background: #10B981; border-radius: 2px; }"
-        )
-        lay.addWidget(bar_deliv)
+        if facts.delivery_mode == "auto_receive":
+            bar_deliv = QProgressBar()
+            bar_deliv.setRange(0, scale)
+            bar_deliv.setValue(min(scale, deliv_seq))
+            bar_deliv.setTextVisible(False)
+            bar_deliv.setFixedHeight(5)
+            bar_deliv.setToolTip(deliv_tip)
+            bar_deliv.setStyleSheet(
+                "QProgressBar { background: #F1F5F9; border: none; border-radius: 2px; }"
+                "QProgressBar::chunk { background: #10B981; border-radius: 2px; }"
+            )
+            lay.addWidget(bar_deliv)
 
         if self._can_inspect_private and sess_id and not m.get("session_deleted"):
             btn_row = QHBoxLayout()

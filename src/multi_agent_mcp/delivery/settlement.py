@@ -190,21 +190,27 @@ def _confirm(
             d_state=live_state,
         )
 
-        if new_delivered > live_state.delivered_through_sequence:
-            uow.delivery_states.update(
-                dataclasses.replace(
-                    live_state,
-                    delivered_through_sequence=new_delivered,
-                    version=live_state.version + 1,
-                    updated_at_ms=t_commit,
-                ),
-                expected_version=live_state.version,
-            )
-        if new_delivered > live_member.read_through_sequence:
+        # Epoch version also fences a concurrent unread selection when an earlier
+        # failed page holds the delivery frontier below this confirmation.
+        uow.delivery_states.update(
+            dataclasses.replace(
+                live_state,
+                delivered_through_sequence=new_delivered,
+                version=live_state.version + 1,
+                updated_at_ms=t_commit,
+            ),
+            expected_version=live_state.version,
+        )
+        covered = uow.messages.read_prefix(
+            live_member,
+            after=live_member.read_through_sequence,
+            confirmed_page=task.frozen_message_ids,
+        )
+        if covered > live_member.read_through_sequence:
             uow.members.update(
                 dataclasses.replace(
                     live_member,
-                    read_through_sequence=new_delivered,
+                    read_through_sequence=covered,
                     version=live_member.version + 1,
                 ),
                 expected_version=live_member.version,
@@ -254,33 +260,22 @@ def _compute_contiguous_delivered_watermark(
     d_state: MemberDeliveryState,
 ) -> int:
     cursor = max(d_state.delivered_through_sequence, member.joined_after_sequence)
-    frozen_tasks = uow.delivery_tasks.list_frozen_tasks_after_sequence(
+    pages = uow.delivery_tasks.confirmed_pages_after(
         chat_id=chat_id,
         member_id=member.member_id,
         joined_after_sequence=member.joined_after_sequence,
         after_sequence=cursor,
     )
-    for ft in frozen_tasks:
-        assert ft.frozen_end_sequence is not None
-        assert ft.from_sequence is not None
-        if ft.frozen_page_index in (None, 1):
-            task_start = max(
-                ft.from_sequence, ft.batch_origin_sequence or ft.from_sequence
-            )
-        else:
-            task_start = ft.from_sequence
+    for task_start, end in pages:
         if task_start > cursor + 1:
             uncovered_after = max(cursor, member.read_through_sequence)
             if uncovered_after < task_start - 1:
-                gap_msgs = uow.messages.count_in_range(
-                    chat_id=chat_id,
+                if uow.messages.has_incoming(
+                    member=member,
+                    min_sequence=member.joined_after_sequence + 1,
                     after_sequence=uncovered_after,
                     through_sequence=task_start - 1,
-                )
-                if gap_msgs > 0:
+                ):
                     break
-        if ft.status is DeliveryStatus.DELIVERED:
-            cursor = max(cursor, ft.frozen_end_sequence)
-        else:
-            break
+        cursor = max(cursor, end)
     return cursor

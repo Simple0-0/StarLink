@@ -31,6 +31,16 @@ class AttachmentStatus(str, Enum):
     DELETED = "deleted"
 
 
+@dataclass(frozen=True, slots=True)
+class MessageReference:
+    """Visible-reference lookup needs only immutable author and position fields."""
+
+    message_id: int
+    event_sequence: int
+    sender_member_id: int
+    sender_name: str
+
+
 @dataclass(frozen=True)
 class ChatAttachment:
     """Message-owned ordered attachment (`UNIQUE(message_id, ordinal)`)."""

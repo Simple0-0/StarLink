@@ -1,12 +1,12 @@
-"""Stateless JSON MCPServer exposing the uniform 8-tool (31-action) collaboration catalog."""
+"""Stateless JSON MCPServer exposing the uniform collaboration catalog."""
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from functools import partial
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, cast
 
-from anyio import from_thread
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import CallToolResult, TextContent
@@ -19,23 +19,27 @@ from multi_agent_mcp.bootstrap.container import ApplicationContainer
 from multi_agent_mcp.domain.canonical import (
     canonical_json_str,
     canonical_sha256,
-    parse_entity_id,
 )
 from multi_agent_mcp.domain.errors import DomainError, DomainErrorCode, ValidationError
-from multi_agent_mcp.domain.model.chat import ChatKind
 from multi_agent_mcp.domain.model.collaboration import (
-    PROFILE_FIELDS,
     collaboration_subject,
     execution_environment,
 )
+from multi_agent_mcp.domain.model.common import NamedEntityRef
 from multi_agent_mcp.domain.model.ticket import (
     ALL_MCP_TOOL_NAMES,
-    MCP_TOOL_ACTIONS,
+    AgentAddAction,
     ChatManagementAction,
     CollaborationQueryAction,
+    EnvironmentRequestAction,
+    GroupMembershipAction,
+    MessageReadAction,
+    MyRequestAction,
 )
 from multi_agent_mcp.interfaces.mcp.interceptors import (
+    ActionFields,
     McpGovernanceMiddleware,
+    compile_tool_inputs,
     project_uniform_tool_descriptors,
 )
 from multi_agent_mcp.interfaces.mcp.schemas import (
@@ -48,64 +52,57 @@ from multi_agent_mcp.interfaces.mcp.schemas import (
 )
 from multi_agent_mcp.interfaces.workspace_selection import WorkspaceSelectionSchema
 
-# Strict per-tool, per-action allowed parameter whitelist (enforced pre-dispatch by McpGovernanceMiddleware).
-TOOL_ACTION_ALLOWED_ARGS: dict[str, dict[str | None, frozenset[str]]] = {
+# Fields required by the tool signature are shared by every action.
+# Only action-specific fields belong here. Single-purpose tools use their signature.
+_ACTION_FIELDS: dict[str, dict[str, ActionFields]] = {
     "collab_query": {
-        "self": frozenset({"action"}),
-        "projects": frozenset({"action", "keyword", "after_id", "limit"}),
-        "agents": frozenset({"action", "keyword", "after_id", "limit", "project_id"}),
-        "environments": frozenset({"action", "keyword", "after_id", "limit"}),
-        "models": frozenset({"action", "environment"}),
-        "chats": frozenset(
-            {"action", "chat_kind", "keyword", "after_id", "limit", "project_id"}
+        "self": ActionFields(),
+        "agents": ActionFields(
+            optional=("keyword", "after_id", "limit", "project_id", "order")
         ),
-        "chat_detail": frozenset({"action", "chat"}),
-        "invitations": frozenset({"action", "chat", "status", "after_id", "limit"}),
-        "requests": frozenset({"action", "request_id", "status", "after_id", "limit"}),
+        "projects": ActionFields(optional=("keyword", "after_id", "limit")),
+        "environments": ActionFields(optional=("keyword", "after_id", "limit")),
+        "models": ActionFields(required=("environment",)),
+        "chats": ActionFields(
+            optional=(
+                "chat_kind",
+                "keyword",
+                "after_id",
+                "limit",
+                "project_id",
+                "order",
+                "peer_agent_id",
+            )
+        ),
+        "chat_detail": ActionFields(required=("chat",)),
+        "invitations": ActionFields(optional=("chat", "status", "after_id", "limit")),
     },
-    "agent_instantiate": {
-        None: frozenset(
-            {
-                "operation_id",
-                "environment",
+    "agent_add": {
+        "create": ActionFields(
+            required=("model", "workspace"),
+            optional=(
                 "project_ids",
-                "name",
                 "role_description",
                 "initial_prompt",
-                "workspace",
                 "additional_workspaces",
                 "expected_workspaces_version",
-                "model",
                 "permission_mode",
                 "effort",
                 "sandbox",
-            }
+            ),
+        ),
+        "import": ActionFields(
+            required=("external_session_id", "reason"), optional=("project_ids",)
         ),
     },
-    "agent_request": {
-        "import_conversation": frozenset(
-            {
-                "project_ids",
-                "action",
-                "operation_id",
-                "environment",
-                "external_session_id",
-                "name",
-                "reason",
-            }
-        ),
-        "register": frozenset(
-            {
-                "action",
-                "operation_id",
-                "name",
+    "environment_request": {
+        "register": ActionFields(
+            required=("name", "driver_kind", "transport_kind", "command"),
+            optional=(
                 "description",
-                "driver_kind",
-                "transport_kind",
                 "ssh_host",
                 "ssh_username",
                 "ssh_port",
-                "command",
                 "extra_args",
                 "env",
                 "required_secret_names",
@@ -115,67 +112,39 @@ TOOL_ACTION_ALLOWED_ARGS: dict[str, dict[str | None, frozenset[str]]] = {
                 "allowed_permission_modes",
                 "default_model",
                 "max_live_agents",
-                "reason",
-            }
+            ),
         ),
-        "add_workspace": frozenset(
-            {
-                "action",
-                "operation_id",
-                "environment",
-                "workspace_name",
-                "workspace_path",
-                "workspace_description",
-                "reason",
-            }
-        ),
-        "cancel": frozenset({"action", "operation_id", "request_id"}),
+        "add_workspace": ActionFields(required=("environment", "workspace")),
     },
-    "self_profile": {
-        None: PROFILE_FIELDS
-        | {"operation_id", "add_project_ids", "remove_project_ids"},
+    "my_requests": {
+        "list": ActionFields(optional=("status", "after_id", "limit")),
+        "get": ActionFields(required=("request_id",)),
+        "cancel": ActionFields(required=("request_id", "operation_id")),
     },
     "message_read": {
-        "history": frozenset(
-            {
-                "action",
-                "chat",
+        "history": ActionFields(
+            required=("chat",),
+            optional=(
                 "limit",
                 "unread_only",
+                "wait",
+                "timeout_ms",
                 "before_message_id",
                 "after_message_id",
                 "through_message_id",
                 "sender_name",
                 "keyword",
-            }
+            ),
         ),
-        "message": frozenset({"action", "message_id", "chat"}),
-        "attachment": frozenset(
-            {"action", "message_id", "attachment_id", "chat", "mode"}
-        ),
-    },
-    "message_send": {
-        None: frozenset(
-            {
-                "operation_id",
-                "chat",
-                "text",
-                "attachments",
-                "reply_to_message_id",
-                "delivery_timing",
-            }
+        "message": ActionFields(required=("message_id",), optional=("chat",)),
+        "attachment": ActionFields(
+            required=("message_id", "attachment_id"), optional=("chat", "mode")
         ),
     },
     "chat_manage": {
-        "update_projects": frozenset(
-            {"action", "operation_id", "chat", "add_project_ids", "remove_project_ids"}
-        ),
-        "create": frozenset(
-            {
-                "project_ids",
-                "action",
-                "operation_id",
-                "chat_kind",
+        "create": ActionFields(
+            required=("chat_kind",),
+            optional=(
                 "title",
                 "description",
                 "initial_members",
@@ -183,65 +152,46 @@ TOOL_ACTION_ALLOWED_ARGS: dict[str, dict[str | None, frozenset[str]]] = {
                 "allow_member_invites",
                 "allow_member_mention_all",
                 "creator_notification_mode",
-            }
+                "project_ids",
+            ),
         ),
-        "update": frozenset(
-            {
-                "action",
-                "operation_id",
-                "chat",
+        "update": ActionFields(
+            required=("chat",),
+            optional=(
                 "title",
                 "description",
                 "history_visibility",
                 "allow_member_invites",
                 "allow_member_mention_all",
-            }
+            ),
         ),
-        "delete": frozenset({"action", "operation_id", "chat"}),
-        "leave": frozenset({"action", "operation_id", "chat"}),
-        "update_my_settings": frozenset(
-            {"action", "operation_id", "chat", "notification_mode"}
+        "delete": ActionFields(required=("chat",)),
+        "leave": ActionFields(required=("chat",)),
+        "update_my_settings": ActionFields(required=("chat", "notification_mode")),
+        "update_projects": ActionFields(
+            required=("chat",), optional=("add_project_ids", "remove_project_ids")
         ),
     },
     "group_membership": {
-        "invite": frozenset(
-            {
-                "action",
-                "operation_id",
-                "chat",
-                "target_agent",
-                "notification_mode",
-                "member_prompt",
-                "reason",
-            }
+        "invite": ActionFields(
+            required=("target_agent",),
+            optional=("notification_mode", "member_prompt", "reason"),
         ),
-        "cancel_invite": frozenset(
-            {"action", "operation_id", "chat", "invitation_id", "reason"}
+        "cancel_invite": ActionFields(
+            required=("invitation_id",), optional=("reason",)
         ),
-        "accept_invite": frozenset(
-            {
-                "action",
-                "operation_id",
-                "chat",
-                "invitation_id",
-                "notification_mode",
-            }
+        "accept_invite": ActionFields(
+            required=("invitation_id",), optional=("notification_mode",)
         ),
-        "reject_invite": frozenset(
-            {"action", "operation_id", "chat", "invitation_id", "reason"}
+        "reject_invite": ActionFields(
+            required=("invitation_id",), optional=("reason",)
         ),
-        "update_member": frozenset(
-            {"action", "operation_id", "chat", "member", "role", "can_speak"}
+        "update_member": ActionFields(
+            required=("member",), optional=("role", "can_speak")
         ),
-        "remove": frozenset({"action", "operation_id", "chat", "member"}),
+        "remove": ActionFields(required=("member",)),
     },
 }
-
-
-def _require_param(value: Any, name: str, *, action: str) -> Any:
-    if value is None:
-        raise ValidationError(f"`{name}` is required for action '{action}'.")
-    return value
 
 
 def _json_tool_result(
@@ -253,129 +203,40 @@ def _json_tool_result(
     )
 
 
-def _resolve_chat_kind(
-    container: ApplicationContainer,
-    chat_id: int | None,
-    data: dict[str, Any],
-) -> ChatKind | None:
-    raw_kind = data.get("chat_kind")
-    if isinstance(raw_kind, str):
-        try:
-            return ChatKind(raw_kind)
-        except ValueError:
-            pass
-    if chat_id is None:
-        return None
-    try:
-        with container.tx.read() as uow:
-            return uow.chats.get_chat_kind(chat_id)
-    except Exception:
-        return None
-
-
-def _emit_ui_signal_after_mcp(
-    container: ApplicationContainer,
-    capability: str,
-    data: dict[str, Any],
-) -> None:
-    if capability.startswith("collab_query:") or capability in (
-        "self_profile",
-        "agent_instantiate",
-        "chat_manage:create",
-        "chat_manage:update_projects",
-    ):
-        return
-    broker = container.ui_event_broker
-    if broker is None:
-        return
-    try:
-        chat_obj = data.get("chat")
-        chat_int = (
-            parse_entity_id(chat_obj["id"], entity_kind="chat")
-            if isinstance(chat_obj, dict) and isinstance(chat_obj.get("id"), str)
-            else None
+def _tool_caller(ctx: Context, capability: str) -> CallerContext:
+    request = ctx.request_context.request
+    caller = (
+        getattr(request.state, "starlink_caller", None) if request is not None else None
+    )
+    if not isinstance(caller, CallerContext):
+        raise DomainError(
+            DomainErrorCode.AUTHENTICATION_REQUIRED,
+            "Missing authenticated MCP request.",
         )
-        chat_kind = _resolve_chat_kind(container, chat_int, data)
-        is_observable = (
-            chat_kind is ChatKind.GROUP
-            or container.policy.allow_control_plane_direct_chat_audit
-        )
+    caller.require_tool(capability)
+    return caller
 
-        if "message_id" in data and chat_int is not None:
-            broker.publish_chat_updated(chat_int)
-            if is_observable:
-                broker.publish_delivery_updated(chat_int)
-                broker.publish_workspace_group_updated(chat_int)
-        elif "invitation" in data and isinstance(data["invitation"], dict):
-            inv = data["invitation"]
-            inv_chat = inv.get("chat")
-            inv_chat_int = (
-                parse_entity_id(inv_chat["id"], entity_kind="chat")
-                if isinstance(inv_chat, dict) and isinstance(inv_chat.get("id"), str)
-                else chat_int
-            )
-            if inv_chat_int is not None:
-                inv_kind = _resolve_chat_kind(container, inv_chat_int, {})
-                broker.publish_invitation_updated(
-                    chat_id=inv_chat_int,
-                    target_agent_id=inv.get("target_agent", {}).get("id"),
-                )
-                broker.publish_chat_updated(inv_chat_int)
-                if (
-                    inv_kind is ChatKind.GROUP
-                    or container.policy.allow_control_plane_direct_chat_audit
-                ):
-                    broker.publish_directory_updated(chat_id=inv_chat_int)
-                    broker.publish_workspace_group_updated(inv_chat_int)
-        elif (
-            "left_member" in data
-            or "removed_member" in data
-            or data.get("status") == "deleted"
-        ):
-            if chat_int is not None:
-                broker.publish_chat_updated(chat_int)
-                if is_observable:
-                    broker.publish_workspace_group_updated(chat_int)
-                if chat_kind is ChatKind.GROUP:
-                    broker.publish_directory_updated(chat_id=chat_int)
-        elif chat_int is not None and ("member" in data or "new_owner" in data):
-            broker.publish_chat_updated(chat_int)
-            if is_observable:
-                broker.publish_workspace_group_updated(chat_int)
-    except Exception:
-        pass
+
+def _tool_failure(exc: DomainError | ValueError | TypeError) -> CallToolResult:
+    code = (
+        exc.code if isinstance(exc, DomainError) else DomainErrorCode.INVALID_ARGUMENT
+    )
+    err: dict[str, Any] = {"code": code.value, "message": str(exc)}
+    if isinstance(exc, DomainError) and exc.details is not None:
+        err["details"] = exc.details
+    return _json_tool_result({"error": err, "ok": False}, is_error=True)
 
 
 def _execute_mcp_tool(
-    container: ApplicationContainer,
     ctx: Context,
     capability: str,
     handler_call: Callable[[CallerContext], dict[str, Any]],
 ) -> CallToolResult:
     try:
-        auth_header = ctx.headers.get("authorization") or ctx.headers.get(
-            "Authorization"
-        )
-        caller = container.authenticator.authenticate(auth_header)
-        data = handler_call(caller)
-        _emit_ui_signal_after_mcp(container, capability, data)
-        return _json_tool_result({"ok": True, **data}, is_error=False)
-    except DomainError as exc:
-        err_obj: dict[str, Any] = {"code": exc.code.value, "message": str(exc)}
-        if exc.details is not None:
-            err_obj["details"] = exc.details
-        return _json_tool_result({"error": err_obj, "ok": False}, is_error=True)
-    except (ValueError, TypeError) as exc:
-        return _json_tool_result(
-            {
-                "error": {
-                    "code": DomainErrorCode.INVALID_ARGUMENT.value,
-                    "message": str(exc),
-                },
-                "ok": False,
-            },
-            is_error=True,
-        )
+        data = handler_call(_tool_caller(ctx, capability))
+        return _json_tool_result({"ok": True, **data})
+    except (DomainError, ValueError, TypeError) as exc:
+        return _tool_failure(exc)
 
 
 def create_multi_agent_mcp_server(
@@ -383,549 +244,449 @@ def create_multi_agent_mcp_server(
     *,
     name: str | None = None,
 ) -> MCPServer:
-    """Build the uniform 8-tool JSON MCP server."""
+    """Build and validate the shared collaboration tool catalog."""
     mcp = MCPServer(
         name=name or container.settings.mcp_server_name,
         instructions=(
-            "Multi-Agent Collaboration MCP Service. "
-            "Projects (prj_) are shared labels, never permissions. Use collab_query(projects) for IDs. Pass project_ids when creating, add_project_ids or remove_project_ids when organizing. "
-            "An Agent (agt_) has one name across all chats. Names can repeat. Use IDs for identity. If a new conversation needs a name, call self_profile(operation_id, name) first. A role-based name is helpful. An environment (env_) runs software on a host. Use collab_query(agents) for collaborators (auto_receive gets push delivery; active_fetch reads messages). For an existing native conversation ID, use collab_query(environments) then agent_request(import_conversation); never guess by name or start a fresh conversation. "
-            "Only explicit `message_send` calls publish to a chat; normal output stays private. "
-            'Entity IDs use typed prefixes (`cht_`, `mbr_`, `msg_`, `att_`, `inv_`, `agt_`, `env_`, `apr_`); pass named refs as `{"name", "id"}` and a unique `operation_id` on writes.'
+            "Only message_send posts to a chat. If unnamed, use self_profile. "
+            "Names can repeat. Copy only {name,id} for references. "
+            "Agents collaborate. Environments run software. "
+            "Projects (prj_) label Agents and chats independently and grant no access. "
+            "Use a new operation_id per write. Retry unchanged with the same ID."
         ),
     )
-    governance_mw = McpGovernanceMiddleware(container.authenticator)
-    mcp.middleware.append(governance_mw)
-
-    # =========================================================================
-    # 1. collab_query (read-only discovery, models, chats, invitations, requests)
-    # =========================================================================
 
     @mcp.tool(structured_output=False)
-    def collab_query(
+    async def collab_query(
         action: Annotated[
             CollaborationQueryAction,
             Field(
-                description="agents shows observed activity (idle, running, waiting_approval, waiting_input, waiting_interaction, unknown), independent of delivery or task completion. environments is for creation or import."
+                description="agents shows auto_receive (push), active_fetch (pull) and observed activity, not completion. chat_detail gives member IDs."
             ),
         ],
         ctx: Context,
         environment: Annotated[
             NamedEntityRefSchema | None,
-            Field(description="Target environment `{name, id}` (models only)."),
+            Field(
+                description="models requires an env_ reference. Returns the cached catalog."
+            ),
         ] = None,
         chat: Annotated[
             NamedEntityRefSchema | None,
             Field(
-                description="Target chat `{name, id}` (required for chat_detail; optional filter for invitations)."
+                description="Required for chat_detail. To list invitations before joining, omit chat."
             ),
         ] = None,
         chat_kind: Annotated[
             Literal["direct", "group"] | None,
-            Field(description="Filter chats by kind (chats only)."),
+            Field(description="chats only. peer_agent_id implies direct."),
         ] = None,
-        request_id: Annotated[
+        order: Annotated[
+            Literal["id", "recent"],
+            Field(
+                description="agents/chats only. recent ranks visible message activity without after_id. Use id for full listings."
+            ),
+        ] = "id",
+        peer_agent_id: Annotated[
             str | None,
-            Field(description="Point lookup by request ID (requests only)."),
+            Field(
+                description="chats only. Find readable direct chats with this agt_ ID. Check status before sending."
+            ),
         ] = None,
         status: Annotated[
-            Literal[
-                "pending",
-                "accepted",
-                "approved",
-                "rejected",
-                "cancelled",
-                "expired",
-            ]
-            | None,
-            Field(description="Status filter (invitations or requests)."),
+            Literal["pending", "accepted", "rejected", "cancelled"] | None,
+            Field(description="invitations only. For approval status use my_requests."),
         ] = None,
         keyword: Annotated[
             str | None,
-            Field(
-                description="Keyword filter (projects, agents, environments, chats)."
-            ),
+            Field(description="Search agents, projects, environments or chats."),
         ] = None,
         after_id: Annotated[
             str | None,
-            Field(
-                description="Pagination cursor ID (projects, agents, environments, chats, invitations, requests)."
-            ),
+            Field(description="List cursor from the previous page. Omit for recent."),
         ] = None,
         limit: Annotated[
             int,
-            Field(description="Page size (1-200)."),
+            Field(description="List size, 1–200."),
         ] = 50,
         project_id: Annotated[
             str | None,
-            Field(description="Filter visible agents or chats by one prj_ ID."),
+            Field(description="agents/chats only. Filter by one prj_ ID."),
         ] = None,
     ) -> CallToolResult:
-        """Query projects and collaborators. self/chat_detail show projects. Approved imports return requests[0].resulting_agent for chat_manage."""
-        if action == "projects":
-            return _execute_mcp_tool(
-                container,
-                ctx,
-                "collab_query:projects",
-                lambda caller: container.collaboration_projects.list_projects(
+        """Find Agents, projects, environments, models and chats. Check your profile, chat members and group invitations."""
+
+        def read(caller: CallerContext) -> dict[str, Any]:
+            if action == "projects":
+                return container.collaboration_projects.list_projects(
                     caller=caller, keyword=keyword, after_id=after_id, limit=limit
-                ),
-            )
-        if action == "self":
-            return _execute_mcp_tool(
-                container,
-                ctx,
-                "collab_query:self",
-                lambda caller: container.get_self_session.handle(caller=caller),
-            )
-        if action == "agents":
-            return _execute_mcp_tool(
-                container,
-                ctx,
-                "collab_query:agents",
-                lambda caller: from_thread.run(
-                    partial(
-                        container.list_sessions.handle,
-                        project_id=project_id,
-                        caller=caller,
-                        keyword=keyword,
-                        after_id=after_id,
-                        limit=limit,
-                    )
-                ),
-            )
-        if action == "environments":
-            return _execute_mcp_tool(
-                container,
-                ctx,
-                "collab_query:environments",
-                lambda caller: container.instantiation.list_environments(
+                )
+            if action == "self":
+                return container.get_self_session.handle(caller=caller)
+            if action == "environments":
+                return container.instantiation.list_environments(
                     caller=caller, keyword=keyword, after_id=after_id, limit=limit
-                ),
-            )
-        if action == "models":
-            return _execute_mcp_tool(
-                container,
-                ctx,
-                "collab_query:models",
-                lambda caller: container.model_catalog.read_for_caller(
+                )
+            if action == "models":
+                return container.model_catalog.read_for_caller(
                     caller=caller,
                     agent_ref=execution_environment(
-                        _require_param(
-                            environment, "environment", action="models"
-                        ).to_domain()
+                        cast(NamedEntityRefSchema, environment).to_domain()
                     ),
-                ),
-            )
-        if action == "chats":
-            return _execute_mcp_tool(
-                container,
-                ctx,
-                "collab_query:chats",
-                lambda caller: container.list_chats.handle(
-                    project_id=project_id,
+                )
+            if action == "chats":
+                return container.list_chats.handle(
                     caller=caller,
+                    project_id=project_id,
                     chat_kind=chat_kind,
                     keyword=keyword,
                     after_id=after_id,
                     limit=limit,
-                ),
-            )
-        if action == "chat_detail":
-            return _execute_mcp_tool(
-                container,
-                ctx,
-                "collab_query:chat_detail",
-                lambda caller: container.get_chat_detail.handle(
+                    order=order,
+                    peer_agent_id=peer_agent_id,
+                )
+            if action == "chat_detail":
+                return container.get_chat_detail.handle(
                     caller=caller,
-                    chat_ref=_require_param(
-                        chat, "chat", action="chat_detail"
-                    ).to_domain(),
-                ),
-            )
-        if action == "invitations":
-            return _execute_mcp_tool(
-                container,
-                ctx,
-                "collab_query:invitations",
-                lambda caller: container.list_invitations.handle(
+                    chat_ref=cast(NamedEntityRefSchema, chat).to_domain(),
+                )
+            if action == "invitations":
+                return container.list_invitations.handle(
                     caller=caller,
                     chat_ref=chat.to_domain() if chat is not None else None,
                     status=status,
                     after_id=after_id,
                     limit=limit,
-                ),
-            )
-        return _execute_mcp_tool(
-            container,
-            ctx,
-            "collab_query:requests",
-            lambda caller: container.list_my_approvals.handle(
-                caller=caller,
-                request_id=request_id,
-                status=status,
-                after_id=after_id,
-                limit=limit,
-            ),
-        )
+                )
+            raise ValidationError("Unsupported discovery action.")
 
-    # =========================================================================
-    # 2. agent_instantiate (autonomous creation of an independent managed collaborator)
-    # =========================================================================
+        try:
+            caller = _tool_caller(ctx, f"collab_query:{action}")
+            if action == "agents":
+                data = await container.list_sessions.handle(
+                    caller=caller,
+                    project_id=project_id,
+                    keyword=keyword,
+                    after_id=after_id,
+                    limit=limit,
+                    order=order,
+                )
+            else:
+                data = await container.tx.run(partial(read, caller))
+            return _json_tool_result({"ok": True, **data})
+        except (DomainError, ValueError, TypeError) as exc:
+            return _tool_failure(exc)
 
     @mcp.tool(structured_output=False)
-    def agent_instantiate(
+    def agent_add(
+        action: Annotated[
+            AgentAddAction,
+            Field(
+                description="create needs model and workspace. import needs external_session_id and reason."
+            ),
+        ],
         operation_id: Annotated[
-            str,
-            Field(description="Unique idempotency key per new Agent."),
+            str, Field(description="Retry unchanged with the same ID.")
         ],
         environment: Annotated[
             NamedEntityRefSchema,
-            Field(
-                description="Target managed environment `{name, id}` from collab_query(action='environments')."
-            ),
+            Field(description="Managed env_ from collab_query(environments)."),
         ],
         name: Annotated[
             str,
             Field(
-                description="Required collaborator name. A name describing their role is helpful. Names may repeat."
+                description="Public name. A role-based name helps. Existing identities keep their name."
             ),
         ],
-        model: Annotated[
-            str,
-            Field(description="Explicit model ID for the new Agent."),
-        ],
         ctx: Context,
+        project_ids: Annotated[
+            list[str] | None,
+            Field(
+                description="Labels for a new Agent only. Omit when resolving an existing identity."
+            ),
+        ] = None,
+        model: Annotated[
+            str | None, Field(description="create requires an explicit model ID.")
+        ] = None,
         workspace: Annotated[
             WorkspaceSelectionSchema | None,
             Field(
-                description="Omit for the environment's default or sole directory. To override it, select a registered name or an absolute path on the target host."
+                description="create requires a registered name or target-host absolute path. New paths need approval."
+            ),
+        ] = None,
+        additional_workspaces: Annotated[
+            list[WorkspaceSelectionSchema] | None,
+            Field(
+                description="create only. Ordered extra directories with the same approval rules."
+            ),
+        ] = None,
+        expected_workspaces_version: Annotated[
+            int | None,
+            Field(
+                description="create only. Pass workspaces_version to reject stale choices."
             ),
         ] = None,
         initial_prompt: Annotated[
             str,
             Field(
                 max_length=16384,
-                description="Private plain input delivered once with the first incoming message or invitation. Creation alone does not wake the Agent.",
+                description="create only. Private input sent once with the first incoming message or invitation.",
             ),
         ] = "",
         role_description: Annotated[
-            str,
-            Field(description="Optional visible description for the new Agent."),
+            str, Field(description="create only. Public collaboration role.")
         ] = "",
-        additional_workspaces: Annotated[
-            list[WorkspaceSelectionSchema] | None,
-            Field(
-                description="Ordered additional directories using the same selection format."
-            ),
-        ] = None,
-        expected_workspaces_version: Annotated[
-            int | None,
-            Field(
-                description="Optional workspaces_version guard from collab_query(action='environments')."
-            ),
-        ] = None,
         permission_mode: Annotated[
             str | None,
             Field(
-                description="Permission mode from the environment's allowed_permission_modes."
+                description="create only. Use an allowed mode if permission_mode_required."
             ),
         ] = None,
         effort: Annotated[
             str | None,
             Field(
-                description="Optional reasoning effort value supported by the model."
+                description="create only. Reasoning effort supported by the model and driver."
             ),
         ] = None,
         sandbox: Annotated[
             bool | None,
             Field(
-                description="Optional sandbox tightening flag (true only; unsupported drivers reject)."
-            ),
-        ] = None,
-        project_ids: Annotated[
-            list[str] | None,
-            Field(description="Optional initial prj_ IDs. No automatic inheritance."),
-        ] = None,
-    ) -> CallToolResult:
-        """Create a NEW Agent with no prior history. For an existing native ID use agent_request(import_conversation). New paths require approval."""
-        return _execute_mcp_tool(
-            container,
-            ctx,
-            "agent_instantiate",
-            lambda caller: container.instantiation.instantiate(
-                project_ids=project_ids or (),
-                caller=caller,
-                operation_id=operation_id,
-                agent_ref=execution_environment(environment.to_domain()),
-                name=name,
-                workspace=workspace.to_domain() if workspace is not None else None,
-                model=model,
-                description=role_description,
-                initial_prompt=initial_prompt,
-                additional_workspaces=[
-                    w.to_domain() for w in additional_workspaces or ()
-                ],
-                expected_workspaces_version=expected_workspaces_version,
-                permission_mode=permission_mode,
-                effort=effort,
-                sandbox=sandbox,
-            ),
-        )
-
-    # =========================================================================
-    # 3. agent_request (autonomous requests requiring human one-click approval)
-    # =========================================================================
-
-    @mcp.tool(structured_output=False)
-    def agent_request(
-        action: Annotated[
-            Literal["register", "add_workspace", "import_conversation", "cancel"],
-            Field(
-                description="Register software, add a workspace, resolve/import an existing native conversation, or cancel a pending request."
-            ),
-        ],
-        operation_id: Annotated[
-            str,
-            Field(description="Unique idempotency key."),
-        ],
-        ctx: Context,
-        name: Annotated[
-            str | None,
-            Field(
-                description="Required software name for register or collaborator name for import_conversation. A role-based collaborator name is helpful."
+                description="create only. Set true to tighten isolation on supported drivers."
             ),
         ] = None,
         external_session_id: Annotated[
             str | None,
             Field(
-                description="Exact native conversation/thread ID for import_conversation only. For conversation=<ID> pass just the ID. Never use an MCP Agent or chat ID."
+                description="import requires the exact native thread or conversation ID without paths or conversation=. The driver verifies the original workspace."
             ),
         ] = None,
-        description: Annotated[
+        reason: Annotated[
             str | None,
-            Field(description="Proposed environment description (register only)."),
+            Field(description="import only. Explain the request to the reviewer."),
+        ] = None,
+    ) -> CallToolResult:
+        """Create an Agent in a chosen workspace or import a native conversation by ID. Creation sends nothing. Track approval via my_requests."""
+
+        def submit(caller: CallerContext) -> dict[str, Any]:
+            target = execution_environment(environment.to_domain())
+            if action == "import":
+                return container.submit_approval.submit_import_conversation(
+                    caller=caller,
+                    operation_id=operation_id,
+                    target_agent_ref=target,
+                    payload={
+                        **({"project_ids": project_ids} if project_ids else {}),
+                        "external_session_id": external_session_id,
+                        "name": name,
+                        "reason": reason,
+                    },
+                )
+            return container.instantiation.instantiate(
+                caller=caller,
+                operation_id=operation_id,
+                agent_ref=target,
+                name=name,
+                project_ids=project_ids or (),
+                model=cast(str, model),
+                description=role_description,
+                initial_prompt=initial_prompt,
+                workspace=cast(WorkspaceSelectionSchema, workspace).to_domain(),
+                additional_workspaces=[
+                    item.to_domain() for item in additional_workspaces or ()
+                ],
+                expected_workspaces_version=expected_workspaces_version,
+                permission_mode=permission_mode,
+                effort=effort,
+                sandbox=sandbox,
+            )
+
+        return _execute_mcp_tool(ctx, f"agent_add:{action}", submit)
+
+    @mcp.tool(structured_output=False)
+    def environment_request(
+        action: Annotated[
+            EnvironmentRequestAction,
+            Field(
+                description="register needs name, driver_kind, transport_kind and command. add_workspace needs environment and workspace."
+            ),
+        ],
+        operation_id: Annotated[
+            str, Field(description="Retry unchanged with the same ID.")
+        ],
+        reason: Annotated[
+            str, Field(description="Explain the request to the human reviewer.")
+        ],
+        ctx: Context,
+        environment: Annotated[
+            NamedEntityRefSchema | None,
+            Field(description="add_workspace only. Target env_ reference."),
+        ] = None,
+        workspace: Annotated[
+            WorkspaceRequestDraftSchema | None,
+            Field(
+                description="add_workspace only. One named directory. Omit its path for the reviewer to supply."
+            ),
+        ] = None,
+        name: Annotated[str | None, Field(description="New environment name.")] = None,
+        description: Annotated[
+            str | None, Field(description="What this environment runs.")
         ] = None,
         driver_kind: Annotated[
             Literal["claude_code", "antigravity_cli", "codex", "opencode"] | None,
-            Field(description="Managed driver kind (register only)."),
+            Field(description="Managed CLI driver."),
         ] = None,
         transport_kind: Annotated[
             Literal["local_process", "ssh_process"] | None,
-            Field(description="Execution transport kind (register only)."),
+            Field(description="Local or SSH process."),
         ] = None,
-        ssh_host: Annotated[
-            str | None,
-            Field(description="Target SSH hostname (register + ssh_process only)."),
-        ] = None,
+        ssh_host: Annotated[str | None, Field(description="Required for SSH.")] = None,
         ssh_username: Annotated[
-            str | None,
-            Field(description="Target SSH username (register + ssh_process only)."),
+            str | None, Field(description="Required for SSH.")
         ] = None,
         ssh_port: Annotated[
-            int | None,
-            Field(description="Target SSH port (register + ssh_process only)."),
+            int | None, Field(description="SSH only. Defaults to 22.")
         ] = None,
         command: Annotated[
             list[str] | None,
-            Field(
-                description="CLI executable and fixed prefix tokens (register only)."
-            ),
+            Field(description="Executable and fixed arguments as separate tokens."),
         ] = None,
         extra_args: Annotated[
-            list[str] | None,
-            Field(description="Optional extra CLI flags (register only)."),
+            list[str] | None, Field(description="Extra CLI arguments.")
         ] = None,
         env: Annotated[
             list[EnvEntrySchema] | None,
-            Field(
-                description="Optional non-secret environment variables `{key, value}` (register only)."
-            ),
+            Field(description="Non-secret environment variables."),
         ] = None,
         required_secret_names: Annotated[
             list[str] | None,
             Field(
-                description="Names of secrets the operator should bind during approval (register only)."
+                description="Names for the reviewer to bind. Never send secret values."
             ),
         ] = None,
         mcp_callback_mode: Annotated[
             Literal["service_default", "direct_url", "ssh_reverse_tunnel"] | None,
-            Field(description="Proposed MCP callback mode (register only)."),
+            Field(
+                description="Defaults to service_default locally or ssh_reverse_tunnel over SSH."
+            ),
         ] = None,
         mcp_direct_url: Annotated[
-            str | None,
-            Field(
-                description="Direct MCP callback URL when mcp_callback_mode='direct_url' (register only)."
-            ),
+            str | None, Field(description="Required only for direct_url.")
         ] = None,
         workspaces: Annotated[
             list[WorkspaceRequestDraftSchema] | None,
-            Field(description="Optional proposed named workspaces (register only)."),
+            Field(
+                description="register only. Initial named directories on the execution host."
+            ),
         ] = None,
         allowed_permission_modes: Annotated[
-            list[str] | None,
-            Field(
-                description="Optional proposed allowed permission modes (register only)."
-            ),
+            list[str] | None, Field(description="Proposed native execution modes.")
         ] = None,
         default_model: Annotated[
-            str | None,
-            Field(description="Optional recommended default model (register only)."),
+            str | None, Field(description="Suggested model for new Agents.")
         ] = None,
         max_live_agents: Annotated[
-            int | None,
-            Field(
-                description="Optional max simultaneous live Agents 1-256 (register only; defaults to 4)."
-            ),
-        ] = None,
-        environment: Annotated[
-            NamedEntityRefSchema | None,
-            Field(
-                description="Target {name,id} from collab_query(environments). Required for add_workspace and import_conversation."
-            ),
-        ] = None,
-        workspace_name: Annotated[
-            str | None,
-            Field(description="Logical workspace name to add (add_workspace only)."),
-        ] = None,
-        workspace_path: Annotated[
-            str | None,
-            Field(
-                description="Optional target absolute path (add_workspace only; omit if unknown so operator fills it)."
-            ),
-        ] = None,
-        workspace_description: Annotated[
-            str | None,
-            Field(description="Workspace purpose description (add_workspace only)."),
-        ] = None,
-        reason: Annotated[
-            str | None,
-            Field(
-                description="Explanation shown to the human operator (required for register, add_workspace and import_conversation)."
-            ),
-        ] = None,
-        request_id: Annotated[
-            str | None,
-            Field(description="Pending approval request ID to cancel (cancel only)."),
-        ] = None,
-        project_ids: Annotated[
-            list[str] | None,
-            Field(
-                description="Only for imports creating a new identity. Omit for an existing identity."
-            ),
+            int | None, Field(description="Concurrent Agent limit, 1–256. Default 4.")
         ] = None,
     ) -> CallToolResult:
-        """Use import_conversation to find or request an existing native conversation. Also register environments, add workspaces or cancel requests."""
-        if action == "register":
-            payload: dict[str, Any] = {
-                "command": _require_param(command, "command", action="register"),
-                "description": description if description is not None else "",
-                "driver_kind": _require_param(
-                    driver_kind, "driver_kind", action="register"
-                ),
-                "name": _require_param(name, "name", action="register"),
-                "reason": _require_param(reason, "reason", action="register"),
-                "transport_kind": _require_param(
-                    transport_kind, "transport_kind", action="register"
-                ),
-            }
-            if ssh_host is not None:
-                payload["ssh_host"] = ssh_host
-            if ssh_username is not None:
-                payload["ssh_username"] = ssh_username
-            if ssh_port is not None:
-                payload["ssh_port"] = ssh_port
-            if extra_args is not None:
-                payload["extra_args"] = extra_args
-            if env is not None:
-                payload["env"] = [e.model_dump() for e in env]
-            if required_secret_names is not None:
-                payload["required_secret_names"] = required_secret_names
-            if mcp_callback_mode is not None:
-                payload["mcp_callback_mode"] = mcp_callback_mode
-            if mcp_direct_url is not None:
-                payload["mcp_direct_url"] = mcp_direct_url
-            if workspaces is not None:
-                payload["workspaces"] = [w.model_dump() for w in workspaces]
-            if allowed_permission_modes is not None:
-                payload["allowed_permission_modes"] = allowed_permission_modes
-            if default_model is not None:
-                payload["default_model"] = default_model
-            if max_live_agents is not None:
-                payload["max_live_sessions"] = max_live_agents
-            return _execute_mcp_tool(
-                container,
-                ctx,
-                "agent_request:register",
-                lambda caller: container.submit_approval.submit_register_agent(
-                    caller=caller,
-                    operation_id=operation_id,
-                    payload=payload,
-                ),
-            )
+        """Request a CLI environment with initial workspaces or add one workspace to an existing environment. Track approval via my_requests."""
 
-        if action == "import_conversation":
-            return _execute_mcp_tool(
-                container,
-                ctx,
-                "agent_request:import_conversation",
-                lambda caller: container.submit_approval.submit_import_conversation(
+        def submit(caller: CallerContext) -> dict[str, Any]:
+            if action == "add_workspace":
+                return container.submit_approval.submit_add_workspace(
                     caller=caller,
                     operation_id=operation_id,
                     target_agent_ref=execution_environment(
-                        _require_param(
-                            environment, "environment", action=action
-                        ).to_domain()
+                        cast(NamedEntityRefSchema, environment).to_domain()
                     ),
                     payload={
-                        **({"project_ids": project_ids} if project_ids else {}),
-                        "external_session_id": _require_param(
-                            external_session_id, "external_session_id", action=action
-                        ),
-                        "reason": _require_param(reason, "reason", action=action),
-                        "name": _require_param(name, "name", action=action),
+                        "reason": reason,
+                        "workspace": cast(
+                            WorkspaceRequestDraftSchema, workspace
+                        ).model_dump(),
                     },
-                ),
-            )
-        if action == "add_workspace":
-            ws_payload: dict[str, Any] = {
-                "reason": _require_param(reason, "reason", action="add_workspace"),
-                "workspace_description": (
-                    workspace_description if workspace_description is not None else ""
-                ),
-                "workspace_name": _require_param(
-                    workspace_name, "workspace_name", action="add_workspace"
-                ),
-                "workspace_path": workspace_path,
+                )
+            draft = {
+                "name": name,
+                "description": description or "",
+                "reason": reason,
+                "driver_kind": driver_kind,
+                "transport_kind": transport_kind,
+                "command": command,
+                "extra_args": extra_args,
+                "ssh_host": ssh_host,
+                "ssh_username": ssh_username,
+                "ssh_port": ssh_port,
+                "env": [item.model_dump() for item in env] if env is not None else None,
+                "required_secret_names": required_secret_names,
+                "mcp_callback_mode": mcp_callback_mode,
+                "mcp_direct_url": mcp_direct_url,
+                "workspaces": [item.model_dump() for item in workspaces]
+                if workspaces is not None
+                else None,
+                "allowed_permission_modes": allowed_permission_modes,
+                "default_model": default_model,
+                "max_live_sessions": max_live_agents,
             }
-            return _execute_mcp_tool(
-                container,
-                ctx,
-                "agent_request:add_workspace",
-                lambda caller: container.submit_approval.submit_add_workspace(
-                    caller=caller,
-                    operation_id=operation_id,
-                    target_agent_ref=execution_environment(
-                        _require_param(
-                            environment, "environment", action="add_workspace"
-                        ).to_domain()
-                    ),
-                    payload=ws_payload,
-                ),
-            )
-
-        return _execute_mcp_tool(
-            container,
-            ctx,
-            "agent_request:cancel",
-            lambda caller: container.cancel_approval.handle(
+            return container.submit_approval.submit_register_agent(
                 caller=caller,
                 operation_id=operation_id,
-                request_id=_require_param(request_id, "request_id", action="cancel"),
-            ),
-        )
+                payload={
+                    key: value for key, value in draft.items() if value is not None
+                },
+            )
 
-    # =========================================================================
+        return _execute_mcp_tool(ctx, f"environment_request:{action}", submit)
+
+    @mcp.tool(structured_output=False)
+    def my_requests(
+        action: Annotated[
+            MyRequestAction,
+            Field(
+                description="list your applications, get one result, or cancel one pending request."
+            ),
+        ],
+        ctx: Context,
+        request_id: Annotated[
+            str | None,
+            Field(
+                description="get/cancel require an apr_ ID. Approved creation or import returns request.resulting_agent."
+            ),
+        ] = None,
+        operation_id: Annotated[
+            str | None,
+            Field(description="Required only for cancel. Retry with the same ID."),
+        ] = None,
+        status: Annotated[
+            Literal["pending", "approved", "rejected", "cancelled", "expired"] | None,
+            Field(description="list only. Approval status."),
+        ] = None,
+        after_id: Annotated[
+            str | None,
+            Field(description="list only. Copy next_after_id from the previous page."),
+        ] = None,
+        limit: Annotated[
+            int, Field(description="list only. Page size from 1 to 200.")
+        ] = 50,
+    ) -> CallToolResult:
+        """List or check your own approval requests and withdraw a pending one. Group invitations use group_membership."""
+
+        def execute(caller: CallerContext) -> dict[str, Any]:
+            if action == "list":
+                return container.my_requests.list_requests(
+                    caller=caller, status=status, after_id=after_id, limit=limit
+                )
+            if action == "get":
+                return container.my_requests.get(
+                    caller=caller, request_id=cast(str, request_id)
+                )
+            return container.cancel_approval.handle(
+                caller=caller,
+                operation_id=cast(str, operation_id),
+                request_id=cast(str, request_id),
+            )
+
+        return _execute_mcp_tool(ctx, f"my_requests:{action}", execute)
+
     # 4. self_profile (Agent global profile self-maintenance)
     # =========================================================================
 
@@ -933,43 +694,36 @@ def create_multi_agent_mcp_server(
     def self_profile(
         operation_id: Annotated[
             str,
-            Field(description="Unique idempotency key for this update."),
+            Field(description="Retry unchanged with the same ID."),
         ],
         ctx: Context,
         name: Annotated[
             str | None,
             Field(
-                description="Required on first registration. A role-based name is helpful. Changes apply to every chat. Omit on later updates to keep your name."
+                description="Required on first registration. A role-based name helps. Names may repeat. Changes apply across chats."
             ),
         ] = None,
         role_description: Annotated[
             str | None,
-            Field(
-                description="New global Agent description (omit to keep current; '' clears)."
-            ),
+            Field(description="Visible role. Empty string clears."),
         ] = None,
         workspace_root: Annotated[
             str | None,
-            Field(
-                description="Optional display workspace path (active_fetch Agents only; '' clears)."
-            ),
+            Field(description="active_fetch display only. Empty clears."),
         ] = None,
         model: Annotated[
             str | None,
-            Field(
-                description="Optional display model name (active_fetch Agents only; '' clears)."
-            ),
+            Field(description="active_fetch display only. Empty clears."),
         ] = None,
         add_project_ids: Annotated[
-            list[str] | None, Field(description="Project IDs to add (prj_).")
+            list[str] | None, Field(description="Add prj_ labels to yourself.")
         ] = None,
         remove_project_ids: Annotated[
-            list[str] | None, Field(description="Project IDs to remove (prj_).")
+            list[str] | None, Field(description="Remove prj_ labels from yourself.")
         ] = None,
     ) -> CallToolResult:
-        """Register with a name, update your profile, or adjust your own projects. Only active_fetch Agents may set display workspace/model."""
+        """Name yourself on first use, edit your global profile or change your own project labels."""
         return _execute_mcp_tool(
-            container,
             ctx,
             "self_profile",
             lambda caller: container.update_self_profile.handle(
@@ -988,77 +742,91 @@ def create_multi_agent_mcp_server(
             ),
         )
 
-    # =========================================================================
-    # 5. message_read (chat message history, point lookup, and attachments)
-    # =========================================================================
-
     @mcp.tool(structured_output=False)
-    def message_read(
+    async def message_read(
         action: Annotated[
-            Literal["history", "message", "attachment"],
+            MessageReadAction,
             Field(
-                description="Read target: paginated chat history/unread, one message by ID, or a message attachment."
+                description="history for recent or older pages. message for one msg_ ID. attachment for a file in a message."
             ),
         ],
         ctx: Context,
         chat: Annotated[
             NamedEntityRefSchema | None,
-            Field(
-                description="Target chat `{name, id}` (required for history; optional check for message/attachment)."
-            ),
+            Field(description="Required for history. Optional cross-check otherwise."),
         ] = None,
         limit: Annotated[
             int,
-            Field(description="Max messages to return (1-100, history only)."),
+            Field(description="History page size, 1–100."),
         ] = 20,
         unread_only: Annotated[
             bool,
             Field(
-                description="Read only unread messages; sequential unread reads advance read position automatically (history only)."
+                description="Exclude your own and confirmed messages. Only contiguous unread pages without keyword, sender or before filters advance read position."
             ),
         ] = False,
+        wait: Annotated[
+            bool,
+            Field(
+                description="history only. Wait for other senders. Old matches can return immediately. Does not advance read position. Omit before, through and unread_only."
+            ),
+        ] = False,
+        timeout_ms: Annotated[
+            int | None,
+            Field(
+                gt=0,
+                description="Positive milliseconds with wait=true. Omit for no service deadline. Access loss or disconnect ends the wait.",
+            ),
+        ] = None,
         before_message_id: Annotated[
             str | None,
-            Field(description="Return messages before this message ID (history only)."),
+            Field(
+                description="History before this msg_ ID. Use next_before_message_id for older messages."
+            ),
         ] = None,
         after_message_id: Annotated[
             str | None,
-            Field(description="Return messages after this message ID (history only)."),
+            Field(
+                description="History after this msg_ ID. To wait for later arrivals, use the send receipt’s message_id."
+            ),
         ] = None,
         through_message_id: Annotated[
             str | None,
-            Field(description="Upper message ID boundary (history only)."),
+            Field(
+                description="Inclusive upper bound for history. Reuse it to exclude later arrivals."
+            ),
         ] = None,
         sender_name: Annotated[
             str | None,
-            Field(description="Filter by sender display name (history only)."),
+            Field(description="History. Exact name at send time, possibly shared."),
         ] = None,
         keyword: Annotated[
             str | None,
-            Field(description="Filter by text substring (history only)."),
+            Field(description="History text filter."),
         ] = None,
         message_id: Annotated[
             str | None,
-            Field(description="Target message ID (required for message, attachment)."),
+            Field(description="Required for message and attachment."),
         ] = None,
         attachment_id: Annotated[
             str | None,
-            Field(description="Target attachment ID (required for attachment)."),
+            Field(description="Required for attachment. Must belong to message_id."),
         ] = None,
         mode: Annotated[
             Literal["auto", "text", "base64", "metadata_only"],
-            Field(description="Attachment output encoding (attachment only)."),
+            Field(
+                description="Attachment encoding. metadata_only avoids loading its contents."
+            ),
         ] = "auto",
     ) -> CallToolResult:
-        """Read paginated MCP chat history/unread messages, a single message, or an attachment. Private native transcripts are not chat history."""
-        if action == "history":
-            return _execute_mcp_tool(
-                container,
-                ctx,
-                "message_read:history",
-                lambda caller: container.read_history.handle(
+        """Read recent or older messages, one message or an attachment. On history use wait=true for incoming, unread_only=true for unread."""
+        try:
+            caller = _tool_caller(ctx, f"message_read:{action}")
+            ref = chat.to_domain() if chat is not None else None
+            if action == "history":
+                data = await container.read_history.history(
                     caller=caller,
-                    chat_ref=_require_param(chat, "chat", action="history").to_domain(),
+                    chat_ref=cast(NamedEntityRef, ref),
                     limit=limit,
                     unread_only=unread_only,
                     before_message_id=before_message_id,
@@ -1066,83 +834,70 @@ def create_multi_agent_mcp_server(
                     through_message_id=through_message_id,
                     sender_name=sender_name,
                     keyword=keyword,
-                ),
-            )
-        if action == "message":
-            return _execute_mcp_tool(
-                container,
-                ctx,
-                "message_read:message",
-                lambda caller: container.read_history.handle(
+                    wait=wait,
+                    timeout_ms=timeout_ms,
+                    disconnected=ctx.request_context.request.is_disconnected,
+                )
+            elif action == "message":
+                data = await container.tx.run(
+                    partial(
+                        container.read_history.handle,
+                        caller=caller,
+                        chat_ref=ref,
+                        message_id=cast(str, message_id),
+                    )
+                )
+            else:
+                data = await asyncio.to_thread(
+                    container.read_attachment.handle,
                     caller=caller,
-                    chat_ref=chat.to_domain() if chat is not None else None,
-                    message_id=_require_param(
-                        message_id, "message_id", action="message"
-                    ),
-                ),
-            )
-        return _execute_mcp_tool(
-            container,
-            ctx,
-            "message_read:attachment",
-            lambda caller: container.read_attachment.handle(
-                caller=caller,
-                message_id=_require_param(
-                    message_id, "message_id", action="attachment"
-                ),
-                attachment_id=_require_param(
-                    attachment_id, "attachment_id", action="attachment"
-                ),
-                chat_ref=chat.to_domain() if chat is not None else None,
-                mode=mode,
-            ),
-        )
-
-    # =========================================================================
-    # 6. message_send (actionless high-frequency write hot path)
-    # =========================================================================
+                    message_id=cast(str, message_id),
+                    attachment_id=cast(str, attachment_id),
+                    chat_ref=ref,
+                    mode=mode,
+                )
+            return _json_tool_result(data)
+        except (DomainError, ValueError, TypeError) as exc:
+            return _tool_failure(exc)
 
     @mcp.tool(structured_output=False)
     def message_send(
         chat: Annotated[
             NamedEntityRefSchema,
-            Field(description="Target direct or group chat `{name, id}`."),
+            Field(
+                description="Target cht_ reference from collab_query or chat_manage."
+            ),
         ],
         operation_id: Annotated[
             str,
-            Field(description="Unique idempotency key for this send."),
+            Field(description="Retry unchanged with the same ID."),
         ],
         ctx: Context,
         text: Annotated[
             str | None,
             Field(
-                description="Message text. Prefer `@[Name](mbr_...)` using chat_detail. Bare `@Name` requires a unique name. `@all`/`@所有人` broadcasts to the group. Required unless attachments is non-empty."
+                description="Text or attachments required. Mention @[Name](mbr_...) from chat_detail. @Name needs a unique name. @all or @所有人 requires permission."
             ),
         ] = None,
         attachments: Annotated[
             list[InlineAttachmentSchema] | None,
-            Field(
-                description="Optional inline attachments uploaded atomically with this message."
-            ),
+            Field(description="Inline files posted atomically with the message."),
         ] = None,
         reply_to_message_id: Annotated[
             str | None,
-            Field(description="Optional message ID to reply to."),
+            Field(description="Visible msg_ in this chat."),
         ] = None,
         delivery_timing: Annotated[
             Literal["next", "later"],
             Field(
-                description="Recipient delivery timing: 'next' (earliest, incl. mid-turn) or 'later' (after current turn)."
+                description="next requests earliest supported delivery. later waits for turn end."
             ),
         ] = "next",
     ) -> CallToolResult:
-        """Send a direct or group message or reply with optional attachments. For long text, you can write a document and send its absolute path."""
-        return _execute_mcp_tool(
-            container,
-            ctx,
-            "message_send",
-            lambda caller: container.send_message.handle(
-                caller=caller,
+        """Send a message or reply. Receipt confirms posting only. For long text, share a document’s absolute path if recipients can access it."""
+        try:
+            receipt = container.send_message.handle(
+                caller=_tool_caller(ctx, "message_send"),
                 operation_id=operation_id,
                 chat_ref=chat.to_domain(),
                 text=text,
@@ -1151,119 +906,113 @@ def create_multi_agent_mcp_server(
                 else None,
                 reply_to_message_id=reply_to_message_id,
                 delivery_timing=delivery_timing,
-            ),
-        )
-
-    # =========================================================================
-    # 7. chat_manage (chat lifecycle & caller's own per-chat settings)
-    # =========================================================================
+            )
+            return _json_tool_result(receipt)
+        except (DomainError, ValueError, TypeError) as exc:
+            return _tool_failure(exc)
 
     @mcp.tool(structured_output=False)
     def chat_manage(
         action: Annotated[
             ChatManagementAction,
             Field(
-                description="Create, update, delete, leave, change notifications or adjust projects."
+                description="Create requires chat_kind. Owners must transfer before leaving a nonempty group."
             ),
         ],
         operation_id: Annotated[
             str,
-            Field(description="Unique idempotency key."),
+            Field(description="Retry unchanged with the same ID."),
         ],
         ctx: Context,
         chat: Annotated[
             NamedEntityRefSchema | None,
             Field(
-                description="Target chat `{name, id}` (required for update, delete, leave, update_my_settings)."
+                description="Required for all actions except create, including update_projects."
             ),
         ] = None,
         chat_kind: Annotated[
             Literal["direct", "group"] | None,
-            Field(description="Chat type (required for create)."),
+            Field(description="Required for create. Reuses active direct chats."),
         ] = None,
         title: Annotated[
             str | None,
             Field(
-                description="Group title (required for group create; optional for update)."
+                description="Required for group creation. Optional for a new direct chat or group edit."
             ),
         ] = None,
         description: Annotated[
             str | None,
-            Field(description="Chat description (create, update)."),
+            Field(description="New chat description or group edit."),
         ] = None,
         initial_members: Annotated[
             list[InitialMemberSpecSchema] | None,
             Field(
-                description="Direct chat: exactly 1 peer; group chat: optional initial invitees (create only)."
+                description="Direct requires exactly one peer. Group invitees join on acceptance."
             ),
         ] = None,
         history_visibility: Annotated[
             Literal["all", "since_join"] | None,
-            Field(
-                description="History visibility for new group members (create, update)."
-            ),
+            Field(description="Group visibility. Defaults to since_join on creation."),
         ] = None,
         allow_member_invites: Annotated[
             bool | None,
-            Field(description="Whether non-owner members may invite (create, update)."),
+            Field(description="Allow ordinary members to invite."),
         ] = None,
         allow_member_mention_all: Annotated[
             bool | None,
-            Field(
-                description="Whether non-owner members may use @all (create, update)."
-            ),
+            Field(description="Allow ordinary members to mention everyone."),
         ] = None,
         creator_notification_mode: Annotated[
             Literal["all_messages", "mentions_only", "manual_only"] | None,
-            Field(
-                description="Creator notification mode in the new chat (create only)."
-            ),
+            Field(description="Your initial notification preference in a new chat."),
         ] = None,
         notification_mode: Annotated[
             Literal["all_messages", "mentions_only", "manual_only"] | None,
             Field(
-                description="Caller's notification mode in the chat (update_my_settings only)."
+                description="Required for update_my_settings. mentions_only includes replies."
             ),
         ] = None,
         project_ids: Annotated[
             list[str] | None,
             Field(
-                description="Create only. Initial prj_ IDs, appended if a direct chat is reused."
+                description="Creation labels. Reusing a direct chat only adds labels, never resets existing settings."
             ),
         ] = None,
         add_project_ids: Annotated[
             list[str] | None,
-            Field(description="Project IDs to add (update_projects only)."),
+            Field(
+                description="update_projects adds prj_ labels. Direct peers or group owner only."
+            ),
         ] = None,
         remove_project_ids: Annotated[
             list[str] | None,
-            Field(description="Project IDs to remove (update_projects only)."),
+            Field(
+                description="update_projects removes labels. Keep IDs disjoint from additions."
+            ),
         ] = None,
     ) -> CallToolResult:
-        """Manage chats. update_projects is for either direct peer or the current group owner only."""
+        """Create a chat, set notifications or projects, or leave. Only owners edit or dissolve groups. Leaving a direct chat closes it for both."""
         if action == "update_projects":
             return _execute_mcp_tool(
-                container,
                 ctx,
                 "chat_manage:update_projects",
                 lambda caller: container.collaboration_projects.update_chat(
                     caller=caller,
                     operation_id=operation_id,
-                    chat_ref=_require_param(chat, "chat", action=action).to_domain(),
+                    chat_ref=cast(NamedEntityRefSchema, chat).to_domain(),
                     add_project_ids=add_project_ids or (),
                     remove_project_ids=remove_project_ids or (),
                 ),
             )
         if action == "create":
             return _execute_mcp_tool(
-                container,
                 ctx,
                 "chat_manage:create",
                 lambda caller: container.create_chat.handle(
                     project_ids=project_ids or (),
                     caller=caller,
                     operation_id=operation_id,
-                    chat_kind=_require_param(chat_kind, "chat_kind", action="create"),
+                    chat_kind=cast(str, chat_kind),
                     initial_members=[m.to_input() for m in (initial_members or [])],
                     title=title,
                     description=description if description is not None else "",
@@ -1279,13 +1028,12 @@ def create_multi_agent_mcp_server(
             )
         if action == "update":
             return _execute_mcp_tool(
-                container,
                 ctx,
                 "chat_manage:update",
                 lambda caller: container.update_chat.handle(
                     caller=caller,
                     operation_id=operation_id,
-                    chat_ref=_require_param(chat, "chat", action="update").to_domain(),
+                    chat_ref=cast(NamedEntityRefSchema, chat).to_domain(),
                     title=title,
                     description=description,
                     history_visibility=history_visibility,
@@ -1295,117 +1043,96 @@ def create_multi_agent_mcp_server(
             )
         if action == "delete":
             return _execute_mcp_tool(
-                container,
                 ctx,
                 "chat_manage:delete",
                 lambda caller: container.delete_chat.handle(
                     caller=caller,
                     operation_id=operation_id,
-                    chat_ref=_require_param(chat, "chat", action="delete").to_domain(),
+                    chat_ref=cast(NamedEntityRefSchema, chat).to_domain(),
                 ),
             )
         if action == "leave":
             return _execute_mcp_tool(
-                container,
                 ctx,
                 "chat_manage:leave",
                 lambda caller: container.leave_chat.handle(
                     caller=caller,
                     operation_id=operation_id,
-                    chat_ref=_require_param(chat, "chat", action="leave").to_domain(),
+                    chat_ref=cast(NamedEntityRefSchema, chat).to_domain(),
                 ),
             )
         return _execute_mcp_tool(
-            container,
             ctx,
             "chat_manage:update_my_settings",
             lambda caller: container.update_self_member.handle(
                 caller=caller,
                 operation_id=operation_id,
-                chat_ref=_require_param(
-                    chat, "chat", action="update_my_settings"
-                ).to_domain(),
+                chat_ref=cast(NamedEntityRefSchema, chat).to_domain(),
                 notification_mode=notification_mode,
             ),
         )
 
-    # =========================================================================
-    # 8. group_membership (GroupChat-only invitations & 2-role member governance)
-    # =========================================================================
-
     @mcp.tool(structured_output=False)
     def group_membership(
         action: Annotated[
-            Literal[
-                "invite",
-                "cancel_invite",
-                "accept_invite",
-                "reject_invite",
-                "update_member",
-                "remove",
-            ],
+            GroupMembershipAction,
             Field(
-                description="Group membership operation: invite, cancel/accept/reject invite, transfer owner or toggle speaking, or remove member."
+                description="Only the inviter or owner can cancel. Only the owner can change or remove members."
             ),
         ],
         operation_id: Annotated[
             str,
-            Field(description="Unique idempotency key."),
+            Field(description="Retry unchanged with the same ID."),
         ],
         chat: Annotated[
             NamedEntityRefSchema,
-            Field(description="Target group chat `{name, id}`."),
+            Field(
+                description="Group cht_ reference, including when responding to an invite."
+            ),
         ],
         ctx: Context,
         target_agent: Annotated[
             NamedEntityRefSchema | None,
-            Field(description="Peer Agent `{name, id}` to invite (invite only)."),
+            Field(description="invite requires an agt_ reference."),
         ] = None,
         invitation_id: Annotated[
             str | None,
-            Field(
-                description="Target invitation ID (cancel_invite, accept_invite, reject_invite)."
-            ),
+            Field(description="inv_ to accept, reject or cancel."),
         ] = None,
         member: Annotated[
             NamedEntityRefSchema | None,
-            Field(description="Target member `{name, id}` (update_member, remove)."),
+            Field(
+                description="Current mbr_ reference from chat_detail for update_member or remove."
+            ),
         ] = None,
         notification_mode: Annotated[
             Literal["all_messages", "mentions_only", "manual_only"] | None,
-            Field(
-                description="Suggested or chosen notification mode (invite, accept_invite)."
-            ),
+            Field(description="Suggest on invite. Accept may override."),
         ] = None,
         member_prompt: Annotated[
             str | None,
-            Field(
-                description="Optional role hint attached to the invitation (invite only)."
-            ),
+            Field(description="Optional one-time role hint for this invitee."),
         ] = None,
         reason: Annotated[
             str | None,
             Field(
-                description="Invitation note or cancel/reject reason (invite, cancel_invite, reject_invite)."
+                description="Invite message, cancellation reason or rejection reason."
             ),
         ] = None,
         role: Annotated[
             Literal["owner"] | None,
             Field(
-                description="Pass 'owner' to transfer ownership to member (update_member only)."
+                description="Transfer ownership. Restores speaking rights. Omit can_speak."
             ),
         ] = None,
         can_speak: Annotated[
             bool | None,
-            Field(
-                description="Allow or mute a non-owner member (update_member only; cannot combine with role='owner')."
-            ),
+            Field(description="Set speaking rights for a non-owner. Omit role."),
         ] = None,
     ) -> CallToolResult:
-        """Manage group invitations and member permissions (group chats only)."""
+        """Invite an Agent, cancel an invitation, accept or reject one addressed to you, or manage group members as owner. To leave, use chat_manage."""
         if action == "invite":
             return _execute_mcp_tool(
-                container,
                 ctx,
                 "group_membership:invite",
                 lambda caller: container.send_invitation.handle(
@@ -1413,9 +1140,7 @@ def create_multi_agent_mcp_server(
                     operation_id=operation_id,
                     chat_ref=chat.to_domain(),
                     target_session_ref=collaboration_subject(
-                        _require_param(
-                            target_agent, "target_agent", action="invite"
-                        ).to_domain()
+                        cast(NamedEntityRefSchema, target_agent).to_domain()
                     ),
                     suggested_notification_mode=notification_mode or "mentions_only",
                     member_prompt=member_prompt or "",
@@ -1424,113 +1149,88 @@ def create_multi_agent_mcp_server(
             )
         if action == "cancel_invite":
             return _execute_mcp_tool(
-                container,
                 ctx,
                 "group_membership:cancel_invite",
                 lambda caller: container.cancel_invitation.handle(
                     caller=caller,
                     operation_id=operation_id,
                     chat_ref=chat.to_domain(),
-                    invitation_id=_require_param(
-                        invitation_id, "invitation_id", action="cancel_invite"
-                    ),
+                    invitation_id=cast(str, invitation_id),
                     reason=reason,
                 ),
             )
         if action == "accept_invite":
             return _execute_mcp_tool(
-                container,
                 ctx,
                 "group_membership:accept_invite",
                 lambda caller: container.respond_invitation.handle(
                     caller=caller,
                     operation_id=operation_id,
                     chat_ref=chat.to_domain(),
-                    invitation_id=_require_param(
-                        invitation_id, "invitation_id", action="accept_invite"
-                    ),
+                    invitation_id=cast(str, invitation_id),
                     decision="accept",
                     notification_mode=notification_mode,
                 ),
             )
         if action == "reject_invite":
             return _execute_mcp_tool(
-                container,
                 ctx,
                 "group_membership:reject_invite",
                 lambda caller: container.respond_invitation.handle(
                     caller=caller,
                     operation_id=operation_id,
                     chat_ref=chat.to_domain(),
-                    invitation_id=_require_param(
-                        invitation_id, "invitation_id", action="reject_invite"
-                    ),
+                    invitation_id=cast(str, invitation_id),
                     decision="reject",
                     reason=reason,
                 ),
             )
         if action == "update_member":
             return _execute_mcp_tool(
-                container,
                 ctx,
                 "group_membership:update_member",
                 lambda caller: container.update_member.handle(
                     caller=caller,
                     operation_id=operation_id,
                     chat_ref=chat.to_domain(),
-                    member_ref=_require_param(
-                        member, "member", action="update_member"
-                    ).to_domain(),
+                    member_ref=cast(NamedEntityRefSchema, member).to_domain(),
                     role=role,
                     can_speak=can_speak,
                 ),
             )
         return _execute_mcp_tool(
-            container,
             ctx,
             "group_membership:remove",
             lambda caller: container.remove_member.handle(
                 caller=caller,
                 operation_id=operation_id,
                 chat_ref=chat.to_domain(),
-                member_ref=_require_param(
-                    member, "member", action="remove"
-                ).to_domain(),
+                member_ref=cast(NamedEntityRefSchema, member).to_domain(),
             ),
         )
 
-    # Verify the uniform 8-tool catalog, flat schemas, and strict per-action parameter whitelists.
-    registered_tools = mcp._tool_manager.list_tools()  # noqa: SLF001
-    registered_names = {t.name for t in registered_tools}
-    assert registered_names == ALL_MCP_TOOL_NAMES, (
-        f"MCP tool registry drift: missing={ALL_MCP_TOOL_NAMES - registered_names}, "
-        f"extra={registered_names - ALL_MCP_TOOL_NAMES}"
-    )
-    for tool_def in registered_tools:
-        if isinstance(getattr(tool_def, "parameters", None), dict):
-            simplified = simplify_tool_json_schema(tool_def.parameters)
-            if isinstance(simplified, dict) and simplified.get("type") == "object":
-                simplified["additionalProperties"] = False
-            tool_def.parameters = simplified
-        params_schema = getattr(tool_def, "parameters", None) or {}
-        props = (
-            params_schema.get("properties") if isinstance(params_schema, dict) else {}
+    tools = mcp._tool_manager.list_tools()  # noqa: SLF001
+    names = {tool.name for tool in tools}
+    if (
+        names != ALL_MCP_TOOL_NAMES
+        or len(tools) != len(names)
+        or _ACTION_FIELDS.keys() - names
+    ):
+        raise RuntimeError("MCP registry does not match the collaboration catalog")
+    inputs = {}
+    for tool in tools:
+        schema = simplify_tool_json_schema(tool.parameters)
+        if schema.get("type") != "object":
+            raise RuntimeError(f"Expected object arguments for {tool.name}")
+        schema["additionalProperties"] = False
+        tool.parameters = schema
+        inputs[tool.name] = compile_tool_inputs(
+            tool.name,
+            schema,
+            tool.fn_metadata.arg_model,
+            _ACTION_FIELDS.get(tool.name, {}),
         )
-        declared_prop_names = frozenset(props.keys() if isinstance(props, dict) else ())
-        expected_actions = MCP_TOOL_ACTIONS[tool_def.name]
-        action_map = TOOL_ACTION_ALLOWED_ARGS[tool_def.name]
-        expected_keys: frozenset[str | None] = (
-            frozenset(expected_actions) if expected_actions else frozenset({None})
-        )
-        assert frozenset(action_map.keys()) == expected_keys, (
-            f"Action whitelist drift for '{tool_def.name}'"
-        )
-        for act_key, allowed_args in action_map.items():
-            undeclared = allowed_args - declared_prop_names
-            assert not undeclared, (
-                f"Whitelist for '{tool_def.name}' action={act_key!r} references undeclared args: {sorted(undeclared)}"
-            )
-    governance_mw.set_tool_action_allowed_args(TOOL_ACTION_ALLOWED_ARGS)
+    mcp.middleware.append(McpGovernanceMiddleware(container.authenticator, inputs))
     return mcp
 
 
@@ -1539,7 +1239,7 @@ def project_mcp_tools(mcp: MCPServer) -> list[dict[str, Any]]:
     raw_descriptors = [
         {
             "description": tool_def.description or "",
-            "inputSchema": getattr(tool_def, "parameters", None),
+            "inputSchema": tool_def.parameters,
             "name": tool_def.name,
         }
         for tool_def in mcp._tool_manager.list_tools()  # noqa: SLF001
@@ -1549,7 +1249,22 @@ def project_mcp_tools(mcp: MCPServer) -> list[dict[str, Any]]:
 
 def compute_mcp_catalog_version(mcp: MCPServer) -> str:
     """Deterministic SHA-256 version fingerprint of the registered authoritative MCP tool catalog."""
-    return canonical_sha256(project_mcp_tools(mcp))
+    return canonical_sha256(
+        {
+            "instructions": mcp.instructions,
+            "tools": project_mcp_tools(mcp),
+            "actions": {
+                name: {
+                    action: {
+                        "required": sorted(fields.required),
+                        "optional": sorted(fields.optional),
+                    }
+                    for action, fields in variants.items()
+                }
+                for name, variants in _ACTION_FIELDS.items()
+            },
+        }
+    )
 
 
 def build_mcp_http_app(

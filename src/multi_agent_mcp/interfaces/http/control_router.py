@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 from collections.abc import AsyncIterator
 from functools import partial
 from typing import Any, Literal
 
-from anyio import from_thread
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
@@ -60,7 +60,10 @@ from multi_agent_mcp.domain.model.runtime_interaction import InteractionKind
 from multi_agent_mcp.domain.model.ticket import TicketStatus
 from multi_agent_mcp.interfaces.http.collab_router import build_collab_router
 from multi_agent_mcp.interfaces.http.event_broker import UiEventBroker, UiSignalEvent
-from multi_agent_mcp.interfaces.http.lease_stream_asgi import LeaseStreamAsgiResponse
+from multi_agent_mcp.interfaces.http.lease_stream_asgi import (
+    LeaseStreamAsgiResponse,
+    finish_lease_operation,
+)
 
 
 def _http_status_for_error(code: DomainErrorCode) -> int:
@@ -769,7 +772,6 @@ def build_control_plane_app(
             default_model=body.default_model,
             max_live_sessions=body.max_live_sessions,
         )
-        event_broker.publish_directory_updated()
         return {"ok": True, **res}
 
     @router.get("/agents")
@@ -813,7 +815,6 @@ def build_control_plane_app(
             clear_default_model=body.clear_default_model,
             max_live_sessions=body.max_live_sessions,
         )
-        event_broker.publish_directory_updated()
         return {"ok": True, **res}
 
     @router.post("/agents/{agent_id}/status")
@@ -827,7 +828,6 @@ def build_control_plane_app(
             agent_ref=NamedEntityRef(name=body.name, id=agent_id),
             status=body.status,
         )
-        event_broker.publish_directory_updated()
         return {"ok": True, **res}
 
     @router.delete("/agents/{agent_id}")
@@ -840,19 +840,11 @@ def build_control_plane_app(
             operation_id=body.operation_id,
             agent_ref=NamedEntityRef(name=body.name, id=agent_id),
         )
-        for tid in res.get("deleted_ticket_ids") or []:
-            event_broker.publish_ticket_revoked(str(tid))
-        for cid in res.get("cancelled_invitation_chat_ids") or []:
-            c_int = parse_entity_id(str(cid), entity_kind="chat")
-            event_broker.publish_invitation_updated(chat_id=c_int)
-            if _is_group_chat(c_int):
-                event_broker.publish_workspace_group_updated(c_int)
-        event_broker.publish_directory_updated()
         return {"ok": True, **res}
 
     @router.post("/agents/{agent_id}/probe")
     async def probe_agent(request: Request, agent_id: str) -> dict[str, Any]:
-        caller = _auth_control(request)
+        caller = await container.tx.run(lambda: _auth_control(request))
         return {
             "ok": True,
             **(
@@ -865,7 +857,7 @@ def build_control_plane_app(
 
     @router.post("/agents/{agent_id}/models/refresh")
     async def refresh_agent_models(request: Request, agent_id: str) -> dict[str, Any]:
-        caller = _auth_control(request)
+        caller = await container.tx.run(lambda: _auth_control(request))
         res = await container.model_catalog.refresh(
             caller=caller,
             agent_id=parse_entity_id(agent_id, entity_kind="agent"),
@@ -916,7 +908,7 @@ def build_control_plane_app(
         request_id: str,
         body: _ProbeApprovalDraftBody,
     ) -> dict[str, Any]:
-        caller = _auth_control(request)
+        caller = await container.tx.run(lambda: _auth_control(request))
         return {
             "ok": True,
             **(
@@ -934,7 +926,7 @@ def build_control_plane_app(
         request_id: str,
         body: _ApproveRequestBody,
     ) -> dict[str, Any]:
-        caller = _auth_control(request)
+        caller = await container.tx.run(lambda: _auth_control(request))
         res = await container.approve_request.handle(
             caller=caller,
             operation_id=body.operation_id,
@@ -946,7 +938,6 @@ def build_control_plane_app(
             decision_reason=body.decision_reason,
             refresh_models_after_approve=body.refresh_models_after_approve,
         )
-        event_broker.publish_directory_updated()
         return {"ok": True, **res}
 
     @router.post("/control/approvals/{request_id}/reject")
@@ -1027,7 +1018,6 @@ def build_control_plane_app(
             ticket_ttl_seconds=body.ticket_ttl_seconds,
             ttl_seconds=body.ttl_seconds,
         )
-        event_broker.publish_directory_updated()
         return {"ok": True, **res}
 
     @router.get("/enrollment-tokens")
@@ -1062,7 +1052,6 @@ def build_control_plane_app(
             lease_ttl_seconds=body.lease_ttl_seconds,
             ticket_ttl_seconds=body.ticket_ttl_seconds,
         )
-        event_broker.publish_directory_updated()
         return {"ok": True, **res}
 
     @router.post("/enrollment-tokens/{enrollment_id}/rotate")
@@ -1082,9 +1071,6 @@ def build_control_plane_app(
                 evicted, reason="enrollment_token_rotated"
             )
             container.lease_waiter_hub.wake_all()
-        for tid in res.get("revoked_ticket_ids") or []:
-            event_broker.publish_ticket_revoked(str(tid))
-        event_broker.publish_directory_updated()
         return {"ok": True, **res}
 
     @router.post("/enrollment-tokens/{enrollment_id}/revoke")
@@ -1103,9 +1089,6 @@ def build_control_plane_app(
                 evicted, reason="enrollment_token_revoked"
             )
             container.lease_waiter_hub.wake_all()
-        for tid in res.get("revoked_ticket_ids") or []:
-            event_broker.publish_ticket_revoked(str(tid))
-        event_broker.publish_directory_updated()
         return {"ok": True, **res}
 
     @router.delete("/enrollment-tokens/{enrollment_id}")
@@ -1124,16 +1107,13 @@ def build_control_plane_app(
                 evicted, reason="enrollment_token_deleted"
             )
             container.lease_waiter_hub.wake_all()
-        for tid in res.get("revoked_ticket_ids") or []:
-            event_broker.publish_ticket_revoked(str(tid))
-        event_broker.publish_directory_updated()
         return {"ok": True, **res}
 
     # --- Runtime Agent Enrollment Auth Plane (`/api/v1/agent-auth/*`, strictly `mae1.` Bearer) ---
 
     @router.get("/agent-auth/tools")
     def agent_auth_tools(request: Request) -> dict[str, Any]:
-        """Read-only uniform 8-tool MCP catalog projection for `mae1.` (0 sessions, 0 leases, 0 quota)."""
+        """Read-only uniform MCP catalog projection for `mae1.` (0 sessions, 0 leases, 0 quota)."""
         caller = _auth_enrollment(request)
         return {
             "catalog_version": catalog_version,
@@ -1154,7 +1134,7 @@ def build_control_plane_app(
                 code=DomainErrorCode.SERVICE_SHUTTING_DOWN,
             )
 
-        caller = _auth_enrollment(request)
+        caller = await container.tx.run(lambda: _auth_enrollment(request))
         loop = asyncio.get_running_loop()
         container.lease_stream_registry.bind_event_loop(loop)
         container.lease_waiter_hub.bind_event_loop(loop)
@@ -1228,30 +1208,34 @@ def build_control_plane_app(
                         identity_key_sha256=rel.get("identity_key_sha256"),
                     )
                     for tid in rel.get("revoked_ticket_ids") or []:
-                        event_broker.publish_ticket_revoked(str(tid))
+                        container.ticket_revoked(str(tid))
                     event_broker.publish_directory_updated()
-            except Exception:
-                pass
+            except Exception as exc:
+                logging.getLogger(__name__).error(
+                    "Orphan lease cleanup failed for session %d (%s)",
+                    sid_int,
+                    type(exc).__name__,
+                )
+
+        async def release_orphan(session_id: int, lease_id: str) -> None:
+            release = asyncio.create_task(
+                asyncio.to_thread(_release_orphan_sync, session_id, lease_id)
+            )
+            await finish_lease_operation(release)
+            release.result()
 
         async def _enroll_cancel_safe() -> dict[str, Any]:
-            fut = loop.run_in_executor(None, _sync_enroll)
+            # Do not detach a callback that can race database shutdown.
+            operation = asyncio.create_task(container.tx.run(_sync_enroll))
             try:
-                return await asyncio.shield(fut)
+                return await asyncio.shield(operation)
             except asyncio.CancelledError:
-
-                def _on_late_done(done_fut: asyncio.Future[dict[str, Any]]) -> None:
-                    if done_fut.cancelled():
-                        return
-                    try:
-                        committed = done_fut.result()
-                    except BaseException:
-                        return
-                    sid_int = committed.get("session_id_int")
-                    lid = committed.get("lease_id")
-                    if isinstance(sid_int, int) and isinstance(lid, str):
-                        loop.run_in_executor(None, _release_orphan_sync, sid_int, lid)
-
-                fut.add_done_callback(_on_late_done)
+                await finish_lease_operation(operation)
+                if not operation.cancelled() and operation.exception() is None:
+                    committed = operation.result()
+                    await release_orphan(
+                        committed["session_id_int"], committed["lease_id"]
+                    )
                 raise
 
         wait_ev, unsubscribe = container.lease_waiter_hub.subscribe(waiter_keys)
@@ -1302,7 +1286,7 @@ def build_control_plane_app(
 
         def _on_released(rel: dict[str, Any]) -> None:
             for tid in rel.get("revoked_ticket_ids") or []:
-                event_broker.publish_ticket_revoked(str(tid))
+                container.ticket_revoked(str(tid))
             event_broker.publish_directory_updated()
 
         response_obj: LeaseStreamAsgiResponse | None = None
@@ -1328,20 +1312,19 @@ def build_control_plane_app(
                 on_released=_on_released,
             )
             if container.lease_stream_registry.is_shutting_down():
-                response_obj.cleanup_sync()
                 raise ConflictError(
                     "Service is shutting down and not accepting new lease streams.",
                     code=DomainErrorCode.SERVICE_SHUTTING_DOWN,
                 )
             for tid in enroll_result.get("revoked_ticket_ids") or []:
-                event_broker.publish_ticket_revoked(str(tid))
+                container.ticket_revoked(str(tid))
             event_broker.publish_directory_updated()
             return response_obj
         except BaseException:
             if response_obj is not None:
-                response_obj.cleanup_sync()
+                await response_obj.release()
             else:
-                _release_orphan_sync(sid_int, lid)
+                await release_orphan(sid_int, lid)
             raise
 
     @router.post("/agent-auth/verify-resume")
@@ -1387,7 +1370,7 @@ def build_control_plane_app(
         )
         if not res.get("replayed"):
             for tid in res.get("revoked_ticket_ids") or []:
-                event_broker.publish_ticket_revoked(str(tid))
+                container.ticket_revoked(str(tid))
         return {"ok": True, **res}
 
     @router.post("/agent-auth/release")
@@ -1412,7 +1395,7 @@ def build_control_plane_app(
                 identity_key_sha256=str(key_sha) if isinstance(key_sha, str) else None,
             )
             for tid in res.get("revoked_ticket_ids") or []:
-                event_broker.publish_ticket_revoked(str(tid))
+                container.ticket_revoked(str(tid))
             event_broker.publish_directory_updated()
         return {"ok": True, **res}
 
@@ -1422,13 +1405,12 @@ def build_control_plane_app(
     async def import_conversation(
         request: Request, body: _ImportConversationBody
     ) -> dict[str, Any]:
-        caller = _auth_control(request)
+        caller = await container.tx.run(lambda: _auth_control(request))
         res = await container.import_conversation.handle(
             caller=caller,
             agent_ref=body.agent.to_domain(),
             **body.model_dump(exclude={"agent"}),
         )
-        event_broker.publish_directory_updated()
         return {"ok": True, **res}
 
     @router.post("/sessions")
@@ -1449,7 +1431,6 @@ def build_control_plane_app(
             model=body.model,
             runtime_config=body.runtime_config,
         )
-        event_broker.publish_directory_updated()
         return {"ok": True, **res}
 
     def _project_result(result: tuple[dict[str, Any], bool]) -> dict[str, Any]:
@@ -1518,7 +1499,7 @@ def build_control_plane_app(
         )
 
     @router.get("/sessions")
-    def list_sessions_admin(
+    async def list_sessions_admin(
         request: Request,
         agent_id: str | None = None,
         enrollment_id: str | None = None,
@@ -1530,7 +1511,7 @@ def build_control_plane_app(
         project_id: str | None = None,
         limit: int = 50,
     ) -> dict[str, Any]:
-        caller = _auth_control(request)
+        caller = await container.tx.run(lambda: _auth_control(request))
         if not 1 <= limit <= 200:
             raise ValidationError("limit must be between 1 and 200.")
         agent_int_id = (
@@ -1541,22 +1522,19 @@ def build_control_plane_app(
         after_int = (
             parse_directory_id(after_id, "session") if after_id is not None else 0
         )
-        page = from_thread.run(
-            partial(
-                container.execution_status.page,
-                caller=caller,
-                agent_id=agent_int_id,
-                enrollment_id=enrollment_id,
-                discoverable_only=discoverable_only,
-                active_only=active_only,
-                keyword=keyword,
-                after_id=after_int,
-                limit=limit + 1,
-                project_scope=_project_scope(project_scope, project_id),
-            )
+        page = await container.execution_status.page(
+            caller=caller,
+            agent_id=agent_int_id,
+            enrollment_id=enrollment_id,
+            discoverable_only=discoverable_only,
+            active_only=active_only,
+            keyword=keyword,
+            after_id=after_int,
+            limit=limit,
+            project_scope=_project_scope(project_scope, project_id),
         )
         serialized_sessions: list[dict[str, Any]] = []
-        for entry in page[:limit]:
+        for entry in page.items:
             s, ag = entry.session, entry.agent
             item = serialize_session(
                 s,
@@ -1594,7 +1572,7 @@ def build_control_plane_app(
             "ok": True,
             "sessions": serialized_sessions,
             "next_after_id": serialized_sessions[-1]["session"]["id"]
-            if len(page) > limit
+            if page.has_more
             else None,
         }
 
@@ -1625,7 +1603,6 @@ def build_control_plane_app(
             container.lease_waiter_hub.notify(
                 session_id=parse_entity_id(session_id, entity_kind="session")
             )
-        event_broker.publish_directory_updated()
         return {"ok": True, **res}
 
     @router.post("/sessions/{session_id}/verify-resume")
@@ -1649,11 +1626,11 @@ def build_control_plane_app(
     async def connect_native(
         request: Request, session_id: str, body: _NativeConnectionBody
     ) -> dict[str, bool]:
-        _auth_control(request)
+        await container.tx.run(lambda: _auth_control(request))
         orchestrator = container.delivery_orchestrator
         if not orchestrator:
             raise ConflictError("Delivery is disabled.")
-        orchestrator.connect_native(
+        await orchestrator.connect_native(
             parse_entity_id(session_id, entity_kind="session"),
             port=body.port,
             secret=body.secret.get_secret_value(),
@@ -1662,7 +1639,7 @@ def build_control_plane_app(
 
     @router.delete("/sessions/{session_id}/native-connection")
     async def disconnect_native(request: Request, session_id: str) -> dict[str, bool]:
-        _auth_control(request)
+        await container.tx.run(lambda: _auth_control(request))
         if container.delivery_orchestrator:
             container.delivery_orchestrator.disconnect_native(
                 parse_entity_id(session_id, entity_kind="session")
@@ -1692,14 +1669,11 @@ def build_control_plane_app(
             container.lease_waiter_hub.notify(
                 session_id=parse_entity_id(session_id, entity_kind="session")
             )
-        for tid in res.get("revoked_ticket_ids") or []:
-            event_broker.publish_ticket_revoked(str(tid))
-        event_broker.publish_directory_updated()
         return {"ok": True, **res}
 
     @router.post("/sessions/{session_id}/probe")
     async def probe_session(request: Request, session_id: str) -> dict[str, Any]:
-        caller = _auth_control(request)
+        caller = await container.tx.run(lambda: _auth_control(request))
         return {
             "ok": True,
             **(
@@ -1720,14 +1694,6 @@ def build_control_plane_app(
             operation_id=body.operation_id,
             session_ref=NamedEntityRef(name=body.name, id=session_id),
         )
-        for tid in res.get("deleted_ticket_ids") or []:
-            event_broker.publish_ticket_revoked(str(tid))
-        for cid in res.get("cancelled_invitation_chat_ids") or []:
-            c_int = parse_entity_id(str(cid), entity_kind="chat")
-            event_broker.publish_invitation_updated(chat_id=c_int)
-            if _is_group_chat(c_int):
-                event_broker.publish_workspace_group_updated(c_int)
-        event_broker.publish_directory_updated()
         return {"ok": True, **res}
 
     # --- Manual AccessTicket Issuance (non-enrolled pull_only / http_push only), Revocation & Listing ---
@@ -1755,7 +1721,6 @@ def build_control_plane_app(
             operation_id=body.operation_id,
             ticket_id=ticket_id,
         )
-        event_broker.publish_ticket_revoked(ticket_id)
         return {"ok": True, **res}
 
     @router.delete("/tickets/{ticket_id}")
@@ -1768,7 +1733,6 @@ def build_control_plane_app(
             operation_id=body.operation_id,
             ticket_id=ticket_id,
         )
-        event_broker.publish_directory_updated()
         return {"ok": True, **res}
 
     @router.get("/tickets")
@@ -1894,8 +1858,6 @@ def build_control_plane_app(
                 body.target_member_id, entity_kind="member"
             ),
         )
-        event_broker.publish_chat_updated(chat_int)
-        event_broker.publish_workspace_group_updated(chat_int)
         return {"ok": True, **res}
 
     @router.post("/control/groups/{chat_id}/emergency-dissolve")
@@ -1909,8 +1871,6 @@ def build_control_plane_app(
             operation_id=body.operation_id,
             chat_id=chat_int,
         )
-        event_broker.publish_directory_updated(chat_id=chat_int)
-        event_broker.publish_workspace_group_updated(chat_int)
         return {"ok": True, **res}
 
     @router.post("/control/groups/{chat_id}/wakeup-guard/reset")
@@ -1972,7 +1932,7 @@ def build_control_plane_app(
         cursor: str | None = None,
         limit: int = 50,
     ) -> dict[str, Any]:
-        actor = await asyncio.to_thread(_auth_control, request)
+        actor = await container.tx.run(lambda: _auth_control(request))
         response.headers["Cache-Control"] = "no-store"
         sess_int = (
             parse_entity_id(session_id, entity_kind="session")
@@ -1997,7 +1957,7 @@ def build_control_plane_app(
         response: Response,
         interaction_id: str,
     ) -> dict[str, Any]:
-        actor = await asyncio.to_thread(_auth_control, request)
+        actor = await container.tx.run(lambda: _auth_control(request))
         response.headers["Cache-Control"] = "no-store"
         return {
             "interaction": container.runtime_interactions.get_interaction_detail(
@@ -2017,7 +1977,7 @@ def build_control_plane_app(
         interaction_id: str,
         body: _SubmitRuntimeInteractionResponseBody,
     ) -> dict[str, Any]:
-        actor = await asyncio.to_thread(_auth_control, request)
+        actor = await container.tx.run(lambda: _auth_control(request))
         response.headers["Cache-Control"] = "no-store"
         return await container.runtime_interactions.submit_response(
             actor=actor,
@@ -2031,7 +1991,7 @@ def build_control_plane_app(
 
     @router.get("/control/events/stream")
     async def control_events_stream(request: Request) -> StreamingResponse:
-        initial_actor = _auth_control(request)
+        initial_actor = await container.tx.run(lambda: _auth_control(request))
         is_local = initial_actor.is_local_console
         operator_id = (
             initial_actor.credential.credential_id
@@ -2077,7 +2037,7 @@ def build_control_plane_app(
                         )
                     except TimeoutError:
                         try:
-                            _reauth_control()
+                            await container.tx.run(_reauth_control)
                         except DomainError:
                             yield f"event: session_invalidated\ndata: {canonical_json_str({'type': 'session_invalidated'})}\n\n"
                             break
@@ -2094,12 +2054,12 @@ def build_control_plane_app(
                         continue
 
                     try:
-                        _reauth_control()
+                        await container.tx.run(_reauth_control)
                     except DomainError:
                         yield f"event: session_invalidated\ndata: {canonical_json_str({'type': 'session_invalidated'})}\n\n"
                         break
 
-                    if _should_forward_control(ev):
+                    if await container.tx.run(partial(_should_forward_control, ev)):
                         yield f"event: {ev.event_type}\ndata: {canonical_json_str(ev.to_wire_dict())}\n\n"
             finally:
                 event_broker.unsubscribe(sub_id)
@@ -2123,7 +2083,7 @@ def build_control_plane_app(
         workspace_root: str | None = None,
         external_session_id: str | None = None,
     ) -> dict[str, Any]:
-        caller = _auth_control(request)
+        caller = await container.tx.run(lambda: _auth_control(request))
         return {
             "ok": True,
             **(
@@ -2142,7 +2102,7 @@ def build_control_plane_app(
         session_id: str,
         limit: int = 100,
     ) -> dict[str, Any]:
-        caller = _auth_control(request)
+        caller = await container.tx.run(lambda: _auth_control(request))
         return {
             "ok": True,
             **(
@@ -2208,6 +2168,8 @@ def build_control_plane_app(
                         t.last_error, secret_values=secret_vals
                     ),
                     "dispatch_phase": t.dispatch_phase.value,
+                    "dispatch_history": t.dispatch_history.value,
+                    "failure_outcome": t.failure_outcome,
                     "dispatch_started_at_ms": t.dispatch_started_at_ms,
                     "from_sequence": t.from_sequence,
                     "frozen_end_sequence": t.frozen_end_sequence,

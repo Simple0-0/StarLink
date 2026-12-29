@@ -38,6 +38,7 @@ class SessionCreationIntent(TypedDict):
     expected_workspaces_version: int | None
     workspaces: list[ReviewedWorkspace]
     project_ids: NotRequired[list[str]]
+    workspace_source: NotRequired[str]
 
 
 @dataclass(frozen=True)
@@ -79,13 +80,14 @@ class SessionWorkspaces:
 
     entries: tuple[WorkspaceEntry, ...]
     additions: tuple[WorkspaceEntry, ...]
+    source: str
 
     @classmethod
     def resolve(
         cls,
         agent: RegisteredAgent,
         *,
-        primary: WorkspaceSelection | None,
+        primary: WorkspaceSelection,
         additional: tuple[WorkspaceSelection, ...],
     ) -> SessionWorkspaces:
         ssh = agent.transport_kind is TransportKind.SSH_PROCESS
@@ -96,19 +98,17 @@ class SessionWorkspaces:
                 workspace_path_compare_key(entry.path, is_posix=ssh), entry
             )
 
-        if primary is None:
-            selected = [agent.require_default_workspace()]
-            choices = additional
-        else:
-            selected = []
-            choices = (primary, *additional)
+        selected: list[WorkspaceEntry] = []
+        source = "explicit_name" if primary.kind == "name" else "explicit_path"
+        choices = (primary, *additional)
         additions: list[WorkspaceEntry] = []
         for choice in choices:
             if choice.kind == "name":
                 existing = agent.find_workspace(choice.value)
                 if existing is None:
                     raise ValidationError(
-                        f"Unknown workspace name '{choice.value}'. Use kind=path to request a new directory."
+                        "Unknown workspace name. Choose a registered name or request a new directory by path.",
+                        details=agent.workspace_choices(),
                     )
                 selected.append(existing)
                 continue
@@ -134,7 +134,7 @@ class SessionWorkspaces:
             raise ValidationError(
                 "Adding these directories exceeds the environment workspace limit."
             )
-        return cls(tuple(selected), tuple(additions))
+        return cls(tuple(selected), tuple(additions), source)
 
     def to_review(self) -> list[ReviewedWorkspace]:
         return [

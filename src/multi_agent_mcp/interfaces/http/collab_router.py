@@ -8,10 +8,9 @@ from collections.abc import AsyncIterator
 from functools import partial
 from typing import Any, Literal
 
-from anyio import from_thread
 from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field
 
 from multi_agent_mcp.application.chat.handlers import InitialMemberInput
 from multi_agent_mcp.application.common.caller import CallerContext
@@ -21,10 +20,9 @@ from multi_agent_mcp.bootstrap.container import ApplicationContainer
 from multi_agent_mcp.domain.canonical import (
     canonical_json_str,
     format_entity_id,
-    parse_entity_id,
 )
 from multi_agent_mcp.domain.errors import DomainError, ValidationError
-from multi_agent_mcp.domain.model.chat import ChatKind, MemberStatus, NotificationMode
+from multi_agent_mcp.domain.model.chat import MemberStatus, NotificationMode
 from multi_agent_mcp.domain.model.collaboration import (
     collaboration_subject,
     execution_environment,
@@ -49,7 +47,7 @@ class _InstantiationBody(BaseModel):
     operation_id: str
     environment: _CollabNamedRef
     name: str
-    workspace: WorkspaceSelectionSchema | None = None
+    workspace: WorkspaceSelectionSchema
     model: str
     role_description: str = ""
     initial_prompt: str = ""
@@ -58,17 +56,6 @@ class _InstantiationBody(BaseModel):
     permission_mode: str | None = None
     effort: str | None = None
     sandbox: bool | None = None
-
-    @field_validator("workspace")
-    @classmethod
-    def validate_explicit_workspace(
-        cls, value: WorkspaceSelectionSchema | None
-    ) -> WorkspaceSelectionSchema:
-        if value is None:
-            raise ValueError(
-                "Omit workspace to use the default, or provide a selection object."
-            )
-        return value
 
 
 class _SubmitApprovalRequestBody(BaseModel):
@@ -250,15 +237,6 @@ def build_collab_router(
             request.headers.get("authorization")
         )
 
-    def _is_group_chat(chat_id: int) -> bool:
-        with container.tx.read() as uow:
-            return uow.chats.get_chat_kind(chat_id) is ChatKind.GROUP
-
-    def _is_control_observable_chat(chat_id: int) -> bool:
-        if container.policy.allow_control_plane_direct_chat_audit:
-            return True
-        return _is_group_chat(chat_id)
-
     # --- Peer Discovery, Managed Environments, Read-Only Models & Autonomous Requests ---
 
     @router.get("/collaboration/projects")
@@ -276,8 +254,9 @@ def build_collab_router(
         }
 
     @router.get("/collaboration/agents")
-    def list_agents(
+    async def list_agents(
         request: Request,
+        order: Literal["id", "recent"] = "id",
         keyword: str | None = None,
         project_id: str | None = None,
         after_id: str | None = None,
@@ -285,14 +264,14 @@ def build_collab_router(
     ) -> dict[str, Any]:
         return {
             "ok": True,
-            **from_thread.run(
-                partial(
-                    container.list_sessions.handle,
-                    caller=_auth(request),
+            **(
+                await container.list_sessions.handle(
+                    caller=await container.tx.run(lambda: _auth(request)),
                     keyword=keyword,
                     project_id=project_id,
                     after_id=after_id,
                     limit=limit,
+                    order=order,
                 )
             ),
         }
@@ -331,9 +310,7 @@ def build_collab_router(
             operation_id=body.operation_id,
             agent_ref=execution_environment(body.environment.to_domain()),
             name=body.name,
-            workspace=body.workspace.to_domain()
-            if body.workspace is not None
-            else None,
+            workspace=body.workspace.to_domain(),
             model=body.model,
             description=body.role_description,
             initial_prompt=body.initial_prompt,
@@ -394,16 +371,18 @@ def build_collab_router(
         after_id: str | None = None,
         limit: int = 50,
     ) -> dict[str, Any]:
-        return {
-            "ok": True,
-            **container.list_my_approvals.handle(
-                caller=_auth(request),
-                request_id=request_id,
-                status=status,
-                after_id=after_id,
-                limit=limit,
-            ),
-        }
+        caller = _auth(request)
+        if request_id is not None:
+            if set(request.query_params) != {"request_id"}:
+                raise ValidationError(
+                    "A request_id lookup does not accept listing filters."
+                )
+            data = container.my_requests.get(caller=caller, request_id=request_id)
+        else:
+            data = container.my_requests.list_requests(
+                caller=caller, status=status, after_id=after_id, limit=limit
+            )
+        return {"ok": True, **data}
 
     @router.post("/collaboration/requests/{request_id}/cancel")
     def cancel_my_approval_request(
@@ -459,6 +438,8 @@ def build_collab_router(
     @router.get("/chats")
     def list_chats(
         request: Request,
+        order: Literal["id", "recent"] = "id",
+        peer_agent_id: str | None = None,
         chat_kind: Literal["direct", "group"] | None = None,
         keyword: str | None = None,
         project_id: str | None = None,
@@ -469,6 +450,8 @@ def build_collab_router(
         return {
             "ok": True,
             **container.list_chats.handle(
+                order=order,
+                peer_agent_id=peer_agent_id,
                 caller=caller,
                 chat_kind=chat_kind,
                 keyword=keyword,
@@ -541,12 +524,6 @@ def build_collab_router(
             allow_member_invites=body.allow_member_invites,
             allow_member_mention_all=body.allow_member_mention_all,
         )
-        chat_int = parse_entity_id(chat_id, entity_kind="chat")
-        event_broker.publish_chat_updated(chat_int)
-        if _is_control_observable_chat(chat_int):
-            event_broker.publish_workspace_group_updated(chat_int)
-        if _is_group_chat(chat_int):
-            event_broker.publish_directory_updated(chat_id=chat_int)
         return {"ok": True, **res}
 
     @router.delete("/chats/{chat_id}")
@@ -559,17 +536,12 @@ def build_collab_router(
             operation_id=body.operation_id,
             chat_ref=NamedEntityRef(name=body.name, id=chat_id),
         )
-        chat_int = parse_entity_id(chat_id, entity_kind="chat")
-        if _is_control_observable_chat(chat_int):
-            event_broker.publish_workspace_group_updated(chat_int)
-        if _is_group_chat(chat_int):
-            event_broker.publish_directory_updated(chat_id=chat_int)
         return {"ok": True, **res}
 
     # --- Messages & Explicit Read Progress ---
 
     @router.get("/chats/{chat_id}/messages")
-    def read_history(
+    async def read_history(
         request: Request,
         chat_id: str,
         name: str,
@@ -580,37 +552,47 @@ def build_collab_router(
         through_message_id: str | None = None,
         sender_name: str | None = None,
         keyword: str | None = None,
+        wait: bool = False,
+        timeout_ms: int | None = None,
     ) -> dict[str, Any]:
-        caller = _auth(request)
-        return {
-            "ok": True,
-            **container.read_history.handle(
-                caller=caller,
-                chat_ref=NamedEntityRef(name=name, id=chat_id),
-                limit=limit,
-                unread_only=unread_only,
-                before_message_id=before_message_id,
-                after_message_id=after_message_id,
-                through_message_id=through_message_id,
-                sender_name=sender_name,
-                keyword=keyword,
-            ),
-        }
+        caller = await container.tx.run(lambda: _auth(request))
+        params = request.query_params
+        if any(len(params.getlist(k)) > 1 for k in params):
+            raise ValidationError("Duplicate history parameters.")
+        if "wait" in params and params["wait"] not in ("true", "false"):
+            raise ValidationError("wait must be true or false.")
+        if "timeout_ms" in params and not (
+            params["timeout_ms"].isascii() and params["timeout_ms"].isdigit()
+        ):
+            raise ValidationError("timeout_ms requires a positive decimal integer.")
+        return await container.read_history.history(
+            caller=caller,
+            chat_ref=NamedEntityRef(name=name, id=chat_id),
+            limit=limit,
+            unread_only=unread_only,
+            before_message_id=before_message_id,
+            after_message_id=after_message_id,
+            through_message_id=through_message_id,
+            sender_name=sender_name,
+            keyword=keyword,
+            wait=wait,
+            timeout_ms=timeout_ms,
+            disconnected=request.is_disconnected,
+        )
 
     @router.get("/messages/{message_id}")
     def read_single_message(request: Request, message_id: str) -> dict[str, Any]:
         caller = _auth(request)
-        return {
-            "ok": True,
-            **container.read_history.handle(caller=caller, message_id=message_id),
-        }
+        if "wait" in request.query_params or "timeout_ms" in request.query_params:
+            raise ValidationError("Only history reads can wait.")
+        return container.read_history.handle(caller=caller, message_id=message_id)
 
     @router.post("/chats/{chat_id}/messages")
     def send_message(
         request: Request, chat_id: str, body: _SendMessageBody
     ) -> dict[str, Any]:
         caller = _auth(request)
-        res = container.send_message.handle(
+        return container.send_message.handle(
             caller=caller,
             operation_id=body.operation_id,
             chat_ref=NamedEntityRef(name=body.name, id=chat_id),
@@ -621,12 +603,6 @@ def build_collab_router(
             else None,
             delivery_timing=body.delivery_timing,
         )
-        chat_int = parse_entity_id(chat_id, entity_kind="chat")
-        event_broker.publish_chat_updated(chat_int)
-        if _is_control_observable_chat(chat_int):
-            event_broker.publish_delivery_updated(chat_int)
-            event_broker.publish_workspace_group_updated(chat_int)
-        return {"ok": True, **res}
 
     # --- Attachments (read-only; uploads are inline on POST /chats/{chat_id}/messages) ---
 
@@ -638,15 +614,14 @@ def build_collab_router(
         mode: Literal["auto", "text", "base64", "metadata_only"] = "auto",
     ) -> dict[str, Any]:
         caller = _auth(request)
-        return {
-            "ok": True,
-            **container.read_attachment.handle(
-                caller=caller,
-                message_id=message_id,
-                attachment_id=attachment_id,
-                mode=mode,
-            ),
-        }
+        if "wait" in request.query_params or "timeout_ms" in request.query_params:
+            raise ValidationError("Only history reads can wait.")
+        return container.read_attachment.handle(
+            caller=caller,
+            message_id=message_id,
+            attachment_id=attachment_id,
+            mode=mode,
+        )
 
     # --- Membership ---
 
@@ -661,8 +636,6 @@ def build_collab_router(
             chat_ref=NamedEntityRef(name=body.name, id=chat_id),
             notification_mode=body.notification_mode,
         )
-        chat_int = parse_entity_id(chat_id, entity_kind="chat")
-        event_broker.publish_chat_updated(chat_int)
         return {"ok": True, **res}
 
     @router.post("/chats/{chat_id}/members/leave")
@@ -675,12 +648,6 @@ def build_collab_router(
             operation_id=body.operation_id,
             chat_ref=NamedEntityRef(name=body.name, id=chat_id),
         )
-        chat_int = parse_entity_id(chat_id, entity_kind="chat")
-        event_broker.publish_chat_updated(chat_int)
-        if _is_control_observable_chat(chat_int):
-            event_broker.publish_workspace_group_updated(chat_int)
-        if _is_group_chat(chat_int):
-            event_broker.publish_directory_updated(chat_id=chat_int)
         return {"ok": True, **res}
 
     @router.post("/chats/{chat_id}/members/{member_id}/manage")
@@ -709,12 +676,6 @@ def build_collab_router(
                 chat_ref=chat_ref,
                 member_ref=member_ref,
             )
-        chat_int = parse_entity_id(chat_id, entity_kind="chat")
-        event_broker.publish_chat_updated(chat_int)
-        if _is_control_observable_chat(chat_int):
-            event_broker.publish_workspace_group_updated(chat_int)
-            if body.action == "remove":
-                event_broker.publish_directory_updated(chat_id=chat_int)
         return {"ok": True, **res}
 
     # --- Invitations ---
@@ -759,14 +720,6 @@ def build_collab_router(
             member_prompt=body.member_prompt,
             invite_message=body.invite_message,
         )
-        chat_int = parse_entity_id(chat_id, entity_kind="chat")
-        event_broker.publish_invitation_updated(
-            chat_id=chat_int,
-            target_agent_id=res["invitation"].get("target_agent", {}).get("id"),
-        )
-        if _is_control_observable_chat(chat_int):
-            event_broker.publish_delivery_updated(chat_int)
-            event_broker.publish_workspace_group_updated(chat_int)
         return {"ok": True, **res}
 
     @router.post("/invitations/{invitation_id}/respond")
@@ -783,17 +736,6 @@ def build_collab_router(
             notification_mode=body.notification_mode,
             reason=body.reason,
         )
-        chat_int = parse_entity_id(body.chat.id, entity_kind="chat")
-        event_broker.publish_invitation_updated(
-            chat_id=chat_int,
-            target_agent_id=format_entity_id(
-                caller.session.session_id, entity_kind="agent"
-            ),
-        )
-        event_broker.publish_chat_updated(chat_int)
-        if _is_control_observable_chat(chat_int):
-            event_broker.publish_directory_updated(chat_id=chat_int)
-            event_broker.publish_workspace_group_updated(chat_int)
         return {"ok": True, **res}
 
     @router.post("/invitations/{invitation_id}/cancel")
@@ -808,13 +750,6 @@ def build_collab_router(
             invitation_id=invitation_id,
             reason=body.reason,
         )
-        chat_int = parse_entity_id(body.chat.id, entity_kind="chat")
-        event_broker.publish_invitation_updated(
-            chat_id=chat_int,
-            target_agent_id=res["invitation"].get("target_agent", {}).get("id"),
-        )
-        if _is_control_observable_chat(chat_int):
-            event_broker.publish_workspace_group_updated(chat_int)
         return {"ok": True, **res}
 
     # --- Signal-Only Collaboration SSE with Continuous SQLite Re-Auth ---
@@ -851,7 +786,7 @@ def build_collab_router(
 
     @router.get("/events/stream")
     async def events_stream(request: Request) -> StreamingResponse:
-        initial_caller = _auth(request)
+        initial_caller = await container.tx.run(lambda: _auth(request))
         ticket_id = initial_caller.ticket.ticket_id
         sub_id, queue = event_broker.subscribe()
 
@@ -867,7 +802,13 @@ def build_collab_router(
                         )
                     except TimeoutError:
                         try:
-                            container.authenticator.authenticate_by_ticket_id(ticket_id)
+                            await container.tx.run(
+                                lambda: (
+                                    container.authenticator.authenticate_by_ticket_id(
+                                        ticket_id
+                                    )
+                                )
+                            )
                         except DomainError:
                             yield f"event: session_invalidated\ndata: {canonical_json_str({'type': 'session_invalidated'})}\n\n"
                             break
@@ -878,8 +819,10 @@ def build_collab_router(
                         break
 
                     try:
-                        live_caller = container.authenticator.authenticate_by_ticket_id(
-                            ticket_id
+                        live_caller = await container.tx.run(
+                            lambda: container.authenticator.authenticate_by_ticket_id(
+                                ticket_id
+                            )
                         )
                     except DomainError:
                         yield f"event: session_invalidated\ndata: {canonical_json_str({'type': 'session_invalidated'})}\n\n"
@@ -891,7 +834,9 @@ def build_collab_router(
                             break
                         continue
 
-                    if _should_forward(ev, live_caller):
+                    if await container.tx.run(
+                        partial(_should_forward, ev, live_caller)
+                    ):
                         yield f"event: {ev.event_type}\ndata: {canonical_json_str(ev.to_wire_dict())}\n\n"
             finally:
                 event_broker.unsubscribe(sub_id)

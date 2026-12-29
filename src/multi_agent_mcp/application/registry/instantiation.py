@@ -1,4 +1,4 @@
-"""Peer discovery of managed environments (`collab_query:environments`) and workspace-aware autonomous `agent_instantiate`."""
+"""Peer discovery of managed environments (`collab_query:environments`) and workspace-aware autonomous `agent_add:create`."""
 
 from __future__ import annotations
 
@@ -46,7 +46,11 @@ from multi_agent_mcp.domain.model.agent import (
 )
 from multi_agent_mcp.domain.model.approval import ApprovalKind
 from multi_agent_mcp.domain.model.common import NamedEntityRef
-from multi_agent_mcp.domain.model.project import parse_project_ids, project_ids_field
+from multi_agent_mcp.domain.model.project import (
+    parse_project_ids,
+    project_ids_field,
+    public_project_ids,
+)
 from multi_agent_mcp.domain.model.workspace_selection import (
     SessionCreationIntent,
     SessionWorkspaces,
@@ -137,7 +141,6 @@ class ManagedAgentInstantiation:
         items: list[dict[str, Any]] = []
         for agent in collected:
             instantiable, reason, supports_models = self._instantiability_status(agent)
-            default = agent.default_workspace
             items.append(
                 {
                     "environment": NamedEntityRef.of(
@@ -146,7 +149,7 @@ class ManagedAgentInstantiation:
                     "allowed_permission_modes": sorted(agent.allowed_permission_modes),
                     "allows_native_default_permission_mode": agent.allows_native_default_permission_mode(),
                     "default_model": agent.default_model,
-                    "default_workspace": default.name if default else None,
+                    **agent.workspace_choices(),
                     "description": agent.description,
                     "driver_kind": agent.driver_kind.value,
                     "instantiable": instantiable,
@@ -155,8 +158,6 @@ class ManagedAgentInstantiation:
                     "non_instantiable_reason": reason,
                     "permission_mode_required": agent.permission_mode_required(),
                     "supports_model_listing": supports_models,
-                    "workspaces": [w.to_public_dict() for w in agent.workspaces],
-                    "workspaces_version": agent.workspaces_version,
                 }
             )
 
@@ -176,7 +177,7 @@ class ManagedAgentInstantiation:
         operation_id: str,
         agent_ref: NamedEntityRef,
         name: str,
-        workspace: WorkspaceSelection | None = None,
+        workspace: WorkspaceSelection,
         model: str,
         description: str = "",
         initial_prompt: str = "",
@@ -189,8 +190,8 @@ class ManagedAgentInstantiation:
         sandbox: bool | None = None,
         project_ids: list[str] | tuple[str, ...] = (),
     ) -> dict[str, Any]:
-        """`agent_instantiate`: creates a brand-new discoverable managed AgentSession or requests approval for the missing directories."""
-        caller.require_tool("agent_instantiate")
+        """`agent_add:create`: creates a brand-new discoverable managed AgentSession or requests approval for the missing directories."""
+        caller.require_tool("agent_add:create")
         clean_name = require_single_line_name(name, field_name="name", max_length=128)
         clean_desc = require_session_description(
             description, field_name="description", max_length=512
@@ -200,9 +201,9 @@ class ManagedAgentInstantiation:
         ):
             raise ValidationError("additional_workspaces must be a list of selections.")
         extras = tuple(additional_workspaces or ())
-        if (
-            workspace is not None and not isinstance(workspace, WorkspaceSelection)
-        ) or not all(isinstance(w, WorkspaceSelection) for w in extras):
+        if not isinstance(workspace, WorkspaceSelection) or not all(
+            isinstance(w, WorkspaceSelection) for w in extras
+        ):
             raise ValidationError("Every workspace requires a kind and value.")
         if not isinstance(model, str) or not model.strip():
             raise ValidationError(
@@ -252,7 +253,7 @@ class ManagedAgentInstantiation:
             "name": clean_name,
             "permission_mode": clean_pm,
             "sandbox": sandbox,
-            "workspace": workspace.to_dict() if workspace is not None else None,
+            "workspace": workspace.to_dict(),
         }
 
         def _exec(uow: UnitOfWork, t_now: int) -> dict[str, Any]:
@@ -276,6 +277,7 @@ class ManagedAgentInstantiation:
                     f"(expected {expected_workspaces_version}, actual {agent.workspaces_version}); "
                     "refresh collab_query(action='environments') before instantiating.",
                     code=DomainErrorCode.TARGET_AGENT_VERSION_CONFLICT,
+                    details=agent.workspace_choices(),
                 )
 
             workspaces = SessionWorkspaces.resolve(
@@ -364,6 +366,7 @@ class ManagedAgentInstantiation:
                     "environment": self._environment_digest(agent),
                     "expected_workspaces_version": expected_workspaces_version,
                     "workspaces": workspaces.to_review(),
+                    "workspace_source": workspaces.source,
                 }
                 request = insert_targeted_request(
                     uow,
@@ -376,7 +379,11 @@ class ManagedAgentInstantiation:
                     t_now=t_now,
                     ttl_ms=self._policy.approval_request_ttl_ms,
                 )
-                return {"status": "pending_approval", "request_id": request.request_id}
+                return {
+                    "status": "pending_approval",
+                    "request_id": request.request_id,
+                    "requested_project_ids": public_project_ids(projects),
+                }
 
             uow.sessions.insert(session)
             apply_projects(uow, "session", session.session_id, add=projects)
@@ -393,15 +400,18 @@ class ManagedAgentInstantiation:
                     session.name, session.session_id, entity_kind="agent"
                 ).to_dict(),
                 "workspace": primary_entry.name,
+                "workspace_source": workspaces.source,
+                "applied_project_ids": public_project_ids(projects),
             }
 
         receipt, replayed = self._commands.execute(
             caller=caller,
+            # The durable operation identity is independent of the public tool name.
             command_name="agent_instantiate",
             operation_id=operation_id,
             fingerprint_payload=fp_payload,
             action=_exec,
-            required_tool="agent_instantiate",
+            required_tool="agent_add:create",
         )
         if not replayed and receipt["status"] == "pending_approval":
             self._on_approval_updated(receipt["request_id"])

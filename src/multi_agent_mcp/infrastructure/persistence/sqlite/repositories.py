@@ -10,6 +10,7 @@ from multi_agent_mcp.domain.canonical import canonical_json_str
 from multi_agent_mcp.domain.errors import (
     ConflictError,
     DomainErrorCode,
+    NotFoundError,
     PersistenceError,
 )
 from multi_agent_mcp.domain.model.agent import (
@@ -51,6 +52,7 @@ from multi_agent_mcp.domain.model.chat import (
     NotificationMode,
     default_direct_title,
 )
+from multi_agent_mcp.domain.model.collaboration import EnvironmentAccess, SessionAccess
 from multi_agent_mcp.domain.model.common import (
     DeliveryTiming,
     NamedEntityRef,
@@ -62,6 +64,7 @@ from multi_agent_mcp.domain.model.delivery import (
     DeliveryKind,
     DeliveryStatus,
     DeliveryTask,
+    DispatchHistory,
     DispatchPhase,
     InputEvidence,
     RuntimeLeaseState,
@@ -75,6 +78,7 @@ from multi_agent_mcp.domain.model.message import (
     ChatEvent,
     ChatMessage,
     CommandLedgerEntry,
+    MessageReference,
 )
 from multi_agent_mcp.domain.model.operator import OperatorCredential, OperatorStatus
 from multi_agent_mcp.domain.model.project import ProjectScope
@@ -85,7 +89,12 @@ from multi_agent_mcp.domain.model.ticket import (
     TicketOrigin,
     TicketStatus,
 )
-from multi_agent_mcp.domain.ports.repositories import ControlChatEntry, DirectoryMember
+from multi_agent_mcp.domain.ports.repositories import (
+    AccessibleChat,
+    ControlChatEntry,
+    DirectoryMember,
+    UnreadSelection,
+)
 from multi_agent_mcp.infrastructure.persistence.sqlite.projects import project_filter
 
 
@@ -295,6 +304,15 @@ class SqliteAgentRepository:
             (agent_id,),
         )
         _require_updated(cur, entity="registered_agent")
+
+    def by_ids(self, ids: tuple[int, ...]) -> dict[int, RegisteredAgent]:
+        if not ids:
+            return {}
+        rows = self._conn.execute(
+            "SELECT * FROM registered_agent WHERE agent_id IN (SELECT value FROM json_each(?))",
+            (json.dumps(ids),),
+        )
+        return {r["agent_id"]: self._row_to_model(r) for r in rows}
 
     def get_by_id(self, agent_id: int) -> RegisteredAgent | None:
         row = self._conn.execute(
@@ -545,8 +563,22 @@ class SqliteApprovalRepository:
             clauses.append("target_agent_id = ?")
             params.append(target_agent_id)
         if after_id:
-            clauses.append("request_id > ?")
-            params.append(after_id)
+            # IDs are random. Resolve both parts of the ordering key in this
+            # snapshot, even if the previous item has since changed status.
+            anchor_sql = (
+                "SELECT created_at_ms FROM approval_request WHERE request_id = ?"
+            )
+            anchor_args: list[Any] = [after_id]
+            if requester_session_id is not None:
+                anchor_sql += " AND requester_session_id = ?"
+                anchor_args.append(requester_session_id)
+            anchor = self._conn.execute(anchor_sql, anchor_args).fetchone()
+            if anchor is None:
+                raise NotFoundError("Approval cursor not found.")
+            clauses.append(
+                "(created_at_ms < ? OR (created_at_ms = ? AND request_id > ?))"
+            )
+            params.extend((anchor[0], anchor[0], after_id))
         params.append(limit)
         rows = self._conn.execute(
             f"SELECT * FROM approval_request WHERE {' AND '.join(clauses)} "
@@ -806,9 +838,91 @@ class SqliteEnrollmentTokenRepository:
         return tuple(self._row_to_model(r) for r in rows)
 
 
+# SQL projection of HistoryVisibilityPolicy for directory ranking only.
+_VISIBLE_FLOOR = "CASE WHEN c.history_visibility='since_join' THEN m.joined_after_sequence ELSE 0 END"
+_RECENT_CONTACTS = f"""
+WITH mine AS MATERIALIZED (
+    SELECT c.chat_id, c.chat_kind, m.session_id AS viewer, {_VISIBLE_FLOOR} AS floor
+    FROM chat_member m JOIN chat c ON c.chat_id=m.chat_id
+    WHERE m.session_id=? AND m.status='active' AND c.status IN ('active','closed')
+), group_last AS (
+    SELECT v.chat_id, x.sender_member_id, MAX(x.event_sequence) AS seq
+    FROM mine v CROSS JOIN chat_message x ON x.chat_id=v.chat_id AND x.event_sequence>v.floor
+    WHERE v.chat_kind='group'
+    GROUP BY v.chat_id,x.sender_member_id
+), positions AS (
+    SELECT v.chat_id, p.session_id AS peer,
+        (SELECT max(x.event_sequence) FROM chat_message x WHERE x.chat_id=v.chat_id AND x.event_sequence>v.floor) AS seq
+    FROM mine v JOIN chat_member p ON p.chat_id=v.chat_id AND p.session_id<>v.viewer
+    WHERE v.chat_kind='direct'
+    UNION ALL
+    SELECT g.chat_id,p.session_id,g.seq
+    FROM group_last g JOIN mine v ON v.chat_id=g.chat_id
+    JOIN chat_member p ON p.member_id=g.sender_member_id AND p.chat_id=g.chat_id
+    WHERE p.status='active' AND p.session_id<>v.viewer
+), ranked AS (
+    SELECT p.peer,x.sent_at_ms AS last_ms,x.message_id AS last_id,
+        row_number() OVER (PARTITION BY p.peer ORDER BY x.sent_at_ms DESC,x.message_id DESC) AS rn
+    FROM positions p JOIN chat_message x ON x.chat_id=p.chat_id AND x.event_sequence=p.seq
+)
+SELECT peer,last_ms,last_id FROM ranked WHERE rn=1
+"""
+
+
 class SqliteAgentSessionRepository:
     def __init__(self, conn: sqlite3.Connection) -> None:
         self._conn = conn
+
+    def access_subject(
+        self, session_id: int
+    ) -> tuple[SessionAccess, EnvironmentAccess | None] | None:
+        row = self._conn.execute(
+            """
+            SELECT s.session_id,s.agent_id,s.status,s.name,s.description,s.version,
+                   s.presented_identity_sha256,s.enrollment_id,s.active_lease_id,
+                   s.active_lease_expires_at_ms,a.status AS agent_status,a.wakeup_mode
+            FROM agent_session s LEFT JOIN registered_agent a ON s.agent_id=a.agent_id
+            WHERE s.session_id=?
+        """,
+            (session_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        session = SessionAccess(
+            session_id=row["session_id"],
+            agent_id=row["agent_id"],
+            status=AgentSessionStatus(row["status"]),
+            name=row["name"],
+            description=row["description"],
+            version=row["version"],
+            presented_identity_sha256=row["presented_identity_sha256"],
+            enrollment_id=row["enrollment_id"],
+            active_lease_id=row["active_lease_id"],
+            active_lease_expires_at_ms=row["active_lease_expires_at_ms"],
+        )
+        agent = (
+            EnvironmentAccess(
+                row["agent_id"],
+                AgentStatus(row["agent_status"]),
+                AgentWakeupMode(row["wakeup_mode"]),
+            )
+            if row["agent_status"] is not None
+            else None
+        )
+        return session, agent
+
+    def pushable_session_ids(self, ids: tuple[int, ...]) -> frozenset[int]:
+        if not ids:
+            return frozenset()
+        rows = self._conn.execute(
+            """
+            SELECT s.session_id FROM agent_session s JOIN registered_agent a ON s.agent_id=a.agent_id
+            WHERE s.session_id IN (SELECT value FROM json_each(?))
+            AND s.status='active' AND a.status='active' AND a.wakeup_mode IN ('sdk_driver','http_push')
+        """,
+            (json.dumps(ids),),
+        )
+        return frozenset(row[0] for row in rows)
 
     @staticmethod
     def _row_to_model(row: sqlite3.Row) -> AgentSession:
@@ -1011,7 +1125,9 @@ class SqliteAgentSessionRepository:
         )
         _require_updated(cur, entity="agent_session")
 
-    def record_identity(self, session: AgentSession, digest: str) -> None:
+    def record_identity(
+        self, session: AgentSession | SessionAccess, digest: str
+    ) -> None:
         # Receipt is independent of profile/config edits. Only this method can advance it.
         result = self._conn.execute(
             """UPDATE agent_session SET presented_identity_sha256=?
@@ -1025,6 +1141,15 @@ class SqliteAgentSessionRepository:
         )
         if result.rowcount != 1:
             raise ConflictError("Agent identity changed during introduction.")
+
+    def by_ids(self, ids: tuple[int, ...]) -> dict[int, AgentSession]:
+        if not ids:
+            return {}
+        rows = self._conn.execute(
+            "SELECT * FROM agent_session WHERE session_id IN (SELECT value FROM json_each(?))",
+            (json.dumps(ids),),
+        )
+        return {r["session_id"]: self._row_to_model(r) for r in rows}
 
     def get_by_id(self, session_id: int) -> AgentSession | None:
         row = self._conn.execute(
@@ -1157,6 +1282,7 @@ class SqliteAgentSessionRepository:
     def list_sessions(
         self,
         *,
+        recent_for: Principal | None = None,
         project_scope: ProjectScope | None = None,
         agent_id: int | None = None,
         enrollment_id: str | None = None,
@@ -1190,10 +1316,17 @@ class SqliteAgentSessionRepository:
             like = f"%{keyword.strip()}%"
             clauses.append("(name LIKE ? OR description LIKE ?)")
             params.extend([like, like])
+        source = "agent_session"
+        order = "session_id ASC"
+        if recent_for is not None:
+            # Reduce visible messages to one position per author (one per DM)
+            # before looking up timestamps. Never rank by profile or chat edits.
+            source += f" JOIN ({_RECENT_CONTACTS}) activity ON activity.peer=agent_session.session_id"
+            params.insert(0, recent_for.session_id_int)
+            order = "activity.last_ms DESC, activity.last_id DESC,session_id DESC"
         params.append(limit)
         rows = self._conn.execute(
-            f"SELECT * FROM agent_session WHERE {' AND '.join(clauses)} "
-            "ORDER BY session_id ASC LIMIT ?",
+            f"SELECT agent_session.* FROM {source} WHERE {' AND '.join(clauses)} ORDER BY {order} LIMIT ?",
             params,
         ).fetchall()
         return tuple(self._row_to_model(r) for r in rows)
@@ -1217,6 +1350,15 @@ class SqliteSessionRuntimeLeaseRepository:
             created_at_ms=int(row["created_at_ms"]),
             updated_at_ms=int(row["updated_at_ms"]),
         )
+
+    def by_session_ids(self, ids: tuple[int, ...]) -> dict[int, SessionRuntimeLease]:
+        if not ids:
+            return {}
+        rows = self._conn.execute(
+            "SELECT * FROM session_runtime_lease WHERE session_id IN (SELECT value FROM json_each(?))",
+            (json.dumps(ids),),
+        )
+        return {r["session_id"]: self._row_to_model(r) for r in rows}
 
     def get_by_session(self, session_id: int) -> SessionRuntimeLease | None:
         row = self._conn.execute(
@@ -1590,9 +1732,7 @@ class SqliteTicketRepository:
             )
         return ids
 
-    def revoke_orphaned_managed_runtime_tickets(
-        self, *, now_ms: int
-    ) -> tuple[str, ...]:
+    def orphaned_runtime_ids(self, now_ms: int) -> tuple[str, ...]:
         rows = self._conn.execute(
             """
             SELECT t.ticket_id
@@ -1610,7 +1750,12 @@ class SqliteTicketRepository:
             """,
             (now_ms,),
         ).fetchall()
-        ids = tuple(str(r["ticket_id"]) for r in rows)
+        return tuple(str(r["ticket_id"]) for r in rows)
+
+    def revoke_orphaned_managed_runtime_tickets(
+        self, *, now_ms: int
+    ) -> tuple[str, ...]:
+        ids = self.orphaned_runtime_ids(now_ms)
         if ids:
             placeholders = ",".join("?" for _ in ids)
             self._conn.execute(
@@ -1755,6 +1900,22 @@ class SqliteTicketRepository:
 
 
 class SqliteChatRepository:
+    def by_ids(self, ids: tuple[int, ...]) -> dict[int, Chat]:
+        if not ids:
+            return {}
+        rows = self._conn.execute(
+            "SELECT * FROM chat WHERE chat_id IN (SELECT value FROM json_each(?))",
+            (json.dumps(ids),),
+        ).fetchall()
+        direct = [r for r in rows if r["title"] is None]
+        people = self._directory_members(direct) if direct else {}
+        return {
+            r["chat_id"]: self._row_to_model(
+                r, participants=tuple(people.get(r["chat_id"], ()))
+            )
+            for r in rows
+        }
+
     def __init__(self, conn: sqlite3.Connection) -> None:
         self._conn = conn
 
@@ -1975,6 +2136,26 @@ class SqliteChatRepository:
         ).fetchall()
         if not rows:
             return ()
+        participants = self._directory_members(rows)
+        entries = []
+        for row in rows:
+            people = tuple(participants[row["chat_id"]])
+            entries.append(
+                ControlChatEntry(
+                    chat=self._row_to_model(row, participants=people),
+                    participants=people,
+                    message_count=row["messages"],
+                    last_message_at_ms=row["latest_ms"],
+                    last_message_preview=row["preview"],
+                    pending_invitation_count=row["pending"],
+                    cooldown_until_ms=row["cooldown_until_ms"],
+                )
+            )
+        return tuple(entries)
+
+    def _directory_members(
+        self, rows: list[sqlite3.Row]
+    ) -> dict[int, list[DirectoryMember]]:
         participants: dict[int, list[DirectoryMember]] = {
             row["chat_id"]: [] for row in rows
         }
@@ -2007,32 +2188,20 @@ class SqliteChatRepository:
                     else None,
                 )
             )
-        entries = []
-        for row in rows:
-            people = tuple(participants[row["chat_id"]])
-            entries.append(
-                ControlChatEntry(
-                    chat=self._row_to_model(row, participants=people),
-                    participants=people,
-                    message_count=row["messages"],
-                    last_message_at_ms=row["latest_ms"],
-                    last_message_preview=row["preview"],
-                    pending_invitation_count=row["pending"],
-                    cooldown_until_ms=row["cooldown_until_ms"],
-                )
-            )
-        return tuple(entries)
+        return participants
 
-    def list_accessible_for_principal(
+    def list_accessible_chat_summaries(
         self,
         *,
         project_scope: ProjectScope | None = None,
         principal: Principal,
+        recent: bool,
+        peer_session_id: int | None,
         chat_kind: ChatKind | None = None,
         keyword: str | None = None,
         after_id: int = 0,
         limit: int = 50,
-    ) -> tuple[Chat, ...]:
+    ) -> tuple[tuple[AccessibleChat, ...], bool]:
         clauses = [
             "m.session_id = ?",
             "m.status = 'active'",
@@ -2051,15 +2220,50 @@ class SqliteChatRepository:
                 "(c.title LIKE ? OR c.description LIKE ? OR (c.title IS NULL AND EXISTS(SELECT 1 FROM chat_member cm JOIN agent_session s ON s.session_id=cm.session_id WHERE cm.chat_id=c.chat_id AND s.name LIKE ?)))"
             )
             params.extend([like, like, like])
-        params.append(limit)
+        if peer_session_id is not None:
+            clauses.append(
+                "c.chat_kind='direct' AND EXISTS (SELECT 1 FROM chat_member p WHERE p.chat_id=c.chat_id AND p.session_id=? AND p.session_id<>m.session_id)"
+            )
+            params.append(peer_session_id)
+        latest = ""
+        order = "c.chat_id ASC"
+        if recent:
+            latest = f""" LEFT JOIN chat_message last ON last.chat_id=c.chat_id AND last.event_sequence=(
+                SELECT max(x.event_sequence) FROM chat_message x WHERE x.chat_id=c.chat_id AND x.event_sequence>{_VISIBLE_FLOOR}
+            )"""
+            order = "last.sent_at_ms DESC,last.message_id DESC,c.chat_id DESC"
+        params.append(limit if recent else limit + 1)
         rows = self._conn.execute(
-            "SELECT c.* FROM chat c "
-            "JOIN chat_member m ON m.chat_id = c.chat_id "
-            f"WHERE {' AND '.join(clauses)} "
-            "ORDER BY c.chat_id ASC LIMIT ?",
+            f"SELECT c.* FROM chat c JOIN chat_member m ON m.chat_id=c.chat_id {latest} "
+            f"WHERE {' AND '.join(clauses)} ORDER BY {order} LIMIT ?",
             params,
         ).fetchall()
-        return tuple(self._row_to_model(r) for r in rows)
+        if not rows:
+            return (), False
+        has_more = len(rows) > limit
+        rows = rows[:limit]
+        people = self._directory_members(rows)
+        page = []
+        for row in rows:
+            members = tuple(people[row["chat_id"]])
+            chat = self._row_to_model(row, participants=members)
+            own = next(
+                p for p in members if p.member.session_id == principal.session_id_int
+            )
+            peer = (
+                next((p for p in members if p is not own), None)
+                if chat.chat_kind is ChatKind.DIRECT
+                else None
+            )
+            page.append(
+                AccessibleChat(
+                    chat,
+                    own,
+                    peer,
+                    sum(p.member.status is MemberStatus.ACTIVE for p in members),
+                )
+            )
+        return tuple(page), has_more
 
 
 def _chat_member_from_row(row: sqlite3.Row) -> ChatMember:
@@ -2079,6 +2283,15 @@ def _chat_member_from_row(row: sqlite3.Row) -> ChatMember:
 
 
 class SqliteMemberRepository:
+    def by_ids(self, ids: tuple[int, ...]) -> dict[int, ChatMember]:
+        if not ids:
+            return {}
+        rows = self._conn.execute(
+            "SELECT * FROM chat_member WHERE member_id IN (SELECT value FROM json_each(?))",
+            (json.dumps(ids),),
+        )
+        return {r["member_id"]: _chat_member_from_row(r) for r in rows}
+
     def __init__(self, conn: sqlite3.Connection) -> None:
         self._conn = conn
 
@@ -2227,6 +2440,24 @@ class SqliteMemberRepository:
 
 
 class SqliteDeliveryStateRepository:
+    def for_epochs(
+        self, epochs: tuple[tuple[int, int], ...]
+    ) -> dict[tuple[int, int], MemberDeliveryState]:
+        if not epochs:
+            return {}
+        rows = self._conn.execute(
+            """
+            SELECT * FROM member_delivery_state WHERE (member_id,joined_after_sequence) IN (
+                SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?)
+            )
+        """,
+            (json.dumps(epochs),),
+        )
+        return {
+            (r["member_id"], r["joined_after_sequence"]): self._row_to_model(r)
+            for r in rows
+        }
+
     def __init__(self, conn: sqlite3.Connection) -> None:
         self._conn = conn
 
@@ -2242,7 +2473,6 @@ class SqliteDeliveryStateRepository:
             binding_status=MemberDeliveryBindingStatus(str(row["binding_status"])),
             notification_mode=NotificationMode(str(row["notification_mode"])),
             delivered_through_sequence=int(row["delivered_through_sequence"]),
-            notified_scan_sequence=int(row["notified_scan_sequence"]),
             version=int(row["version"]),
             created_at_ms=int(row["created_at_ms"]),
             updated_at_ms=int(row["updated_at_ms"]),
@@ -2260,9 +2490,9 @@ class SqliteDeliveryStateRepository:
                 INSERT INTO member_delivery_state (
                     member_id, joined_after_sequence, chat_id, session_id,
                     binding_status, notification_mode,
-                    delivered_through_sequence, notified_scan_sequence,
+                    delivered_through_sequence,
                     version, created_at_ms, updated_at_ms, released_at_ms
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     state.member_id,
@@ -2272,7 +2502,6 @@ class SqliteDeliveryStateRepository:
                     state.binding_status.value,
                     state.notification_mode.value,
                     state.delivered_through_sequence,
-                    state.notified_scan_sequence,
                     state.version,
                     state.created_at_ms,
                     state.updated_at_ms,
@@ -2289,7 +2518,7 @@ class SqliteDeliveryStateRepository:
             """
             UPDATE member_delivery_state
             SET binding_status = ?, notification_mode = ?,
-                delivered_through_sequence = ?, notified_scan_sequence = ?,
+                delivered_through_sequence = ?,
                 version = ?, updated_at_ms = ?, released_at_ms = ?
             WHERE member_id = ? AND joined_after_sequence = ? AND version = ?
             """,
@@ -2297,7 +2526,6 @@ class SqliteDeliveryStateRepository:
                 state.binding_status.value,
                 state.notification_mode.value,
                 state.delivered_through_sequence,
-                state.notified_scan_sequence,
                 state.version,
                 state.updated_at_ms,
                 state.released_at_ms,
@@ -2307,6 +2535,15 @@ class SqliteDeliveryStateRepository:
             ),
         )
         _require_updated(cur, entity="member_delivery_state")
+
+    def current_for_chat(self, chat_id: int) -> dict[int, MemberDeliveryState]:
+        rows = self._conn.execute(
+            """SELECT d.* FROM member_delivery_state d JOIN chat_member m
+            ON d.member_id=m.member_id AND d.joined_after_sequence=m.joined_after_sequence
+            WHERE m.chat_id=? AND d.chat_id=m.chat_id""",
+            (chat_id,),
+        )
+        return {r["member_id"]: self._row_to_model(r) for r in rows}
 
     def get_for_epoch(
         self, *, member_id: int, joined_after_sequence: int
@@ -2835,6 +3072,20 @@ class SqliteMessageRepository:
         ).fetchone()
         return self._hydrate_rows([row])[0] if row is not None else None
 
+    def references(
+        self, *, chat_id: int, message_ids: tuple[int, ...]
+    ) -> dict[int, MessageReference]:
+        if not message_ids:
+            return {}
+        rows = self._conn.execute(
+            """
+            SELECT message_id,event_sequence,sender_member_id,sender_name FROM chat_message
+            WHERE chat_id=? AND message_id IN (SELECT value FROM json_each(?))
+        """,
+            (chat_id, json.dumps(message_ids)),
+        )
+        return {row[0]: MessageReference(*row) for row in rows}
+
     def get_by_global_id(self, message_id: int) -> ChatMessage | None:
         row = self._conn.execute(
             "SELECT * FROM chat_message WHERE message_id = ?",
@@ -2870,10 +3121,131 @@ class SqliteMessageRepository:
         ).fetchone()
         return self._hydrate_rows([row])[0] if row is not None else None
 
+    def unread_counts(self, members: tuple[ChatMember, ...]) -> dict[int, int]:
+        """Read all members' counts in one snapshot; unpack only confirmed tails above R."""
+        if not members:
+            return {}
+        rows = self._conn.execute(
+            """
+            WITH target AS MATERIALIZED (
+                SELECT member_id, chat_id, joined_after_sequence, read_through_sequence
+                FROM chat_member WHERE member_id IN (SELECT value FROM json_each(?))
+            ), confirmed AS (
+                SELECT m.member_id, count(DISTINCT msg.message_id) AS n
+                -- Keep json_each before the message PK lookup. Reordering this join
+                -- would scan the entire unread tail once per confirmed batch.
+                FROM target m CROSS JOIN delivery_task d
+                  ON d.chat_id=m.chat_id AND d.target_member_id=m.member_id
+                  AND d.joined_after_sequence=m.joined_after_sequence
+                  AND d.status='delivered' AND d.frozen_end_sequence>m.read_through_sequence
+                  AND d.delivery_kind='chat_messages'
+                CROSS JOIN json_each(d.frozen_message_ids_json) ids
+                CROSS JOIN chat_message msg ON msg.message_id=ids.value AND msg.chat_id=m.chat_id
+                  AND msg.event_sequence>m.read_through_sequence AND msg.sender_member_id<>m.member_id
+                GROUP BY m.member_id
+            )
+            SELECT t.member_id, (
+                SELECT count(*) FROM chat_message a
+                WHERE a.chat_id=t.chat_id AND a.event_sequence>t.read_through_sequence
+                  AND a.sender_member_id<>t.member_id
+            ) - COALESCE(c.n,0) AS n
+            FROM target t LEFT JOIN confirmed c ON c.member_id=t.member_id
+            """,
+            (json.dumps([m.member_id for m in members]),),
+        )
+        return {r["member_id"]: r["n"] for r in rows}
+
+    def unread_selection(self, member: ChatMember) -> UnreadSelection:
+        # Frozen IDs, never a through_sequence range. The list can have holes.
+        rows = self._conn.execute(
+            """SELECT frozen_message_ids_json FROM delivery_task
+            WHERE chat_id=? AND target_member_id=? AND joined_after_sequence=?
+              AND status='delivered' AND frozen_end_sequence>? AND delivery_kind='chat_messages'
+            ORDER BY frozen_end_sequence""",
+            (
+                member.chat_id,
+                member.member_id,
+                member.joined_after_sequence,
+                member.read_through_sequence,
+            ),
+        )
+        ids = []
+        for row in rows:
+            page = json.loads(row[0])
+            if (
+                not isinstance(page, list)
+                or not page
+                or any(type(i) is not int or i <= 0 for i in page)
+            ):
+                raise PersistenceError("Invalid confirmed message page.")
+            ids.extend(page)
+        return UnreadSelection(member, tuple(ids))
+
+    def read_prefix(
+        self,
+        member: ChatMember,
+        *,
+        after: int,
+        confirmed_page: tuple[int, ...] | None = None,
+    ) -> int:
+        """Extend consumption only across proven incoming messages, stopping at the first hole."""
+        latest = self._conn.execute(
+            """SELECT max(frozen_end_sequence) FROM delivery_task
+            WHERE chat_id=? AND target_member_id=? AND joined_after_sequence=?
+              AND status='delivered' AND frozen_end_sequence>? AND delivery_kind='chat_messages'""",
+            (member.chat_id, member.member_id, member.joined_after_sequence, after),
+        ).fetchone()[0]
+        if latest is None:
+            return after
+        if confirmed_page is not None:
+            first = self._conn.execute(
+                """SELECT message_id FROM chat_message WHERE chat_id=? AND event_sequence>?
+                AND sender_member_id<>? ORDER BY event_sequence LIMIT 1""",
+                (member.chat_id, after, member.member_id),
+            ).fetchone()
+            if first is None or first[0] not in confirmed_page:
+                return after
+        cursor = after
+        # Keyset chunks bound memory even after a very old unresolved delivery.
+        while cursor < latest:
+            rows = self._conn.execute(
+                """SELECT message_id,event_sequence FROM chat_message
+                WHERE chat_id=? AND event_sequence>? AND event_sequence<=? AND sender_member_id<>?
+                ORDER BY event_sequence LIMIT 256""",
+                (member.chat_id, cursor, latest, member.member_id),
+            ).fetchall()
+            if not rows:
+                break
+            # Pages are frozen in message order. Include the first page that crosses the chunk boundary.
+            confirmed = self._conn.execute(
+                """SELECT frozen_message_ids_json,frozen_end_sequence FROM delivery_task
+                WHERE chat_id=? AND target_member_id=? AND joined_after_sequence=?
+                AND status='delivered' AND frozen_end_sequence>? AND delivery_kind='chat_messages'
+                ORDER BY frozen_end_sequence""",
+                (
+                    member.chat_id,
+                    member.member_id,
+                    member.joined_after_sequence,
+                    cursor,
+                ),
+            )
+            ids: set[int] = set()
+            for page in confirmed:
+                ids.update(json.loads(page[0]))
+                if page[1] >= rows[-1][1]:
+                    break
+            for message_id, seq in rows:
+                if message_id not in ids:
+                    return cursor
+                cursor = seq
+        return cursor
+
     @staticmethod
     def _build_filter_where(
         *,
         chat_id: int,
+        unread: UnreadSelection | None = None,
+        incoming_for: ChatMember | None = None,
         min_sequence: int,
         max_sequence: int | None = None,
         before_sequence: int | None = None,
@@ -2883,6 +3255,24 @@ class SqliteMessageRepository:
     ) -> tuple[str, list[Any]]:
         clauses = ["chat_id = ?", "event_sequence >= ?"]
         params: list[Any] = [chat_id, min_sequence]
+        if unread is not None:
+            if unread.member.chat_id != chat_id:
+                raise ValueError("Unread selection belongs to a different chat.")
+            if incoming_for is not None:
+                raise ValueError(
+                    "Select either incoming history or unread consumption."
+                )
+            incoming_for = unread.member
+            clauses.append("event_sequence > ?")
+            params.append(unread.member.read_through_sequence)
+            if unread.confirmed_ids:
+                clauses.append("message_id NOT IN (SELECT value FROM json_each(?))")
+                params.append(json.dumps(unread.confirmed_ids))
+        if incoming_for is not None:
+            if incoming_for.chat_id != chat_id:
+                raise ValueError("Recipient belongs to a different chat.")
+            clauses.append("sender_member_id <> ?")
+            params.append(incoming_for.member_id)
         if max_sequence is not None:
             clauses.append("event_sequence <= ?")
             params.append(max_sequence)
@@ -2904,6 +3294,8 @@ class SqliteMessageRepository:
         self,
         *,
         chat_id: int,
+        unread: UnreadSelection | None = None,
+        incoming_for: ChatMember | None = None,
         min_sequence: int,
         max_sequence: int | None,
         before_sequence: int | None,
@@ -2914,6 +3306,8 @@ class SqliteMessageRepository:
     ) -> tuple[tuple[ChatMessage, ...], bool, bool]:
         where_sql, params = self._build_filter_where(
             chat_id=chat_id,
+            unread=unread,
+            incoming_for=incoming_for,
             min_sequence=min_sequence,
             max_sequence=max_sequence,
             before_sequence=before_sequence,
@@ -2933,6 +3327,8 @@ class SqliteMessageRepository:
             if msgs:
                 older_sql, older_params = self._build_filter_where(
                     chat_id=chat_id,
+                    unread=unread,
+                    incoming_for=incoming_for,
                     min_sequence=min_sequence,
                     max_sequence=max_sequence,
                     before_sequence=msgs[0].event_sequence,
@@ -2958,6 +3354,8 @@ class SqliteMessageRepository:
         if msgs:
             newer_sql, newer_params = self._build_filter_where(
                 chat_id=chat_id,
+                unread=unread,
+                incoming_for=incoming_for,
                 min_sequence=min_sequence,
                 max_sequence=max_sequence,
                 before_sequence=None,
@@ -2976,6 +3374,8 @@ class SqliteMessageRepository:
         self,
         *,
         chat_id: int,
+        unread: UnreadSelection | None = None,
+        incoming_for: ChatMember | None = None,
         min_sequence: int,
         max_sequence: int | None = None,
         before_sequence: int | None = None,
@@ -2985,6 +3385,8 @@ class SqliteMessageRepository:
     ) -> int:
         where_sql, params = self._build_filter_where(
             chat_id=chat_id,
+            unread=unread,
+            incoming_for=incoming_for,
             min_sequence=min_sequence,
             max_sequence=max_sequence,
             before_sequence=before_sequence,
@@ -2998,21 +3400,31 @@ class SqliteMessageRepository:
         ).fetchone()
         return int(row["cnt"])
 
-    def count_in_range(
+    def has_incoming(
         self,
         *,
-        chat_id: int,
-        after_sequence: int,
-        through_sequence: int,
-    ) -> int:
-        row = self._conn.execute(
-            """
-            SELECT COUNT(*) AS cnt FROM chat_message
-            WHERE chat_id = ? AND event_sequence > ? AND event_sequence <= ?
-            """,
-            (chat_id, after_sequence, through_sequence),
-        ).fetchone()
-        return int(row["cnt"])
+        member: ChatMember,
+        min_sequence: int,
+        after_sequence: int | None,
+        through_sequence: int | None = None,
+        sender_name: str | None = None,
+        keyword: str | None = None,
+    ) -> bool:
+        where, params = self._build_filter_where(
+            chat_id=member.chat_id,
+            incoming_for=member,
+            min_sequence=min_sequence,
+            after_sequence=after_sequence,
+            max_sequence=through_sequence,
+            sender_name=sender_name,
+            keyword=keyword,
+        )
+        return (
+            self._conn.execute(
+                f"SELECT 1 FROM chat_message WHERE {where} LIMIT 1", params
+            ).fetchone()
+            is not None
+        )
 
 
 class SqliteCommandLedgerRepository:
@@ -3109,6 +3521,7 @@ class SqliteDeliveryTaskRepository:
                 else None
             ),
             dispatch_phase=DispatchPhase(str(row["dispatch_phase"])),
+            dispatch_history=DispatchHistory(row["dispatch_history"]),
             dispatch_started_at_ms=(
                 int(row["dispatch_started_at_ms"])
                 if row["dispatch_started_at_ms"] is not None
@@ -3179,11 +3592,11 @@ class SqliteDeliveryTaskRepository:
                 frozen_page_index, frozen_total_pages, frozen_has_more_pages,
                 frozen_message_ids_json,
                 status, claimed_by_worker_id, claimed_by_runtime_id, input_uuid,
-                lease_expires_at_ms, dispatch_phase, dispatch_started_at_ms,
+                lease_expires_at_ms, dispatch_phase, dispatch_history, dispatch_started_at_ms,
                 attempts, max_attempts, available_at_ms,
                 delivery_guarantee, ack_json, last_error,
                 version, created_at_ms, updated_at_ms
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 task.delivery_id,
@@ -3214,6 +3627,7 @@ class SqliteDeliveryTaskRepository:
                 task.input_uuid,
                 task.lease_expires_at_ms,
                 task.dispatch_phase.value,
+                task.dispatch_history.value,
                 task.dispatch_started_at_ms,
                 task.attempts,
                 task.max_attempts,
@@ -3508,13 +3922,89 @@ class SqliteDeliveryTaskRepository:
         ).fetchone()
         return row is not None
 
-    def list_claimable_candidates(
-        self, *, now_ms: int, limit: int = 50
-    ) -> tuple[DeliveryTask, ...]:
-        """Partitioned head-of-queue selection cleanly handling nullable chat_id for approval_result."""
+    def has_pending_dispatch(self, worker_id: str) -> bool:
+        return (
+            self._conn.execute(
+                f"""SELECT 1 FROM delivery_task
+            WHERE status='claimed' AND claimed_by_worker_id=? AND dispatch_phase='dispatching'
+              AND {self._OCCUPIES_SLOT} LIMIT 1""",
+                (worker_id,),
+            ).fetchone()
+            is not None
+        )
+
+    def check_frozen_recipients(self) -> None:
+        # An already frozen request may have been transmitted. Changing its
+        # payload under the same delivery ID would destroy idempotency.
+        invalid = self._conn.execute("""
+            SELECT t.delivery_id FROM delivery_task t
+            WHERE t.delivery_kind='chat_messages'
+              AND t.status IN ('pending','claimed','retry_wait')
+              AND t.frozen_message_ids_json IS NOT NULL AND EXISTS (
+                SELECT 1 FROM json_each(t.frozen_message_ids_json) j
+                JOIN chat_message m ON m.message_id=j.value
+                WHERE m.chat_id=t.chat_id AND m.sender_member_id=t.target_member_id
+              ) LIMIT 1
+        """).fetchone()
+        if invalid:
+            raise PersistenceError(
+                f"Unsettled delivery {invalid[0]} contains a message from its recipient. "
+                "Resolve the original delivery before switching versions."
+            )
+
+    def unstarted_for_worker(self, worker_id: str) -> tuple[DeliveryTask, ...]:
         rows = self._conn.execute(
             """
-            WITH ranked AS (
+            SELECT * FROM delivery_task WHERE status='claimed' AND dispatch_phase='not_started'
+            AND claimed_by_worker_id=? AND input_uuid IS NOT NULL
+            ORDER BY created_at_ms,delivery_id""",
+            (worker_id,),
+        )
+        return tuple(self._row_to_model(r) for r in rows)
+
+    def has_expired_claims(self, now_ms: int) -> bool:
+        return (
+            self._conn.execute(
+                "SELECT 1 FROM delivery_task WHERE status='claimed' AND lease_expires_at_ms <= ? LIMIT 1",
+                (now_ms,),
+            ).fetchone()
+            is not None
+        )
+
+    def ready_heads(
+        self,
+        *,
+        now_ms: int,
+        after: tuple[int, int],
+        limit: int,
+        worker_id: str,
+        unavailable: tuple[int, ...],
+    ) -> tuple[tuple[int, DeliveryTask], ...]:
+        """Rank inside each queue before due-time filtering; rotate across recipients."""
+        if (
+            self._conn.execute(
+                """
+            SELECT 1 FROM delivery_task WHERE status IN ('pending','retry_wait')
+            AND (available_at_ms IS NULL OR available_at_ms<=?) LIMIT 1""",
+                (now_ms,),
+            ).fetchone()
+            is None
+        ):
+            return ()
+        rows = self._conn.execute(
+            """
+            WITH occupied(session_id) AS (
+                SELECT value FROM json_each(?)
+                UNION ALL
+                SELECT session_id FROM session_runtime_lease
+                WHERE lease_expires_at_ms>? AND (owner_worker_id<>? OR state='closing')
+                UNION ALL
+                SELECT work.target_session_id
+                FROM delivery_task work JOIN agent_session s ON work.target_session_id=s.session_id
+                JOIN registered_agent a ON s.agent_id=a.agent_id
+                WHERE work.status='claimed' AND work.lease_expires_at_ms>?
+                  AND a.wakeup_mode='http_push'
+            ), ranked AS (
                 SELECT
                     dt.*,
                     ROW_NUMBER() OVER (
@@ -3535,20 +4025,23 @@ class SqliteDeliveryTaskRepository:
                     ) AS rn
                 FROM delivery_task dt
                 WHERE dt.status IN ('pending', 'retry_wait')
+                  AND dt.target_session_id NOT IN (SELECT session_id FROM occupied)
+            ), ready AS (
+                SELECT ranked.*,row_number() OVER (
+                    PARTITION BY target_session_id
+                    ORDER BY CASE WHEN batch_end_sequence IS NOT NULL THEN 0 ELSE 1 END,
+                    created_at_ms,coalesce(from_sequence,0),delivery_id
+                ) AS priority_round
+                FROM ranked WHERE rn=1 AND (available_at_ms IS NULL OR available_at_ms <= ?)
             )
-            SELECT * FROM ranked
-            WHERE rn = 1
-              AND (available_at_ms IS NULL OR available_at_ms <= ?)
-            ORDER BY
-                CASE WHEN batch_end_sequence IS NOT NULL THEN 0 ELSE 1 END ASC,
-                created_at_ms ASC,
-                COALESCE(from_sequence, 0) ASC,
-                delivery_id ASC
+            SELECT * FROM ready
+            ORDER BY CASE WHEN (priority_round,target_session_id) > (?,?) THEN 0 ELSE 1 END,
+                     priority_round,target_session_id
             LIMIT ?
             """,
-            (now_ms, limit),
+            (json.dumps(unavailable), now_ms, worker_id, now_ms, now_ms, *after, limit),
         ).fetchall()
-        return tuple(self._row_to_model(r) for r in rows)
+        return tuple((r["priority_round"], self._row_to_model(r)) for r in rows)
 
     def list_expired_claimed_tasks(
         self, *, now_ms: int, limit: int = 50
@@ -3565,6 +4058,15 @@ class SqliteDeliveryTaskRepository:
             (now_ms, limit),
         ).fetchall()
         return tuple(self._row_to_model(r) for r in rows)
+
+    def latest_confirmed(self, chat_id: int) -> dict[tuple[int, int], int]:
+        rows = self._conn.execute(
+            """SELECT target_member_id, joined_after_sequence, max(frozen_end_sequence)
+            FROM delivery_task WHERE chat_id=? AND status='delivered' AND delivery_kind='chat_messages'
+            AND frozen_end_sequence IS NOT NULL GROUP BY target_member_id,joined_after_sequence""",
+            (chat_id,),
+        )
+        return {(r[0], r[1]): r[2] for r in rows}
 
     def max_frozen_end_sequence(
         self,
@@ -3590,33 +4092,34 @@ class SqliteDeliveryTaskRepository:
             return 0
         return int(row["max_seq"])
 
-    def list_frozen_tasks_after_sequence(
+    def confirmed_pages_after(
         self,
         *,
         chat_id: int,
         member_id: int,
         joined_after_sequence: int,
         after_sequence: int,
-    ) -> tuple[DeliveryTask, ...]:
-        rows = self._conn.execute(
+    ) -> tuple[tuple[int, int], ...]:
+        # Never materialize a long tail of full task, prompt or receipt objects behind a hole.
+        key = (chat_id, member_id, joined_after_sequence, after_sequence)
+        blocked = self._conn.execute(
             """
-            SELECT * FROM delivery_task
-            WHERE chat_id = ?
-              AND delivery_kind = 'chat_messages'
-              AND target_member_id = ?
-              AND joined_after_sequence = ?
-              AND frozen_end_sequence IS NOT NULL
-              AND frozen_end_sequence > ?
-              AND status IN ('claimed', 'retry_wait', 'delivered', 'dead_letter')
-            ORDER BY
-                COALESCE(batch_origin_sequence, from_sequence) ASC,
-                from_sequence ASC,
-                frozen_end_sequence ASC,
-                delivery_id ASC
-            """,
-            (chat_id, member_id, joined_after_sequence, after_sequence),
-        ).fetchall()
-        return tuple(self._row_to_model(r) for r in rows)
+            SELECT min(frozen_end_sequence) FROM delivery_task
+            WHERE chat_id=? AND target_member_id=? AND joined_after_sequence=?
+              AND frozen_end_sequence>? AND delivery_kind='chat_messages'
+              AND status IN ('claimed','pending','retry_wait','dead_letter')""",
+            key,
+        ).fetchone()[0]
+        rows = self._conn.execute(
+            """SELECT
+            CASE WHEN coalesce(frozen_page_index,1)=1 THEN max(from_sequence,coalesce(batch_origin_sequence,from_sequence))
+              ELSE from_sequence END AS start_seq, frozen_end_sequence
+            FROM delivery_task WHERE chat_id=? AND target_member_id=? AND joined_after_sequence=?
+            AND frozen_end_sequence>? AND delivery_kind='chat_messages'
+            AND status='delivered' AND frozen_end_sequence<? ORDER BY frozen_end_sequence""",
+            (*key, blocked or 9223372036854775807),
+        )
+        return tuple((r[0], r[1]) for r in rows)
 
     def update_pending_timing(
         self,
@@ -3733,7 +4236,7 @@ class SqliteDeliveryTaskRepository:
         cur = self._conn.execute(
             """
             UPDATE delivery_task
-            SET dispatch_phase = 'dispatching', introduction_json=COALESCE(introduction_json,?),
+            SET dispatch_phase = 'dispatching', dispatch_history = 'intent_recorded', introduction_json=COALESCE(introduction_json,?),
                 dispatch_started_at_ms = ?,
                 claimed_by_runtime_id = COALESCE(?, claimed_by_runtime_id),
                 version = version + 1,
@@ -3878,7 +4381,7 @@ class SqliteDeliveryTaskRepository:
             SET status = 'delivered',
                 claimed_by_worker_id = NULL,
                 lease_expires_at_ms = NULL,
-                dispatch_phase = 'confirmed',
+                dispatch_phase = 'confirmed', dispatch_history = 'intent_recorded',
                 dispatch_started_at_ms = COALESCE(dispatch_started_at_ms, ?),
                 delivery_guarantee = ?,
                 ack_json = ?,

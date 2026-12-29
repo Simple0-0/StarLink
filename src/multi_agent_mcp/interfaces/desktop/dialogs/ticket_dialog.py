@@ -62,7 +62,7 @@ class IssueTicketDialog(QDialog):
         root.setSpacing(10)
         root.addWidget(
             plain_label(
-                "仅支持为手工创建的 pull_only / http_push 会话签发静态票据；所有普通会话共享统一的 8 工具协作目录。\n"
+                "静态票据仅用于手工创建的 pull_only 或 http_push 会话。普通会话使用相同的协作工具。\n"
                 "远端控制面维护请到「服务与设置」签发独立的维护凭证 (mao1.)。",
                 object_name="Muted",
                 word_wrap=True,

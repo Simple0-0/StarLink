@@ -78,8 +78,29 @@ class EmbeddedServerController:
         self._server: uvicorn.Server | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._sock: socket.socket | None = None
+        self._container: object | None = None
         self._status: EmbeddedServerStatus | None = None
         self._startup_error: BaseException | None = None
+
+    @staticmethod
+    def _close_container_sync(container: object) -> None:
+        aclose = getattr(container, "aclose", None)
+        if not callable(aclose):
+            return
+        loop = (
+            asyncio.ProactorEventLoop()
+            if sys.platform == "win32"
+            else asyncio.new_event_loop()
+        )
+        try:
+            loop.run_until_complete(aclose())
+        except Exception:
+            pass
+        finally:
+            try:
+                loop.close()
+            except Exception:
+                pass
 
     @property
     def status(self) -> EmbeddedServerStatus | None:
@@ -213,12 +234,15 @@ class EmbeddedServerController:
             local_console_secret=local_console_secret,
         )
 
+        container = None
         try:
             container = build_application_container(settings)
             app = create_combined_asgi_app(
                 container, sse_heartbeat_seconds=sse_heartbeat_seconds
             )
         except Exception:
+            if container is not None:
+                self._close_container_sync(container)
             sock.close()
             raise
 
@@ -265,6 +289,11 @@ class EmbeddedServerController:
                         )
                 except Exception:
                     pass
+                # Guarantee idempotent container.aclose() on early startup failure or exit
+                try:
+                    loop.run_until_complete(container.aclose())
+                except Exception:
+                    pass
                 try:
                     loop.close()
                 except Exception:
@@ -285,10 +314,9 @@ class EmbeddedServerController:
         deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline:
             if self._startup_error is not None:
-                self.stop(timeout=2.0)
-                raise RuntimeError(
-                    f"内嵌 MCP 服务启动失败：{self._startup_error}"
-                ) from self._startup_error
+                err = self._startup_error
+                self.stop(timeout=5.0)
+                raise RuntimeError(f"内嵌 MCP 服务启动失败：{err}") from err
             if server.started:
                 break
             if not thread.is_alive():
@@ -297,7 +325,7 @@ class EmbeddedServerController:
 
         if not server.started:
             err = self._startup_error
-            self.stop(timeout=2.0)
+            self.stop(timeout=5.0)
             raise RuntimeError(f"内嵌 MCP 服务启动超时：{err or 'unknown error'}")
 
         mcp_only_srv = getattr(app.state, "mcp_only_server", None)

@@ -1,4 +1,4 @@
-"""Autonomous agent_request submission, cancellation, human one-click approval/rejection, draft probe, and TTL expiration."""
+"""Autonomous approval submission, cancellation, human one-click approval/rejection, draft probe, and TTL expiration."""
 
 from __future__ import annotations
 
@@ -85,7 +85,11 @@ from multi_agent_mcp.domain.model.delivery import (
     DeliveryTask,
     DispatchPhase,
 )
-from multi_agent_mcp.domain.model.project import parse_project_ids, project_ids_field
+from multi_agent_mcp.domain.model.project import (
+    parse_project_ids,
+    project_ids_field,
+    public_project_ids,
+)
 from multi_agent_mcp.domain.model.workspace_selection import SessionWorkspaces
 from multi_agent_mcp.domain.ports.repositories import TransactionManager, UnitOfWork
 
@@ -224,6 +228,15 @@ def _build_ephemeral_agent_from_payload(
     )
 
 
+def _pending_submission(receipt: dict[str, Any]) -> dict[str, Any]:
+    """Expose the same top-level request ID for fresh and replayed submissions.
+
+    Keep the committed request snapshot and command key stable in the ledger.
+    Current approval progress is read separately via my_requests.
+    """
+    return {**receipt["request"], "status": "pending_approval"}
+
+
 class SubmitApprovalRequestHandler:
     """Receive requests for an environment, a workspace or an existing native conversation."""
 
@@ -258,7 +271,7 @@ class SubmitApprovalRequestHandler:
         operation_id: str,
         payload: Mapping[str, Any],
     ) -> dict[str, Any]:
-        caller.require_tool("agent_request:register")
+        caller.require_tool("environment_request:register")
         canon = validate_register_agent_original_payload(payload)
         t_check = now_ms()
         # Enforce instance outer-frame allowlists immediately at submission time!
@@ -339,11 +352,11 @@ class SubmitApprovalRequestHandler:
             operation_id=operation_id,
             fingerprint_payload=fp_payload,
             action=_exec,
-            required_tool="agent_request:register",
+            required_tool="environment_request:register",
         )
         if not replayed and created_id and self._on_approval_updated is not None:
             self._on_approval_updated(created_id[0])
-        return receipt
+        return _pending_submission(receipt)
 
     def submit_add_workspace(
         self,
@@ -353,7 +366,7 @@ class SubmitApprovalRequestHandler:
         target_agent_ref: NamedEntityRef,
         payload: Mapping[str, Any],
     ) -> dict[str, Any]:
-        caller.require_tool("agent_request:add_workspace")
+        caller.require_tool("environment_request:add_workspace")
         with self._tx.read() as uow:
             pre_agent = EntityQualifier.qualify_agent(
                 uow, target_agent_ref, require_active=True
@@ -431,11 +444,11 @@ class SubmitApprovalRequestHandler:
             operation_id=operation_id,
             fingerprint_payload=fp_payload,
             action=_exec,
-            required_tool="agent_request:add_workspace",
+            required_tool="environment_request:add_workspace",
         )
         if not replayed and created_id and self._on_approval_updated is not None:
             self._on_approval_updated(created_id[0])
-        return receipt
+        return _pending_submission(receipt)
 
     def submit_import_conversation(
         self,
@@ -446,7 +459,7 @@ class SubmitApprovalRequestHandler:
         payload: Mapping[str, Any],
     ) -> dict[str, Any]:
         """Resolve an exact, public managed binding or queue a private review. Never run a driver here."""
-        action = "agent_request:import_conversation"
+        action = "agent_add:import"
         caller.require_tool(action)
         if set(payload) - {"name", "external_session_id", "reason", "project_ids"}:
             raise ValidationError(
@@ -473,7 +486,7 @@ class SubmitApprovalRequestHandler:
         command = dict(
             caller=caller,
             operation_id=operation_id,
-            command_name=action,
+            command_name="agent_request:import_conversation",
             fingerprint_payload={
                 **project_ids_field(projects),
                 "environment": target_agent_ref.to_dict(),
@@ -482,9 +495,9 @@ class SubmitApprovalRequestHandler:
                 "reason": reason,
             },
         )
-        replay = self._idempotency.lookup_replay(**command)
-        if replay is not None:
-            return replay
+        prepared = self._idempotency.prepare(**command, required_tool=action)
+        if isinstance(prepared, dict):
+            return prepared
         with self._tx.read() as uow:
             env = EntityQualifier.qualify_agent(uow, target_agent_ref)
         if env.wakeup_mode is not AgentWakeupMode.SDK_DRIVER:
@@ -535,13 +548,16 @@ class SubmitApprovalRequestHandler:
                 target_agent_id=target.agent_id,
             )
             if duplicate:
-                if requested_project_ids(duplicate) != projects:
+                if duplicate.requested_project_ids != projects:
                     raise ConflictError(
                         "Pending import has different projects. Cancel it before resubmitting."
                     )
                 return {
                     "status": "pending_approval",
                     "request_id": duplicate.request_id,
+                    "requested_project_ids": public_project_ids(
+                        duplicate.requested_project_ids
+                    ),
                 }
             req = insert_targeted_request(
                 uow,
@@ -561,11 +577,13 @@ class SubmitApprovalRequestHandler:
                 ttl_ms=self._policy.approval_request_ttl_ms,
             )
             created.append(req.request_id)
-            return {"status": "pending_approval", "request_id": req.request_id}
+            return {
+                "status": "pending_approval",
+                "request_id": req.request_id,
+                "requested_project_ids": public_project_ids(req.requested_project_ids),
+            }
 
-        receipt, replayed = self._idempotency.execute(
-            **command, action=submit, required_tool=action
-        )
+        receipt, replayed = self._idempotency.commit(prepared, action=submit)
         if not replayed and created and self._on_approval_updated is not None:
             self._on_approval_updated(created[0])
         return receipt
@@ -598,7 +616,7 @@ class SubmitApprovalRequestHandler:
 
 
 class CancelApprovalRequestHandler:
-    """`agent_request(action='cancel')`: requester cancels own pending request (ZERO APPROVAL_RESULT delivery)."""
+    """`my_requests(action='cancel')`: requester cancels own pending request (ZERO APPROVAL_RESULT delivery)."""
 
     def __init__(
         self,
@@ -631,7 +649,7 @@ class CancelApprovalRequestHandler:
         operation_id: str,
         request_id: str,
     ) -> dict[str, Any]:
-        caller.require_tool("agent_request:cancel")
+        caller.require_tool("my_requests:cancel")
         clean_id = require_identity(request_id, field_name="request_id", max_length=64)
         fp_payload = {"request_id": clean_id}
 
@@ -687,39 +705,37 @@ class CancelApprovalRequestHandler:
             operation_id=operation_id,
             fingerprint_payload=fp_payload,
             action=_exec,
-            required_tool="agent_request:cancel",
+            required_tool="my_requests:cancel",
         )
         if not replayed and self._on_approval_updated is not None:
             self._on_approval_updated(clean_id)
         return receipt
 
 
-class ListMyApprovalRequestsHandler:
-    """`collab_query(action='requests')`: requester-only sanitized listing or point lookup."""
+class MyApprovalRequestsHandler:
+    """Only the requester can read a sanitized request or list their own submissions."""
 
     def __init__(self, *, tx: TransactionManager) -> None:
         self._tx = tx
 
-    def handle(
+    def get(self, *, caller: CallerContext, request_id: str) -> dict[str, Any]:
+        caller.require_tool("my_requests:get")
+        clean_id = require_identity(request_id, field_name="request_id", max_length=64)
+        with self._tx.read() as uow:
+            req = uow.approvals.get_by_id(clean_id)
+            if req is None or req.requester_session_id != caller.session.session_id:
+                raise NotFoundError(f"ApprovalRequest '{clean_id}' was not found.")
+            return {"request": req.to_requester_dict()}
+
+    def list_requests(
         self,
         *,
         caller: CallerContext,
-        request_id: str | None = None,
         status: str | None = None,
         after_id: str | None = None,
         limit: int = 50,
     ) -> dict[str, Any]:
-        caller.require_tool("collab_query:requests")
-        if request_id is not None:
-            clean_id = require_identity(
-                request_id, field_name="request_id", max_length=64
-            )
-            with self._tx.read() as uow:
-                req = uow.approvals.get_by_id(clean_id)
-                if req is None or req.requester_session_id != caller.session.session_id:
-                    raise NotFoundError(f"ApprovalRequest '{clean_id}' was not found.")
-                return {"requests": [req.to_requester_dict()]}
-
+        caller.require_tool("my_requests:list")
         if type(limit) is not int or not (1 <= limit <= 200):
             raise ValidationError("limit must be between 1 and 200.")
         status_enum = ApprovalStatus(status) if status is not None else None
@@ -729,11 +745,11 @@ class ListMyApprovalRequestsHandler:
                 requester_session_id=caller.session.session_id,
                 status=status_enum,
                 after_id=after_key,
-                limit=limit,
+                limit=limit + 1,
             )
         return {
-            "next_after_id": (rows[-1].request_id if len(rows) == limit else None),
-            "requests": [r.to_requester_dict() for r in rows],
+            "next_after_id": rows[limit - 1].request_id if len(rows) > limit else None,
+            "requests": [r.to_requester_dict() for r in rows[:limit]],
         }
 
 
@@ -778,16 +794,6 @@ class ListControlApprovalsHandler:
         }
 
 
-def requested_project_ids(req: ApprovalRequest) -> tuple[int, ...]:
-    if req.kind == ApprovalKind.IMPORT_CONVERSATION:
-        payload = req.original_payload
-    elif req.session_creation is not None:
-        payload = req.session_creation
-    else:
-        return ()
-    return parse_project_ids(payload.get("project_ids", ()))
-
-
 class GetControlApprovalDetailHandler:
     """Control Plane full detail view for review dialog (plus live target_agent & available secret ref names)."""
 
@@ -813,7 +819,7 @@ class GetControlApprovalDetailHandler:
             if req is None:
                 raise NotFoundError(f"ApprovalRequest '{clean_id}' was not found.")
             requested_projects = []
-            for pid in requested_project_ids(req):
+            for pid in req.requested_project_ids:
                 try:
                     requested_projects.append(uow.projects.require(pid).reference())
                 except NotFoundError:
@@ -879,7 +885,7 @@ def _validate_import_review(
         max_length=4096,
     )
     expected = req.original_payload["binding"]["session"]
-    if expected and requested_project_ids(req):
+    if expected and req.requested_project_ids:
         raise ConflictError("已有身份不能经导入申请修改项目，请拒绝后重新申请。")
     if final_payload.get("adopt_session_id") != (
         expected["id"] if expected else None
@@ -988,18 +994,23 @@ class ProbeApprovalDraftHandler:
     ) -> dict[str, Any]:
         _require_control_actor(caller)
         clean_id = require_identity(request_id, field_name="request_id", max_length=64)
-        with self._tx.read() as uow:
-            req = uow.approvals.get_by_id(clean_id)
-            if req is None:
-                raise NotFoundError(f"ApprovalRequest '{clean_id}' was not found.")
-            if req.kind is ApprovalKind.IMPORT_CONVERSATION:
-                target_agent = _import_environment(uow, req, now_ms())
-            else:
-                target_agent = (
-                    uow.agents.get_by_id(req.target_agent_id)
-                    if req.target_agent_id is not None
-                    else None
-                )
+
+        def load_draft():
+            with self._tx.read() as uow:
+                req = uow.approvals.get_by_id(clean_id)
+                if req is None:
+                    raise NotFoundError(f"ApprovalRequest '{clean_id}' was not found.")
+                if req.kind is ApprovalKind.IMPORT_CONVERSATION:
+                    target_agent = _import_environment(uow, req, now_ms())
+                else:
+                    target_agent = (
+                        uow.agents.get_by_id(req.target_agent_id)
+                        if req.target_agent_id is not None
+                        else None
+                    )
+            return req, target_agent
+
+        req, target_agent = await self._tx.run(load_draft)
 
         if req.kind is ApprovalKind.IMPORT_CONVERSATION:
             assert target_agent is not None
@@ -1084,6 +1095,7 @@ class ApproveRequestHandler:
         self,
         *,
         tx: TransactionManager,
+        on_committed: Callable[[], None],
         idempotency: IdempotencyExecutor,
         policy: ServerSecurityPolicy,
         register_agent: RegisterAgentHandler,
@@ -1095,6 +1107,7 @@ class ApproveRequestHandler:
         on_post_approve_model_refresh: Callable[[int], None] | None = None,
     ) -> None:
         self._tx = tx
+        self._on_committed = on_committed
         self._idempotency = idempotency
         self._policy = policy
         self._register_agent = register_agent
@@ -1162,27 +1175,32 @@ class ApproveRequestHandler:
             operation_id=operation_id,
             fingerprint_payload=fp_payload,
         )
-        replay = self._idempotency.lookup_replay(**command)
-        if replay is not None:
-            return replay
+        prepared = await self._tx.run(lambda: self._idempotency.prepare(**command))
+        if isinstance(prepared, dict):
+            return prepared
 
         # Pre-flight inline expiration in its own dedicated short tx.
         t_check = now_ms()
-        with self._tx.read() as uow:
-            pre = uow.approvals.get_by_id(clean_id)
-        if (
-            pre is not None
-            and pre.status is ApprovalStatus.PENDING
-            and pre.expires_at_ms <= t_check
-        ):
-            expired_now, enqueued_exp = _expire_pending_request_in_separate_tx(
-                self._tx, request_id=clean_id, policy=self._policy, t_now=t_check
-            )
-            if expired_now:
-                if self._on_approval_updated is not None:
-                    self._on_approval_updated(clean_id)
-                if enqueued_exp and self._on_outbox_enqueued is not None:
-                    self._on_outbox_enqueued()
+
+        def read_and_expire():
+            with self._tx.read() as uow:
+                pre = uow.approvals.get_by_id(clean_id)
+            if (
+                pre is not None
+                and pre.status is ApprovalStatus.PENDING
+                and pre.expires_at_ms <= t_check
+            ):
+                expired_now, enqueued_exp = _expire_pending_request_in_separate_tx(
+                    self._tx, request_id=clean_id, policy=self._policy, t_now=t_check
+                )
+                if expired_now:
+                    if self._on_approval_updated is not None:
+                        self._on_approval_updated(clean_id)
+                    if enqueued_exp and self._on_outbox_enqueued is not None:
+                        self._on_outbox_enqueued()
+            return pre
+
+        pre = await self._tx.run(read_and_expire)
 
         verified: VerifiedConversation | None = None
         if (
@@ -1204,8 +1222,13 @@ class ApproveRequestHandler:
                     "Confirm the submitted environment version.",
                     code=DomainErrorCode.TARGET_AGENT_VERSION_CONFLICT,
                 )
-            with self._tx.read() as uow:
-                env = _import_environment(uow, pre, t_check)
+
+            def load_environment():
+                with self._tx.read() as uow:
+                    env = _import_environment(uow, pre, t_check)
+                return env
+
+            env = await self._tx.run(load_environment)
             verified = await self._native_import.verify(
                 caller=caller,
                 env=env,
@@ -1289,7 +1312,7 @@ class ApproveRequestHandler:
                 _require_active_requester(uow, req)
                 canon_final = dict(final_payload)
                 canon_final_sha = raw_final_sha
-                requested = requested_project_ids(req)
+                requested = req.requested_project_ids
                 session, _ = self._native_import.commit(
                     uow,
                     projects=requested,
@@ -1382,7 +1405,7 @@ class ApproveRequestHandler:
                         uow,
                         "session",
                         session.session_id,
-                        add=requested_project_ids(req),
+                        add=req.requested_project_ids,
                         approval=True,
                     )
 
@@ -1415,17 +1438,25 @@ class ApproveRequestHandler:
                 "approval": approved.to_operator_dict(requester_status=req_status),
             }
 
-        receipt, replayed = self._idempotency.execute(
-            **command,
-            action=_exec,
-        )
-        if not replayed:
-            if self._on_approval_updated is not None:
-                self._on_approval_updated(clean_id)
-            if enqueued_delivery and self._on_outbox_enqueued is not None:
-                self._on_outbox_enqueued()
-            if refresh_agent_ids and self._on_post_approve_model_refresh is not None:
-                self._on_post_approve_model_refresh(refresh_agent_ids[0])
+        def commit_decision():
+            receipt, replayed = self._idempotency.commit(
+                prepared,
+                action=_exec,
+            )
+            if not replayed:
+                if self._on_approval_updated is not None:
+                    self._on_approval_updated(clean_id)
+                self._on_committed()
+                if enqueued_delivery and self._on_outbox_enqueued is not None:
+                    self._on_outbox_enqueued()
+                if (
+                    refresh_agent_ids
+                    and self._on_post_approve_model_refresh is not None
+                ):
+                    self._on_post_approve_model_refresh(refresh_agent_ids[0])
+            return receipt
+
+        receipt = await self._tx.run(commit_decision)
         return receipt
 
 

@@ -19,14 +19,20 @@ Key guarantees:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sys
 import threading
 import urllib.parse
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from functools import partial
 from pathlib import Path
 from typing import Any, BinaryIO
+from weakref import WeakValueDictionary
 
+import anyio
 import httpx
 
 from multi_agent_mcp.client.enrollment_client import (
@@ -187,6 +193,12 @@ def _default_host_namespace(
     return "client"
 
 
+# Reserve RPC connections for ordinary work and for ping even under long waits.
+_MAX_WAITING_CALLS = 64
+_MAX_ORDINARY_AND_WAITING = 96
+_MAX_BRIDGE_CALLS = 100
+
+
 class StdioToHttpMcpBridge:
     """Stateless JSON-RPC stdio-to-HTTP bridge supporting direct `mam1.` and streaming multi-handle `mae1.` enrollment."""
 
@@ -196,7 +208,6 @@ class StdioToHttpMcpBridge:
         mcp_url: str,
         bearer_token: str,
         timeout_seconds: float = 60.0,
-        http_client: httpx.Client | None = None,
         session_mode: str | None = None,
         conversation_source: str = "explicit",
         host_namespace: str | None = None,
@@ -222,13 +233,12 @@ class StdioToHttpMcpBridge:
         if not cleaned_token:
             raise ValueError("bearer_token must be non-empty")
 
-        self._owns_client = http_client is None
-        self._client = http_client or httpx.Client(
-            timeout=timeout_seconds,
-            follow_redirects=True,
-            trust_env=not _is_loopback_url(self._mcp_url),
-        )
-        self._close_event = threading.Event()
+        self._timeout = httpx.Timeout(timeout_seconds)
+        self._wait_timeout = httpx.Timeout(timeout_seconds, read=None)
+        self._ordering: WeakValueDictionary[
+            CanonicalIdentityKey | None, asyncio.Lock
+        ] = WeakValueDictionary()
+        self._hook_order = asyncio.Lock()
         self._static_bearer_token: str | None = None
         self._enrollment_client: AgentEnrollmentClient | None = None
         self._correlator: ToolUseCorrelator | None = None
@@ -302,7 +312,7 @@ class StdioToHttpMcpBridge:
                 api_base_url=self._api_base_url,
                 enrollment_token=cleaned_token,
                 state_dir=state_dir or default_bridge_state_dir(),
-                http_client=self._client,
+                timeout_seconds=timeout_seconds,
                 lease_wait_ms=self._lease_wait_ms,
                 idle_release_seconds=max(0.0, float(handle_idle_release_seconds)),
                 enable_background_renew=enable_background_renew,
@@ -310,6 +320,14 @@ class StdioToHttpMcpBridge:
             )
         else:
             self._static_bearer_token = cleaned_token
+        self._rpc = httpx.AsyncClient(
+            timeout=self._timeout,
+            limits=httpx.Limits(
+                max_connections=_MAX_BRIDGE_CALLS, max_keepalive_connections=20
+            ),
+            follow_redirects=True,
+            trust_env=not _is_loopback_url(self._mcp_url),
+        )
 
     @property
     def enrollment_client(self) -> AgentEnrollmentClient | None:
@@ -420,124 +438,166 @@ class StdioToHttpMcpBridge:
             client_identity_key=self._conversation_id,
         )
 
-    def _forward_http(
+    async def _forward_http(
         self,
         *,
         payload: dict[str, Any],
         bearer_token: str | None,
         pinned_handle: EnrolledSessionHandle | None = None,
+        waiting: bool = False,
     ) -> list[dict[str, Any]]:
-        is_request = "id" in payload and payload["id"] is not None
         req_id = payload.get("id")
-        body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-
-        resp: httpx.Response | None = None
         token = bearer_token
+        timeout = self._timeout
+        if waiting:
+            timeout = self._wait_timeout
+            budget = payload["params"]["arguments"].get("timeout_ms")
+            if (
+                type(budget) is int
+                and 0 < budget <= 2**53 - 1
+                and self._timeout.read is not None
+            ):
+                # Include the caller's wait in addition to normal transport time.
+                timeout = httpx.Timeout(
+                    self._timeout.read, read=budget / 1000 + self._timeout.read
+                )
         for attempt in range(2):
-            headers = {
-                "Content-Type": "application/json",
-                "Accept": "application/json, text/event-stream",
-            }
+            headers = {"Accept": "application/json, text/event-stream"}
             if token is not None:
                 headers["Authorization"] = f"Bearer {token}"
             try:
-                resp = self._client.post(
+                resp = await self._rpc.post(
                     self._mcp_url,
                     headers=headers,
-                    content=body_bytes,
+                    json=payload,
+                    timeout=timeout,
                 )
             except httpx.HTTPError as exc:
-                if not is_request:
+                if req_id is None:
                     return []
                 return [
                     _jsonrpc_error(
-                        req_id,
-                        -32000,
-                        f"Unable to reach Multi-Agent MCP server at {self._mcp_url}: {type(exc).__name__}",
+                        req_id, -32000, f"MCP transport error: {type(exc).__name__}"
                     )
                 ]
+            if req_id is None or resp.status_code == 202:
+                return []
+            try:
+                responses = _extract_response_payloads(resp)
+            except (ValueError, UnicodeError):
+                responses = []
+            if resp.status_code >= 400:
+                if responses and "jsonrpc" in responses[0]:
+                    return responses
+                return [
+                    _jsonrpc_error(
+                        req_id,
+                        -32001,
+                        f"Multi-Agent MCP server returned HTTP {resp.status_code}",
+                    )
+                ]
+            if not responses:
+                return [
+                    _jsonrpc_error(req_id, -32002, "Invalid or empty MCP response.")
+                ]
+            if (
+                not waiting
+                and not attempt
+                and pinned_handle is not None
+                and self._expired_before_dispatch(responses[0], req_id)
+            ):
+                token = await asyncio.to_thread(
+                    pinned_handle.renew_now, rotate_ticket=True
+                )
+                continue
+            return responses
+        raise AssertionError("Unreachable retry state")
 
-            if resp.status_code == 401 and attempt == 0 and pinned_handle is not None:
+    @staticmethod
+    def _expired_before_dispatch(
+        response: dict[str, Any], request_id: int | str
+    ) -> bool:
+        result = response.get("result")
+        if (
+            response.get("id") != request_id
+            or not isinstance(result, dict)
+            or result.get("isError") is not True
+        ):
+            return False
+        meta = result.get("_meta")
+        return (
+            isinstance(meta, dict)
+            and meta.get("starlink/pre_dispatch_error") == "ticket_expired"
+        )
+
+    @staticmethod
+    def _is_wait(payload: dict[str, Any]) -> bool:
+        params = payload.get("params")
+        if (
+            payload.get("method") != "tools/call"
+            or not isinstance(params, dict)
+            or params.get("name") != "message_read"
+        ):
+            return False
+        args = params.get("arguments")
+        return (
+            isinstance(args, dict)
+            and args.get("action") == "history"
+            and args.get("wait") is True
+        )
+
+    @asynccontextmanager
+    async def _pinned(
+        self, key: CanonicalIdentityKey | None, profile: dict[str, str | None]
+    ) -> AsyncIterator[EnrolledSessionHandle | None]:
+        if self._enrollment_client is None:
+            yield None
+            return
+        assert key is not None
+        cancelled = threading.Event()
+        pin = self._enrollment_client.use_handle(
+            key,
+            session_name=profile.get("name", self._session_name),
+            role_description=profile.get("role_description", self._role_description),
+            initial_prompt=self._initial_prompt,
+            workspace_root=profile.get("workspace_root", self._workspace_root),
+            model=profile.get("model", self._model),
+            lease_wait_ms=self._lease_wait_ms,
+            cancel_event=cancelled,
+        )
+        # Enrollment is blocking and can return a pinned handle after cancellation.
+        # Keep responsibility for that handle until it is actually released.
+        opening = asyncio.create_task(asyncio.to_thread(pin.__enter__))
+        try:
+            handle = await asyncio.shield(opening)
+        except asyncio.CancelledError:
+            cancelled.set()
+            while not opening.done():
                 try:
-                    # Strictly renew ONLY the pinned handle for THIS request (never cross-contaminates other handles).
-                    token = pinned_handle.renew_now(rotate_ticket=True)
+                    await asyncio.shield(opening)
+                except asyncio.CancelledError:
                     continue
                 except Exception:
                     break
-
-            if (
-                resp.status_code == 200
-                and attempt == 0
-                and pinned_handle is not None
-                and payload.get("method") == "tools/call"
-            ):
-                try:
-                    preview = _extract_response_payloads(resp)
-                    if preview and isinstance(preview[0].get("result"), dict):
-                        res_obj = preview[0]["result"]
-                        if res_obj.get("isError") is True:
-                            txt = (res_obj.get("content") or [{}])[0].get("text", "")
-                            if '"ticket_expired"' in txt:
-                                token = pinned_handle.renew_now(rotate_ticket=True)
-                                continue
-                except Exception:
-                    pass
-            break
-
-        assert resp is not None
-        if resp.status_code == 202 or not resp.content.strip():
-            return []
-
-        if resp.status_code >= 400:
-            try:
-                body = resp.json()
-                if isinstance(body, dict) and "jsonrpc" in body:
-                    return [body] if is_request else []
-            except Exception:
-                pass
-            if not is_request:
-                return []
-            return [
-                _jsonrpc_error(
-                    req_id,
-                    -32001,
-                    f"Multi-Agent MCP server returned HTTP {resp.status_code}",
-                )
-            ]
-
+            if not opening.cancelled() and opening.exception() is None:
+                pin.__exit__(None, None, None)
+            raise
         try:
-            responses = _extract_response_payloads(resp)
-        except Exception as exc:
-            if not is_request:
-                return []
-            return [
-                _jsonrpc_error(
-                    req_id,
-                    -32002,
-                    f"Failed to parse MCP server response: {type(exc).__name__}",
-                )
-            ]
-        return responses if is_request else []
+            yield handle
+        finally:
+            pin.__exit__(None, None, None)
 
-    def forward_message(self, payload: dict[str, Any]) -> list[dict[str, Any]]:
-        """Forward a single JSON-RPC object, separating Stage-1 `tools/list` from Stage-2 attributed `tools/call`."""
-        is_request = "id" in payload and payload["id"] is not None
+    async def forward_message(self, payload: dict[str, Any]) -> list[dict[str, Any]]:
+        """One async path for ordinary, multi-identity and waiting RPCs."""
         req_id = payload.get("id")
-        method = str(payload.get("method") or "")
-
-        if self._enrollment_client is None:
-            return self._forward_http(
-                payload=payload,
-                bearer_token=self._static_bearer_token,
-                pinned_handle=None,
-            )
-
-        # Stage 1: `tools/list` queries read-only `GET /api/v1/agent-auth/tools` (0 sessions, 0 leases, 0 quota)
-        if method == "tools/list":
-            if not is_request:
-                return []
-            try:
-                catalog = self._enrollment_client.discover_tools()
+        method = payload.get("method")
+        try:
+            if method == "tools/list" and self._enrollment_client is not None:
+                if req_id is None:
+                    return []
+                catalog = await asyncio.to_thread(
+                    self._enrollment_client.discover_tools
+                )
                 return [
                     {
                         "id": req_id,
@@ -545,109 +605,195 @@ class StdioToHttpMcpBridge:
                         "result": {"tools": catalog["tools"]},
                     }
                 ]
-            except EnrollmentClientError as exc:
-                return [
-                    _jsonrpc_error(
-                        req_id,
-                        -32001,
-                        str(exc),
-                        data={"code": exc.code, "details": exc.details},
-                    )
-                ]
-
-        # Protocol lifecycle messages (`initialize`, `notifications/*`, `ping`) do NOT require an AgentSession!
-        if method != "tools/call":
-            return self._forward_http(
-                payload=payload,
-                bearer_token=None,
-                pinned_handle=None,
-            )
-
-        # Stage 2: Attribute THIS `tools/call` to its exact `EnrolledSessionHandle` and pin atomically.
-        try:
-            identity_key = self._resolve_call_identity_key(payload=payload)
-            profile = _profile_declaration(payload)
-            with self._enrollment_client.use_handle(
-                identity_key,
-                session_name=profile.get("name", self._session_name),
-                role_description=profile.get(
-                    "role_description", self._role_description
-                ),
-                initial_prompt=self._initial_prompt,
-                workspace_root=profile.get("workspace_root", self._workspace_root),
-                model=profile.get("model", self._model),
-                lease_wait_ms=self._lease_wait_ms,
-                cancel_event=self._close_event,
-            ) as pinned_handle:
-                token = pinned_handle.get_bearer_token()
-                return self._forward_http(
-                    payload=payload,
-                    bearer_token=token,
-                    pinned_handle=pinned_handle,
+            if method == "ping":
+                return await self._forward_http(
+                    payload=payload, bearer_token=self._static_bearer_token
                 )
+            key = None
+            profile = {}
+            if method == "tools/call" and self._enrollment_client is not None:
+                if self._correlator is not None:
+                    # Only resolving the ordered hook records needs serialization.
+                    async with self._hook_order:
+                        key = await asyncio.to_thread(
+                            self._resolve_call_identity_key, payload=payload
+                        )
+                else:
+                    key = self._resolve_call_identity_key(payload=payload)
+                profile = _profile_declaration(payload)
+            lane = self._ordering.setdefault(key, asyncio.Lock())
+            await lane.acquire()
+            holding = True
+            try:
+                if method != "tools/call":
+                    return await self._forward_http(
+                        payload=payload, bearer_token=self._static_bearer_token
+                    )
+                async with self._pinned(key, profile) as handle:
+                    token = (
+                        handle.get_bearer_token()
+                        if handle is not None
+                        else self._static_bearer_token
+                    )
+                    waiting = self._is_wait(payload)
+                    if waiting:
+                        # A wait fences earlier commands and pins the original handle.
+                        # The HTTP response must not keep later commands in this lane.
+                        lane.release()
+                        holding = False
+                    return await self._forward_http(
+                        payload=payload,
+                        bearer_token=token,
+                        pinned_handle=handle,
+                        waiting=waiting,
+                    )
+            finally:
+                if holding:
+                    lane.release()
         except ValidationError as exc:
             return (
-                [_profile_error(req_id, exc.code.value, str(exc))] if is_request else []
+                [_profile_error(req_id, exc.code.value, str(exc))]
+                if req_id is not None
+                else []
             )
         except EnrollmentClientError as exc:
-            if exc.code == "session_name_required":
-                return (
-                    [_profile_error(req_id, exc.code, str(exc))] if is_request else []
-                )
-            if not is_request:
+            if req_id is None:
                 return []
+            if exc.code == "session_name_required":
+                return [_profile_error(req_id, exc.code, str(exc))]
             return [
                 _jsonrpc_error(
                     req_id,
-                    -32002,
+                    -32001 if method == "tools/list" else -32002,
                     str(exc),
                     data={"code": exc.code, "details": exc.details},
                 )
             ]
         except Exception as exc:
-            if not is_request:
+            if req_id is None:
                 return []
-            return [_jsonrpc_error(req_id, -32001, str(exc))]
+            return [
+                _jsonrpc_error(
+                    req_id, -32001, f"Bridge forwarding failed: {type(exc).__name__}"
+                )
+            ]
 
-    def close(self) -> None:
-        self._close_event.set()
-        if self._enrollment_client is not None:
-            self._enrollment_client.close_all()
-        if self._owns_client:
-            try:
-                self._client.close()
-            except Exception:
-                pass
-
-    def serve_streams(
-        self,
-        *,
-        stdin: BinaryIO | None = None,
-        stdout: BinaryIO | None = None,
-    ) -> None:
-        in_stream = stdin if stdin is not None else sys.stdin.buffer
-        out_stream = stdout if stdout is not None else sys.stdout.buffer
+    async def aclose(self) -> None:
         try:
-            while True:
-                raw_line = in_stream.readline()
-                if not raw_line:
-                    break
-                text = raw_line.decode("utf-8", errors="replace").strip()
-                if not text:
-                    continue
-                try:
-                    msg = json.loads(text)
-                except json.JSONDecodeError:
-                    err = _jsonrpc_error(None, -32700, "Parse error: invalid JSON")
-                    out_stream.write((json.dumps(err) + "\n").encode("utf-8"))
-                    out_stream.flush()
-                    continue
-                if not isinstance(msg, dict):
-                    continue
-                for reply in self.forward_message(msg):
-                    out_stream.write(
-                        (json.dumps(reply, ensure_ascii=False) + "\n").encode("utf-8")
-                    )
-                    out_stream.flush()
+            if self._enrollment_client is not None:
+                await asyncio.to_thread(self._enrollment_client.close_all)
         finally:
-            self.close()
+            await self._rpc.aclose()
+
+    async def serve_streams(
+        self, *, stdin: BinaryIO | None = None, stdout: BinaryIO | None = None
+    ) -> None:
+        """One reader, one writer. Bound ordinary work separately from long polls."""
+        source = stdin if stdin is not None else sys.stdin.buffer
+        sink = stdout if stdout is not None else sys.stdout.buffer
+        pending: dict[tuple[type, int | str], asyncio.Task[None]] = {}
+        calls: set[asyncio.Task[None]] = set()
+        waits: set[asyncio.Task[None]] = set()
+        output: asyncio.Queue[
+            tuple[dict[str, Any], asyncio.Future[None] | None] | None
+        ] = asyncio.Queue(maxsize=128)
+
+        def flush(reply: dict[str, Any]) -> None:
+            sink.write((json.dumps(reply, ensure_ascii=False) + "\n").encode("utf-8"))
+            sink.flush()
+
+        async def writer() -> None:
+            while (frame := await output.get()) is not None:
+                reply, receipt = frame
+                if receipt is not None and receipt.cancelled():
+                    continue
+                await asyncio.to_thread(flush, reply)
+                if receipt is not None and not receipt.done():
+                    receipt.set_result(None)
+
+        async def answer(message: dict[str, Any]) -> None:
+            for reply in await self.forward_message(message):
+                receipt = asyncio.get_running_loop().create_future()
+                await output.put((reply, receipt))
+                await receipt
+
+        async def reject(rid: Any, code: int, reason: str) -> None:
+            await output.put((_jsonrpc_error(rid, code, reason), None))
+
+        def completed(
+            task: asyncio.Task[None], key: tuple[type, int | str] | None
+        ) -> None:
+            if key is not None and pending.get(key) is task:
+                del pending[key]
+            waits.discard(task)
+            calls.discard(task)
+
+        try:
+            async with asyncio.TaskGroup() as group:
+                group.create_task(writer())
+                while raw := await anyio.to_thread.run_sync(
+                    source.readline, abandon_on_cancel=True
+                ):
+                    if not raw.strip():
+                        continue
+                    try:
+                        msg = json.loads(raw)
+                    except (ValueError, UnicodeError):
+                        await reject(None, -32700, "Parse error: invalid JSON")
+                        continue
+                    if not isinstance(msg, dict):
+                        await reject(None, -32600, "Expected a JSON-RPC object.")
+                        continue
+                    if msg.get("method") == "notifications/cancelled":
+                        params = msg.get("params")
+                        rid = (
+                            params.get("requestId")
+                            if isinstance(params, dict)
+                            else None
+                        )
+                        if type(rid) in (str, int):
+                            current = pending.get((type(rid), rid))
+                            if current is not None:
+                                current.cancel()
+                        continue
+                    rid = msg.get("id")
+                    if rid is None and msg.get("method") == "tools/call":
+                        await reject(
+                            None, -32600, "Tool requests require a request ID."
+                        )
+                        continue
+                    if rid is not None and type(rid) not in (int, str):
+                        await reject(None, -32600, "Invalid request ID.")
+                        continue
+                    key = (type(rid), rid) if rid is not None else None
+                    if key is not None and key in pending and not pending[key].done():
+                        await reject(None, -32600, "Duplicate in-flight request ID.")
+                        continue
+                    waiting = self._is_wait(msg)
+                    if (
+                        (waiting and len(waits) >= _MAX_WAITING_CALLS)
+                        or (
+                            len(calls) >= _MAX_ORDINARY_AND_WAITING
+                            and msg.get("method") != "ping"
+                        )
+                        or len(calls) >= _MAX_BRIDGE_CALLS
+                    ):
+                        if rid is not None:
+                            await reject(
+                                rid, -32000, "Bridge busy. Retry the same operation."
+                            )
+                        continue
+                    task = group.create_task(answer(msg))
+                    calls.add(task)
+                    if waiting:
+                        waits.add(task)
+                    if key is not None:
+                        pending[key] = task
+                    task.add_done_callback(partial(completed, key=key))
+                # EOF never waits indefinitely for a future chat message.
+                for task in tuple(waits):
+                    task.cancel()
+                await asyncio.gather(*tuple(calls), return_exceptions=True)
+                await output.put(None)
+        finally:
+            await self.aclose()

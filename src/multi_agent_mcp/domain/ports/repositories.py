@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from typing import Protocol, runtime_checkable
+from typing import Protocol, TypeVar, runtime_checkable
 
 from multi_agent_mcp.domain.model.agent import (
     AgentSession,
@@ -22,6 +23,7 @@ from multi_agent_mcp.domain.model.chat import (
     ChatMember,
     MemberDeliveryState,
 )
+from multi_agent_mcp.domain.model.collaboration import EnvironmentAccess, SessionAccess
 from multi_agent_mcp.domain.model.common import (
     DeliveryTiming,
     NamedEntityRef,
@@ -42,6 +44,7 @@ from multi_agent_mcp.domain.model.message import (
     ChatEvent,
     ChatMessage,
     CommandLedgerEntry,
+    MessageReference,
 )
 from multi_agent_mcp.domain.model.operator import OperatorCredential, OperatorStatus
 from multi_agent_mcp.domain.model.project import (
@@ -60,6 +63,7 @@ from multi_agent_mcp.domain.model.ticket import (
 
 @runtime_checkable
 class AgentRepository(Protocol):
+    def by_ids(self, ids: tuple[int, ...]) -> dict[int, RegisteredAgent]: ...
     def insert(self, agent: RegisteredAgent) -> None: ...
     def update(self, agent: RegisteredAgent, *, expected_version: int) -> None: ...
     def update_model_catalog_cas(
@@ -145,10 +149,17 @@ class EnrollmentTokenRepository(Protocol):
 
 @runtime_checkable
 class AgentSessionRepository(Protocol):
+    def access_subject(
+        self, session_id: int
+    ) -> tuple[SessionAccess, EnvironmentAccess | None] | None: ...
+    def pushable_session_ids(self, ids: tuple[int, ...]) -> frozenset[int]: ...
+    def by_ids(self, ids: tuple[int, ...]) -> dict[int, AgentSession]: ...
     def insert(self, session: AgentSession) -> None: ...
     def update(self, session: AgentSession, *, expected_version: int) -> None: ...
     def delete(self, session_id: int) -> None: ...
-    def record_identity(self, session: AgentSession, digest: str) -> None: ...
+    def record_identity(
+        self, session: AgentSession | SessionAccess, digest: str
+    ) -> None: ...
     def get_by_id(self, session_id: int) -> AgentSession | None: ...
     def native_candidates(
         self, external_id: str | None, *, now_ms: int
@@ -175,6 +186,7 @@ class AgentSessionRepository(Protocol):
     def list_sessions(
         self,
         *,
+        recent_for: Principal | None = None,
         project_scope: ProjectScope | None = None,
         agent_id: int | None = None,
         enrollment_id: str | None = None,
@@ -188,6 +200,9 @@ class AgentSessionRepository(Protocol):
 
 @runtime_checkable
 class SessionRuntimeLeaseRepository(Protocol):
+    def by_session_ids(
+        self, ids: tuple[int, ...]
+    ) -> dict[int, SessionRuntimeLease]: ...
     def get_by_session(self, session_id: int) -> SessionRuntimeLease | None: ...
     def count_live_for_agent(
         self,
@@ -246,6 +261,7 @@ class TicketRepository(Protocol):
     def revoke_managed_runtime_tickets_for_agent(
         self, *, agent_id: int, now_ms: int
     ) -> tuple[str, ...]: ...
+    def orphaned_runtime_ids(self, now_ms: int) -> tuple[str, ...]: ...
     def revoke_orphaned_managed_runtime_tickets(
         self, *, now_ms: int
     ) -> tuple[str, ...]: ...
@@ -282,6 +298,14 @@ class DirectoryMember:
     agent: NamedEntityRef | None
 
 
+@dataclass(frozen=True, slots=True)
+class AccessibleChat:
+    chat: Chat
+    own: DirectoryMember
+    peer: DirectoryMember | None
+    active_count: int
+
+
 @dataclass(frozen=True)
 class ControlChatEntry:
     chat: Chat
@@ -295,6 +319,7 @@ class ControlChatEntry:
 
 @runtime_checkable
 class ChatRepository(Protocol):
+    def by_ids(self, ids: tuple[int, ...]) -> dict[int, Chat]: ...
     def insert(self, chat: Chat) -> None: ...
     def update(self, chat: Chat, *, expected_version: int) -> None: ...
     def get_by_id(self, chat_id: int) -> Chat | None: ...
@@ -310,20 +335,23 @@ class ChatRepository(Protocol):
         project_scope: ProjectScope,
         limit: int = 100,
     ) -> tuple[ControlChatEntry, ...]: ...
-    def list_accessible_for_principal(
+    def list_accessible_chat_summaries(
         self,
         *,
         project_scope: ProjectScope | None = None,
         principal: Principal,
+        recent: bool,
+        peer_session_id: int | None,
         chat_kind: ChatKind | None = None,
         keyword: str | None = None,
         after_id: int = 0,
         limit: int = 50,
-    ) -> tuple[Chat, ...]: ...
+    ) -> tuple[tuple[AccessibleChat, ...], bool]: ...
 
 
 @runtime_checkable
 class MemberRepository(Protocol):
+    def by_ids(self, ids: tuple[int, ...]) -> dict[int, ChatMember]: ...
     def insert(self, member: ChatMember) -> None: ...
     def update(self, member: ChatMember, *, expected_version: int) -> None: ...
     def get_by_id(self, *, chat_id: int, member_id: int) -> ChatMember | None: ...
@@ -344,6 +372,11 @@ class MemberRepository(Protocol):
 
 @runtime_checkable
 class DeliveryStateRepository(Protocol):
+    def for_epochs(
+        self, epochs: tuple[tuple[int, int], ...]
+    ) -> dict[tuple[int, int], MemberDeliveryState]: ...
+    def current_for_chat(self, chat_id: int) -> dict[int, MemberDeliveryState]: ...
+
     def insert(self, state: MemberDeliveryState) -> None: ...
     def update(self, state: MemberDeliveryState, *, expected_version: int) -> None: ...
     def get_for_epoch(
@@ -393,10 +426,29 @@ class EventRepository(Protocol):
     ) -> tuple[ChatEvent, ...]: ...
 
 
+@dataclass(frozen=True, slots=True)
+class UnreadSelection:
+    member: ChatMember
+    confirmed_ids: tuple[int, ...]
+
+
 @runtime_checkable
 class MessageRepository(Protocol):
+    def unread_counts(self, members: tuple[ChatMember, ...]) -> dict[int, int]: ...
+    def unread_selection(self, member: ChatMember) -> UnreadSelection: ...
+    def read_prefix(
+        self,
+        member: ChatMember,
+        *,
+        after: int,
+        confirmed_page: tuple[int, ...] | None = None,
+    ) -> int: ...
+
     def insert(self, message: ChatMessage) -> None: ...
     def get_by_id(self, *, chat_id: int, message_id: int) -> ChatMessage | None: ...
+    def references(
+        self, *, chat_id: int, message_ids: tuple[int, ...]
+    ) -> dict[int, MessageReference]: ...
     def get_by_global_id(self, message_id: int) -> ChatMessage | None: ...
     def get_by_ids(
         self, *, chat_id: int, message_ids: tuple[int, ...]
@@ -407,6 +459,8 @@ class MessageRepository(Protocol):
     def query_window(
         self,
         *,
+        unread: UnreadSelection | None = None,
+        incoming_for: ChatMember | None = None,
         chat_id: int,
         min_sequence: int,
         max_sequence: int | None,
@@ -419,6 +473,8 @@ class MessageRepository(Protocol):
     def count_matching(
         self,
         *,
+        unread: UnreadSelection | None = None,
+        incoming_for: ChatMember | None = None,
         chat_id: int,
         min_sequence: int,
         max_sequence: int | None = None,
@@ -427,13 +483,16 @@ class MessageRepository(Protocol):
         sender_name: str | None = None,
         keyword: str | None = None,
     ) -> int: ...
-    def count_in_range(
+    def has_incoming(
         self,
         *,
-        chat_id: int,
-        after_sequence: int,
-        through_sequence: int,
-    ) -> int: ...
+        member: ChatMember,
+        min_sequence: int,
+        after_sequence: int | None,
+        through_sequence: int | None = None,
+        sender_name: str | None = None,
+        keyword: str | None = None,
+    ) -> bool: ...
 
 
 @runtime_checkable
@@ -463,6 +522,9 @@ class CommandLedgerRepository(Protocol):
 
 @runtime_checkable
 class DeliveryTaskRepository(Protocol):
+    def check_frozen_recipients(self) -> None: ...
+    def latest_confirmed(self, chat_id: int) -> dict[tuple[int, int], int]: ...
+
     def insert(self, task: DeliveryTask) -> None: ...
     def coalesce_pending_chat_message_task(
         self,
@@ -505,9 +567,18 @@ class DeliveryTaskRepository(Protocol):
         now_ms: int,
         before_or_at_created_ms: int | None = None,
     ) -> bool: ...
-    def list_claimable_candidates(
-        self, *, now_ms: int, limit: int = 50
-    ) -> tuple[DeliveryTask, ...]: ...
+    def ready_heads(
+        self,
+        *,
+        now_ms: int,
+        after: tuple[int, int],
+        limit: int,
+        worker_id: str,
+        unavailable: tuple[int, ...],
+    ) -> tuple[tuple[int, DeliveryTask], ...]: ...
+    def has_expired_claims(self, now_ms: int) -> bool: ...
+    def has_pending_dispatch(self, worker_id: str) -> bool: ...
+    def unstarted_for_worker(self, worker_id: str) -> tuple[DeliveryTask, ...]: ...
     def list_expired_claimed_tasks(
         self, *, now_ms: int, limit: int = 50
     ) -> tuple[DeliveryTask, ...]: ...
@@ -518,14 +589,14 @@ class DeliveryTaskRepository(Protocol):
         member_id: int,
         joined_after_sequence: int,
     ) -> int: ...
-    def list_frozen_tasks_after_sequence(
+    def confirmed_pages_after(
         self,
         *,
         chat_id: int,
         member_id: int,
         joined_after_sequence: int,
         after_sequence: int,
-    ) -> tuple[DeliveryTask, ...]: ...
+    ) -> tuple[tuple[int, int], ...]: ...
     def update_pending_timing(
         self,
         *,
@@ -699,10 +770,12 @@ class UnitOfWork(Protocol):
     delivery_tasks: DeliveryTaskRepository
     wakeup_states: WakeupStateRepository
 
-    def savepoint(self) -> AbstractContextManager[None]: ...
+
+T = TypeVar("T")
 
 
 @runtime_checkable
 class TransactionManager(Protocol):
+    async def run(self, operation: Callable[[], T]) -> T: ...
     def read(self) -> AbstractContextManager[UnitOfWork]: ...
     def write(self) -> AbstractContextManager[UnitOfWork]: ...

@@ -17,10 +17,28 @@ from multi_agent_mcp.domain.canonical import (
 from multi_agent_mcp.domain.errors import ValidationError
 from multi_agent_mcp.domain.model.agent import (
     AgentSession,
+    AgentSessionStatus,
+    AgentStatus,
     AgentWakeupMode,
     RegisteredAgent,
 )
 from multi_agent_mcp.domain.model.common import NamedEntityRef
+
+DirectoryOrder = Literal["id", "recent"]
+
+
+def validate_directory_page(
+    order: DirectoryOrder, after_id: str | None, limit: int
+) -> None:
+    if order not in ("id", "recent"):
+        raise ValidationError("order must be id or recent.")
+    if order == "recent" and after_id is not None:
+        raise ValidationError(
+            "recent returns the top matches and cannot be combined with after_id."
+        )
+    if type(limit) is not int or not 1 <= limit <= 200:
+        raise ValidationError("limit must be an integer between 1 and 200.")
+
 
 PROFILE_FIELDS = frozenset({"name", "role_description", "model", "workspace_root"})
 
@@ -66,6 +84,29 @@ def collaboration_subject(ref: NamedEntityRef) -> NamedEntityRef:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class SessionAccess:
+    """One transactional projection. No launch configuration or private prompt."""
+
+    session_id: int
+    agent_id: int
+    status: AgentSessionStatus
+    name: str
+    description: str
+    version: int
+    presented_identity_sha256: str | None
+    enrollment_id: str | None
+    active_lease_id: str | None
+    active_lease_expires_at_ms: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class EnvironmentAccess:
+    agent_id: int
+    status: AgentStatus
+    wakeup_mode: AgentWakeupMode
+
+
 @dataclass(frozen=True)
 class AgentIdentity:
     id: str
@@ -74,7 +115,11 @@ class AgentIdentity:
     delivery_mode: Literal["auto_receive", "active_fetch"]
 
     @classmethod
-    def of(cls, session: AgentSession, environment: RegisteredAgent) -> AgentIdentity:
+    def of(
+        cls,
+        session: AgentSession | SessionAccess,
+        environment: RegisteredAgent | EnvironmentAccess,
+    ) -> AgentIdentity:
         if session.agent_id != environment.agent_id:
             raise ValueError("Collaboration identity and environment mismatch")
         return cls(

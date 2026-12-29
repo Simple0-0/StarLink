@@ -52,6 +52,9 @@ from multi_agent_mcp.interfaces.desktop.views.collab_widgets import (
     CollabInspectorDrawer,
     CollabMessageRow,
 )
+from multi_agent_mcp.interfaces.desktop.views.delivery_diagnostics import (
+    validate_control_group_detail_members,
+)
 from multi_agent_mcp.interfaces.desktop.views.project_scope_picker import (
     BatchCheckClickCoordinator,
     DirBatchBar,
@@ -1201,6 +1204,9 @@ class GroupsMonitorView(QWidget):
             if not isinstance(detail, dict):
                 raise RuntimeError(f"会话详情 ({chat_id}) 响应格式非法。")
             detail["projects"] = parse_project_refs(
+                detail, context=f"会话详情 ({chat_id})"
+            )
+            validate_control_group_detail_members(
                 detail, context=f"会话详情 ({chat_id})"
             )
             return detail
@@ -2396,6 +2402,9 @@ class GroupsMonitorView(QWidget):
                     if not isinstance(detail, dict):
                         raise RuntimeError(f"会话详情 ({target_cid}) 响应格式非法。")
                     detail["projects"] = parse_project_refs(
+                        detail, context=f"会话详情 ({target_cid})"
+                    )
+                    validate_control_group_detail_members(
                         detail, context=f"会话详情 ({target_cid})"
                     )
                     return detail

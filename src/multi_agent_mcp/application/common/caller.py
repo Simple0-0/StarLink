@@ -15,12 +15,12 @@ from multi_agent_mcp.domain.errors import (
     ToolNotAuthorizedError,
 )
 from multi_agent_mcp.domain.model.agent import (
-    AgentSession,
     AgentSessionStatus,
     AgentStatus,
     AgentWakeupMode,
     RegisteredAgent,
 )
+from multi_agent_mcp.domain.model.collaboration import EnvironmentAccess, SessionAccess
 from multi_agent_mcp.domain.model.common import Principal
 from multi_agent_mcp.domain.model.operator import (
     OPERATOR_TOKEN_PREFIX,
@@ -274,8 +274,8 @@ class CallerContext:
 
     ticket: AccessTicket
     principal: Principal
-    session: AgentSession
-    agent: RegisteredAgent
+    session: SessionAccess
+    agent: EnvironmentAccess
 
     @property
     def actor_key(self) -> str:
@@ -305,7 +305,7 @@ def _validate_live_ticket_and_lease(
     *,
     ticket: AccessTicket,
     current_ms: int,
-) -> tuple[AgentSession, RegisteredAgent]:
+) -> tuple[SessionAccess, EnvironmentAccess]:
     if ticket.status is TicketStatus.REVOKED:
         raise AuthenticationError(
             "Access ticket has been revoked.",
@@ -322,10 +322,10 @@ def _validate_live_ticket_and_lease(
             code=DomainErrorCode.TICKET_EXPIRED,
         )
 
-    session = uow.sessions.get_by_id(ticket.session_id)
-    if session is None or session.status is not AgentSessionStatus.ACTIVE:
+    subject = uow.sessions.access_subject(ticket.session_id)
+    if subject is None or subject[0].status is not AgentSessionStatus.ACTIVE:
         raise PermissionDeniedError("Bound AgentSession is closed or unavailable.")
-    agent = uow.agents.get_by_id(session.agent_id)
+    session, agent = subject
     if agent is None or agent.status is not AgentStatus.ACTIVE:
         raise PermissionDeniedError(
             "Parent RegisteredAgent is disabled or unavailable."
@@ -345,7 +345,11 @@ def _validate_live_ticket_and_lease(
                 "Parent AgentEnrollmentToken has expired.",
                 code=DomainErrorCode.TICKET_EXPIRED,
             )
-        parent = uow.agents.get_by_id(enr.agent_id)
+        parent = (
+            agent
+            if agent.agent_id == enr.agent_id
+            else uow.agents.get_by_id(enr.agent_id)
+        )
         if (
             parent is None
             or parent.status is not AgentStatus.ACTIVE
@@ -387,7 +391,7 @@ def revalidate_live_ticket_and_lease(
     ticket_id: str,
     required_tool: str | None = None,
     current_ms: int,
-) -> tuple[AccessTicket, AgentSession, RegisteredAgent]:
+) -> tuple[AccessTicket, SessionAccess, EnvironmentAccess]:
     """Re-verify live ticket, session, agent, enrollment/runtime lease inside BEGIN IMMEDIATE."""
     ticket = uow.tickets.get_by_id(ticket_id)
     if ticket is None:
@@ -508,6 +512,9 @@ class TicketAuthenticator:
         ):
             return self.authenticate_control_plane(auth_header)
         return self.authenticate(auth_header)
+
+    async def authenticate_async(self, auth_header: str | None) -> CallerContext:
+        return await self._tx.run(lambda: self.authenticate(auth_header))
 
     def authenticate(self, auth_header: str | None) -> CallerContext:
         ticket_id, secret = parse_bearer_token(auth_header)

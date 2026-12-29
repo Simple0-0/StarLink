@@ -35,6 +35,18 @@ def _encode_ndjson_frame(obj: dict[str, Any]) -> bytes:
     return (canonical_json_str(obj) + "\n").encode("utf-8")
 
 
+async def finish_lease_operation(task: asyncio.Task[Any]) -> None:
+    """Keep the original worker as the sole owner even after a disconnect."""
+    with anyio.CancelScope(shield=True):
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+
+
 class LeaseStreamAsgiResponse(Response):
     """Single-owner ASGI NDJSON streaming response for an enrolled AgentSession lease."""
 
@@ -100,14 +112,13 @@ class LeaseStreamAsgiResponse(Response):
                     pass
         return res
 
-    async def _cleanup_async(self) -> None:
+    async def release(self) -> None:
         if self._cleaned_up:
             return
-        try:
-            await asyncio.shield(anyio.to_thread.run_sync(self.cleanup_sync))
-        except BaseException:
-            # Even if task cancellation interrupts awaiting the worker thread, ensure release executes!
-            self.cleanup_sync()
+        # Release has its own worker admission, even when the regular DB queue is full.
+        task = asyncio.create_task(asyncio.to_thread(self.cleanup_sync))
+        await finish_lease_operation(task)
+        task.result()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         _ = scope
@@ -281,4 +292,4 @@ class LeaseStreamAsgiResponse(Response):
                     await disconnect_task
                 except BaseException:
                     pass
-            await self._cleanup_async()
+            await self.release()

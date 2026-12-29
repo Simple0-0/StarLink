@@ -6,20 +6,27 @@ import dataclasses
 from collections.abc import Callable
 from typing import Any
 
-from multi_agent_mcp.application.common.caller import CallerContext
+from multi_agent_mcp.application.common.caller import (
+    CallerContext,
+    revalidate_live_ticket_and_lease,
+)
 from multi_agent_mcp.application.common.entity_qualifier import (
     ChatEventAppender,
     EntityQualifier,
     current_member_name,
 )
 from multi_agent_mcp.application.common.idempotency import IdempotencyExecutor
-from multi_agent_mcp.application.common.introduction import pull_introduction
+from multi_agent_mcp.application.common.introduction import (
+    AgentIntroduction,
+    present_to_reader,
+)
 from multi_agent_mcp.application.common.security_policy import ServerSecurityPolicy
 from multi_agent_mcp.application.invitation.invitation_service import (
     create_pending_invitation_in_tx,
 )
 from multi_agent_mcp.domain.canonical import (
     format_entity_id,
+    now_ms,
     parse_entity_id,
     parse_optional_after_id,
     require_prompt_text,
@@ -95,6 +102,7 @@ class SendInvitationHandler:
         self,
         *,
         ids: IdGeneratorPort,
+        on_committed: Callable[[ChatInvitation], None],
         idempotency: IdempotencyExecutor,
         qualifier: EntityQualifier,
         guard: ChatPermissionGuard,
@@ -102,6 +110,7 @@ class SendInvitationHandler:
         on_outbox_enqueued: Callable[[], None] | None = None,
     ) -> None:
         self._ids = ids
+        self._on_committed = on_committed
         self._idempotency = idempotency
         self._qualifier = qualifier
         self._guard = guard
@@ -137,7 +146,10 @@ class SendInvitationHandler:
         }
         enqueued_delivery = False
 
+        changed: ChatInvitation | None = None
+
         def _exec(uow: UnitOfWork, t_now: int) -> dict[str, Any]:
+            nonlocal changed
             nonlocal enqueued_delivery
             q = self._qualifier.qualify_chat_member_caller(
                 uow, caller=caller, chat_ref=chat_ref
@@ -157,6 +169,7 @@ class SendInvitationHandler:
                 invite_message=invite_message,
                 t_now=t_now,
             )
+            changed = created.invitation
             if created.enqueued_delivery:
                 enqueued_delivery = True
             return {
@@ -177,6 +190,8 @@ class SendInvitationHandler:
         )
         if not replayed and enqueued_delivery and self._on_outbox_enqueued is not None:
             self._on_outbox_enqueued()
+        if not replayed and changed is not None:
+            self._on_committed(changed)
         return receipt
 
 
@@ -208,59 +223,58 @@ class ListInvitationsHandler:
         after_int = parse_optional_after_id(after_id, entity_kind="invitation")
 
         pull = caller.agent.wakeup_mode is AgentWakeupMode.PULL_ONLY
-        with self._tx.write() if pull else self._tx.read() as uow:
-            if chat_ref is not None:
-                q = self._qualifier.qualify_chat_member_caller(
-                    uow, caller=caller, chat_ref=chat_ref
+        for committing, transaction in ((False, self._tx.read), (True, self._tx.write)):
+            with transaction() as uow:
+                _, reader, env = revalidate_live_ticket_and_lease(
+                    uow,
+                    ticket_id=caller.ticket.ticket_id,
+                    required_tool="collab_query:invitations",
+                    current_ms=now_ms(),
                 )
-                if q.member.role is not MemberRole.OWNER:
-                    invs = uow.invitations.list_invitations(
-                        chat_id=q.chat.chat_id,
-                        target_principal=caller.principal,
-                        status=status_enum,
-                        after_id=after_int,
-                        limit=limit,
+                scoped_chat = None
+                target = caller.principal
+                if chat_ref is not None:
+                    q = self._qualifier.qualify_chat_member_caller(
+                        uow, caller=caller, chat_ref=chat_ref
                     )
-                else:
-                    invs = uow.invitations.list_invitations(
-                        chat_id=q.chat.chat_id,
-                        status=status_enum,
-                        after_id=after_int,
-                        limit=limit,
-                    )
-                return {
-                    "invitations": [
-                        serialize_invitation(uow, inv, chat_title=q.chat.title)
-                        for inv in invs
-                    ]
-                }
+                    scoped_chat = q.chat
+                    if q.member.role is MemberRole.OWNER:
+                        target = None
 
-            invs = uow.invitations.list_invitations(
-                target_principal=caller.principal,
-                status=status_enum,
-                after_id=after_int,
-                limit=limit,
-            )
-            items: list[dict[str, Any]] = []
-            for inv in invs:
-                ch = uow.chats.get_by_id(inv.chat_id)
-                items.append(
-                    serialize_invitation(
-                        uow,
-                        inv,
-                        chat_title=(
-                            ch.title
-                            if ch
-                            else format_entity_id(inv.chat_id, entity_kind="chat")
-                        ),
-                    )
+                rows = uow.invitations.list_invitations(
+                    chat_id=scoped_chat.chat_id if scoped_chat else None,
+                    target_principal=target,
+                    status=status_enum,
+                    after_id=after_int,
+                    limit=limit + 1,
                 )
-            context = (
-                pull_introduction(uow, caller, "collab_query:invitations")
-                if any(inv.status is InvitationStatus.PENDING for inv in invs)
-                else {}
-            )
-            return {"invitations": items, **context}
+                invs = rows[:limit]
+                items = []
+                for inv in invs:
+                    ch = scoped_chat or uow.chats.get_by_id(inv.chat_id)
+                    title = (
+                        ch.title
+                        if ch
+                        else format_entity_id(inv.chat_id, entity_kind="chat")
+                    )
+                    items.append(serialize_invitation(uow, inv, chat_title=title))
+                context = {}
+                if (
+                    scoped_chat is None
+                    and pull
+                    and any(inv.status is InvitationStatus.PENDING for inv in invs)
+                    and AgentIntroduction.pending(reader, env)
+                ):
+                    if not committing:
+                        continue
+                    context = present_to_reader(uow, reader, env)
+                return {
+                    "invitations": items,
+                    "next_after_id": items[-1]["invitation_id"]
+                    if len(rows) > limit
+                    else None,
+                    **context,
+                }
 
 
 class RespondInvitationHandler:
@@ -270,10 +284,12 @@ class RespondInvitationHandler:
         self,
         *,
         ids: IdGeneratorPort,
+        on_committed: Callable[[ChatInvitation], None],
         idempotency: IdempotencyExecutor,
         qualifier: EntityQualifier,
     ) -> None:
         self._ids = ids
+        self._on_committed = on_committed
         self._idempotency = idempotency
         self._qualifier = qualifier
 
@@ -311,7 +327,10 @@ class RespondInvitationHandler:
             "reason": reason,
         }
 
+        changed: ChatInvitation | None = None
+
         def _exec(uow: UnitOfWork, t_now: int) -> dict[str, Any]:
+            nonlocal changed
             chat = self._qualifier.qualify_chat(uow, chat_ref, allow_closed=False)
             inv = uow.invitations.get_by_id(inv_int_id)
             if inv is None or inv.chat_id != chat.chat_id:
@@ -349,6 +368,7 @@ class RespondInvitationHandler:
                     version=inv.version + 1,
                     updated_at_ms=t_now,
                 )
+                changed = rejected
                 uow.invitations.update(rejected, expected_version=inv.version)
                 return {
                     "invitation": serialize_invitation(
@@ -434,7 +454,6 @@ class RespondInvitationHandler:
                     binding_status=MemberDeliveryBindingStatus.ACTIVE,
                     notification_mode=final_notif,
                     delivered_through_sequence=seq,
-                    notified_scan_sequence=seq,
                     version=0,
                     created_at_ms=t_now,
                     updated_at_ms=t_now,
@@ -451,6 +470,7 @@ class RespondInvitationHandler:
                 version=inv.version + 1,
                 updated_at_ms=t_now,
             )
+            changed = accepted
             uow.invitations.update(accepted, expected_version=inv.version)
 
             return {
@@ -465,7 +485,7 @@ class RespondInvitationHandler:
                 "notification_mode": final_notif.value,
             }
 
-        receipt, _ = self._idempotency.execute(
+        receipt, replayed = self._idempotency.execute(
             caller=caller,
             command_name=required_cap,
             operation_id=operation_id,
@@ -473,6 +493,8 @@ class RespondInvitationHandler:
             action=_exec,
             required_tool=required_cap,
         )
+        if not replayed and changed is not None:
+            self._on_committed(changed)
         return receipt
 
 
@@ -482,10 +504,12 @@ class CancelInvitationHandler:
     def __init__(
         self,
         *,
+        on_committed: Callable[[ChatInvitation], None],
         idempotency: IdempotencyExecutor,
         qualifier: EntityQualifier,
         guard: ChatPermissionGuard,
     ) -> None:
+        self._on_committed = on_committed
         self._idempotency = idempotency
         self._qualifier = qualifier
         self._guard = guard
@@ -508,7 +532,10 @@ class CancelInvitationHandler:
             "reason": reason,
         }
 
+        changed: ChatInvitation | None = None
+
         def _exec(uow: UnitOfWork, t_now: int) -> dict[str, Any]:
+            nonlocal changed
             q = self._qualifier.qualify_chat_member_caller(
                 uow, caller=caller, chat_ref=chat_ref
             )
@@ -546,6 +573,7 @@ class CancelInvitationHandler:
                 version=inv.version + 1,
                 updated_at_ms=t_now,
             )
+            changed = cancelled
             uow.invitations.update(cancelled, expected_version=inv.version)
             return {
                 "invitation": serialize_invitation(
@@ -553,7 +581,7 @@ class CancelInvitationHandler:
                 ),
             }
 
-        receipt, _ = self._idempotency.execute(
+        receipt, replayed = self._idempotency.execute(
             caller=caller,
             command_name="group_membership:cancel_invite",
             operation_id=operation_id,
@@ -561,4 +589,6 @@ class CancelInvitationHandler:
             action=_exec,
             required_tool="group_membership:cancel_invite",
         )
+        if not replayed and changed is not None:
+            self._on_committed(changed)
         return receipt

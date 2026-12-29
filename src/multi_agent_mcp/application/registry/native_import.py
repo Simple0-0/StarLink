@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+from collections.abc import Callable
 from typing import Any
 
 from multi_agent_mcp.application.common.caller import ControlActor
@@ -46,6 +47,7 @@ class ImportConversationHandler:
         self,
         *,
         tx: TransactionManager,
+        on_committed: Callable[[], None],
         idempotency: IdempotencyExecutor,
         qualifier: EntityQualifier,
         policy: ServerSecurityPolicy,
@@ -54,6 +56,7 @@ class ImportConversationHandler:
         sessions: CreateSessionHandler,
     ):
         self._tx = tx
+        self._on_committed = on_committed
         self._idempotency = idempotency
         self._qualifier = qualifier
         self._policy = policy
@@ -106,11 +109,16 @@ class ImportConversationHandler:
                 adopt_session_id=adopt_session_id,
             ),
         )
-        replay = self._idempotency.lookup_replay(**command)
-        if replay is not None:
-            return replay
-        with self._tx.read() as uow:
-            env = self._qualifier.qualify_agent(uow, agent_ref, require_active=True)
+        prepared = await self._tx.run(lambda: self._idempotency.prepare(**command))
+        if isinstance(prepared, dict):
+            return prepared
+
+        def load_target():
+            with self._tx.read() as uow:
+                env = self._qualifier.qualify_agent(uow, agent_ref, require_active=True)
+            return env
+
+        env = await self._tx.run(load_target)
         verified = await self.verify(
             caller=caller,
             env=env,
@@ -145,8 +153,13 @@ class ImportConversationHandler:
                 "result": result,
             }
 
-        receipt, _ = self._idempotency.execute(**command, action=commit)
-        return receipt
+        def publish():
+            receipt, replayed = self._idempotency.commit(prepared, action=commit)
+            if not replayed:
+                self._on_committed()
+            return receipt
+
+        return await self._tx.run(publish)
 
     async def inspect_target(
         self, *, caller: ControlActor, env: RegisteredAgent, key: str

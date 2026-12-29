@@ -48,7 +48,12 @@ class LocalBlobStore:
         digest = sha256_bytes(data)
         locator = f"attachments/{attachment_id}/{digest}"
         target = self._resolve_locator(locator)
-        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            # One directory per attachment. A colliding allocation cannot overwrite
+            # a file belonging to another publishing command.
+            target.parent.mkdir(parents=True, exist_ok=False)
+        except FileExistsError as exc:
+            raise PersistenceError("Attachment already has a blob directory.") from exc
         tmp_path = target.parent / f".tmp-{uuid.uuid4().hex}"
         try:
             tmp_path.write_bytes(data)

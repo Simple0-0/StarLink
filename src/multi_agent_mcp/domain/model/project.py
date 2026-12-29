@@ -33,13 +33,13 @@ def parse_project_ids(values: list[str] | tuple[str, ...]) -> tuple[int, ...]:
     return tuple(sorted({parse_directory_id(item, "project") for item in values}))
 
 
+def public_project_ids(ids: tuple[int, ...]) -> list[str]:
+    return [format_entity_id(i, entity_kind="project") for i in ids]
+
+
 def project_ids_field(ids: tuple[int, ...]) -> dict[str, list[str]]:
     """An empty selection carries no instruction, including in the command fingerprint."""
-    return (
-        {"project_ids": [format_entity_id(i, entity_kind="project") for i in ids]}
-        if ids
-        else {}
-    )
+    return {"project_ids": public_project_ids(ids)} if ids else {}
 
 
 @dataclass(frozen=True)

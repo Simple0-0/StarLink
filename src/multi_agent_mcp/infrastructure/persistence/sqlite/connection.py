@@ -1,15 +1,26 @@
-"""SQLite v15 connection factory, strict structural integrity verification, WAL/FK pragmas, and Unit-of-Work."""
+"""SQLite v16 connection factory, strict structural integrity verification, WAL/FK pragmas, and Unit-of-Work."""
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import sqlite3
-from collections.abc import Iterator
-from contextlib import contextmanager
+import threading
+import time
+from collections import deque
+from collections.abc import Callable, Iterator
+from concurrent.futures import CancelledError, ThreadPoolExecutor
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
+from typing import TypeVar
 
-from multi_agent_mcp.domain.errors import SchemaVersionError
+from multi_agent_mcp.domain.errors import (
+    DomainError,
+    DomainErrorCode,
+    SchemaVersionError,
+)
 from multi_agent_mcp.infrastructure.persistence.sqlite.projects import (
     SqliteProjectRepository,
 )
@@ -33,9 +44,10 @@ from multi_agent_mcp.infrastructure.persistence.sqlite.repositories import (
     SqliteWakeupStateRepository,
 )
 
+T = TypeVar("T")
 logger = logging.getLogger(__name__)
 _SCHEMA_PATH = Path(__file__).with_name("schema.sql")
-SCHEMA_USER_VERSION = 15
+SCHEMA_USER_VERSION = 16
 
 EXPECTED_TABLES: frozenset[str] = frozenset(
     {
@@ -63,102 +75,17 @@ EXPECTED_TABLES: frozenset[str] = frozenset(
 )
 assert len(EXPECTED_TABLES) == 20
 
-_REQUIRED_COLUMNS: dict[str, frozenset[str]] = {
-    "control_project": frozenset({"project_id", "name", "name_key", "version"}),
-    "control_project_item": frozenset({"project_id", "chat_id", "session_id"}),
-    "registered_agent": frozenset(
-        {
-            "agent_id",
-            "driver_config_json",
-            "workspaces_json",
-            "workspaces_version",
-            "allowed_permission_modes_json",
-            "default_model",
-            "max_live_sessions",
-            "model_catalog_json",
-        }
-    ),
-    "agent_enrollment_token": frozenset(
-        {"enrollment_id", "agent_id", "secret_sha256", "lease_ttl_seconds"}
-    ),
-    "agent_session": frozenset(
-        {
-            "session_id",
-            "agent_id",
-            "model",
-            "model_catalog_match",
-            "model_verified_refresh_id",
-            "initial_prompt",
-            "presented_identity_sha256",
-            "runtime_config_json",
-            "config_version",
-        }
-    ),
-    "access_ticket": frozenset({"ticket_id", "session_id", "ticket_origin", "status"}),
-    "chat_member": frozenset(
-        {"member_id", "chat_id", "session_id", "role", "can_speak"}
-    ),
-    "chat_invitation": frozenset({"invitation_id", "chat_id", "target_session_id"}),
-    "chat_event": frozenset({"chat_id", "event_sequence", "actor_key"}),
-    "chat_message": frozenset({"message_id", "chat_id", "sender_session_id"}),
-    "chat_attachment": frozenset({"attachment_id", "message_id", "ordinal"}),
-    "approval_request": frozenset(
-        {
-            "request_id",
-            "kind",
-            "requester_session_id",
-            "dedup_key",
-            "resulting_session_id",
-            "resulting_session_name_snapshot",
-            "original_payload_sha256",
-            "final_payload_sha256",
-            "status",
-            "expires_at_ms",
-        }
-    ),
-    "operator_credential": frozenset(
-        {"credential_id", "name", "secret_sha256", "status"}
-    ),
-    "delivery_task": frozenset(
-        {"delivery_id", "delivery_kind", "chat_id", "approval_request_id"}
-    ),
-}
-
-_REQUIRED_INDEXES: frozenset[str] = frozenset(
-    {
-        "idx_project_items",
-        "idx_agent_session_agent_lease",
-        "uq_agent_session_active_enrollment_identity",
-        "uq_approval_pending_register",
-        "uq_approval_pending_add_ws",
-        "uq_approval_pending_import",
-        "uq_delivery_task_approval_request",
-        "idx_chat_attachment_message",
-    }
-)
-
-_REQUIRED_DDL_SNIPPETS: dict[str, tuple[str, ...]] = {
-    "control_project": ("name_key TEXT NOT NULL UNIQUE", "CHECK (version >= 0)"),
-    "control_project_item": (
-        "CHECK ((chat_id IS NULL) <> (session_id IS NULL))",
-        "project_id INTEGER NOT NULL REFERENCES control_project(project_id) ON DELETE CASCADE",
-        "chat_id INTEGER REFERENCES chat(chat_id) ON DELETE CASCADE",
-        "session_id INTEGER REFERENCES agent_session(session_id) ON DELETE CASCADE",
-    ),
-    "approval_request": ("import_conversation",),
-    "chat_member": (
-        "role <> 'owner' OR can_speak = 1",
-        "role IN ('owner', 'member', 'peer')",
-    ),
-    "chat_attachment": ("UNIQUE (message_id, ordinal)",),
-    "delivery_task": ("approval_result", "approval_result_dispatched"),
-}
-
 
 @dataclass(frozen=True)
 class SqliteDatabaseConfig:
     database_path: Path
     busy_timeout_ms: int = 30000
+    read_connections: int = 3
+    queue_limit: int = 256
+
+    def __post_init__(self) -> None:
+        if min(self.read_connections, self.queue_limit, self.busy_timeout_ms) < 1:
+            raise ValueError("Connection, queue and timeout limits must be positive.")
 
 
 class SqliteUnitOfWork:
@@ -166,7 +93,6 @@ class SqliteUnitOfWork:
 
     def __init__(self, conn: sqlite3.Connection) -> None:
         self._conn = conn
-        self._savepoint_seq = 0
         self.agents = SqliteAgentRepository(conn)
         self.approvals = SqliteApprovalRepository(conn)
         self.operators = SqliteOperatorCredentialRepository(conn)
@@ -186,135 +112,70 @@ class SqliteUnitOfWork:
         self.delivery_tasks = SqliteDeliveryTaskRepository(conn)
         self.wakeup_states = SqliteWakeupStateRepository(conn)
 
-    @contextmanager
-    def savepoint(self) -> Iterator[None]:
-        self._savepoint_seq += 1
-        sp_name = f"sp_uow_{self._savepoint_seq}"
-        self._conn.execute(f"SAVEPOINT {sp_name}")
-        try:
-            yield
-        except BaseException:
-            self._conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
-            self._conn.execute(f"RELEASE SAVEPOINT {sp_name}")
-            raise
-        else:
-            self._conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+
+def _structure(conn: sqlite3.Connection) -> dict[tuple[str, str], str]:
+    return {
+        (str(kind), str(name)): str(sql)
+        for kind, name, sql in conn.execute(
+            "SELECT type,name,sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT GLOB 'sqlite_*'"
+        )
+    }
+
+
+@lru_cache(maxsize=1)
+def _expected_structure() -> dict[tuple[str, str], str]:
+    """Use the shipped DDL as the sole source of truth for columns, constraints and indexes."""
+    reference = sqlite3.connect(":memory:")
+    try:
+        reference.executescript(_SCHEMA_PATH.read_text(encoding="utf8"))
+        return _structure(reference)
+    finally:
+        reference.close()
 
 
 def verify_schema_integrity(conn: sqlite3.Connection, *, db_path: Path) -> None:
-    """Strictly verify user_version=15, exact 20 tables, required columns, unique indexes, and key CHECK constraints."""
-    row = conn.execute("PRAGMA user_version").fetchone()
-    current_ver = int(row[0]) if row is not None else 0
-    if current_ver != SCHEMA_USER_VERSION:
+    current = conn.execute("PRAGMA user_version").fetchone()[0]
+    if current != SCHEMA_USER_VERSION:
         raise SchemaVersionError(
-            f"Database '{db_path}' has incompatible schema user_version={current_ver} "
-            f"(expected {SCHEMA_USER_VERSION}). Use the offline workspace export for v15. No automatic migration or deletion."
+            f"Database '{db_path}' has incompatible schema user_version={current} "
+            f"(expected {SCHEMA_USER_VERSION}). Use the offline workspace export. No automatic migration or deletion."
         )
-
-    table_rows = conn.execute(
-        "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
-    ).fetchall()
-    actual_tables = {str(r["name"]): str(r["sql"] or "") for r in table_rows}
-    if set(actual_tables.keys()) != EXPECTED_TABLES:
-        missing = sorted(EXPECTED_TABLES - set(actual_tables.keys()))
-        extra = sorted(set(actual_tables.keys()) - EXPECTED_TABLES)
-        raise SchemaVersionError(
-            f"Database '{db_path}' reports user_version={SCHEMA_USER_VERSION} but table layout is invalid "
-            f"(missing={missing}, extra={extra})."
-        )
-
-    state_cols = {
-        r["name"] for r in conn.execute("PRAGMA table_info(member_delivery_state)")
-    }
-    if state_cols != {
-        "member_id",
-        "joined_after_sequence",
-        "chat_id",
-        "session_id",
-        "binding_status",
-        "notification_mode",
-        "delivered_through_sequence",
-        "notified_scan_sequence",
-        "version",
-        "created_at_ms",
-        "updated_at_ms",
-        "released_at_ms",
-    }:
-        raise SchemaVersionError("Invalid member_delivery_state columns.")
-    if "introduction_json" not in {
-        r["name"] for r in conn.execute("PRAGMA table_info(delivery_task)")
-    }:
-        raise SchemaVersionError("Missing delivery_task.introduction_json.")
-    for tbl, req_cols in _REQUIRED_COLUMNS.items():
-        col_rows = conn.execute(f"PRAGMA table_info({tbl})").fetchall()
-        actual_cols = {str(c["name"]) for c in col_rows}
-        missing_cols = sorted(req_cols - actual_cols)
-        if missing_cols:
-            raise SchemaVersionError(
-                f"Database '{db_path}' table '{tbl}' is missing required v15 columns: {missing_cols}."
-            )
-
-    for table, retired in (
-        ("chat_member", {"display_name", "active_display_name"}),
-        ("chat_invitation", {"proposed_display_name"}),
-    ):
-        if retired.intersection(
-            r["name"] for r in conn.execute(f"PRAGMA table_info({table})")
-        ):
-            raise SchemaVersionError("Unexpected chat-specific nickname columns.")
-    if any(
-        r["name"] == "title" and r["notnull"]
-        for r in conn.execute("PRAGMA table_info(chat)")
-    ):
-        raise SchemaVersionError(
-            "Automatic direct chat titles require a nullable title."
-        )
-
-    idx_rows = conn.execute(
-        "SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%'"
-    ).fetchall()
-    actual_indexes = {str(r["name"]) for r in idx_rows}
-    missing_idx = sorted(_REQUIRED_INDEXES - actual_indexes)
-    if missing_idx:
-        raise SchemaVersionError(
-            f"Database '{db_path}' is missing required v15 indexes: {missing_idx}."
-        )
-
-    for kind in ("chat", "session"):
-        index = conn.execute(
-            "SELECT sql FROM sqlite_master WHERE type='index' AND name=?",
-            (f"uq_project_{kind}",),
-        ).fetchone()
-        if index is None or " ".join(index[0].split()) != (
-            f"CREATE UNIQUE INDEX uq_project_{kind} ON control_project_item({kind}_id, project_id) "
-            f"WHERE {kind}_id IS NOT NULL"
-        ):
-            raise SchemaVersionError(f"Invalid project {kind} uniqueness index.")
-    cleanup = conn.execute(
-        "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='remove_deleted_chat_projects'"
-    ).fetchone()
-    if cleanup is None or " ".join(cleanup[0].split()) != (
-        "CREATE TRIGGER remove_deleted_chat_projects AFTER UPDATE OF status ON chat "
-        "WHEN NEW.status = 'deleted' BEGIN DELETE FROM control_project_item WHERE chat_id = NEW.chat_id; END"
-    ):
-        raise SchemaVersionError("Invalid project cleanup for deleted chats.")
-
-    for tbl, snippets in _REQUIRED_DDL_SNIPPETS.items():
-        ddl_sql = actual_tables[tbl]
-        for snippet in snippets:
-            if snippet not in ddl_sql:
-                raise SchemaVersionError(
-                    f"Database '{db_path}' table '{tbl}' is missing required v15 constraint '{snippet}'."
+    actual = _structure(conn)
+    expected = _expected_structure()
+    for kind, name in sorted(actual.keys() | expected.keys()):
+        if actual.get((kind, name)) != expected.get((kind, name)):
+            detail = (
+                "project cleanup trigger"
+                if name == "remove_deleted_chat_projects"
+                else (
+                    "project uniqueness index"
+                    if name.startswith("uq_project_")
+                    else kind
                 )
+            )
+            raise SchemaVersionError(f"Invalid v16 {detail} {name} in '{db_path}'.")
 
 
 class SqliteTransactionManager:
-    """Creates short-lived, thread-safe WAL connections with explicit BEGIN IMMEDIATE write locks."""
+    """Owns bounded, exclusively borrowed readers and a FIFO WAL writer."""
 
     def __init__(self, config: SqliteDatabaseConfig) -> None:
         self._config = config
         self._config.database_path.parent.mkdir(parents=True, exist_ok=True)
         self._initialize_schema()
+        self._condition = threading.Condition()
+        self._readers: list[sqlite3.Connection] = []
+        self._writer: sqlite3.Connection | None = None
+        self._writing = False
+        self._borrowed_reads = 0
+        self._waiters: deque[object] = deque()
+        self._local = threading.local()
+        self._closing = False
+        self._closed = False
+        self._pending = threading.BoundedSemaphore(config.queue_limit)
+        self._executor = ThreadPoolExecutor(
+            max_workers=config.read_connections + 1, thread_name_prefix="StarLink-DB"
+        )
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(
@@ -323,17 +184,19 @@ class SqliteTransactionManager:
             isolation_level=None,
             check_same_thread=False,
         )
-        conn.row_factory = sqlite3.Row
-        conn.execute(f"PRAGMA busy_timeout = {int(self._config.busy_timeout_ms)}")
-        conn.execute("PRAGMA foreign_keys = ON")
-        conn.execute("PRAGMA journal_mode = WAL")
-        conn.execute("PRAGMA synchronous = NORMAL")
-        return conn
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("PRAGMA synchronous = NORMAL")
+            return conn
+        except BaseException:
+            conn.close()
+            raise
 
     def _initialize_schema(self) -> None:
         ddl = _SCHEMA_PATH.read_text(encoding="utf-8")
         db_path = self._config.database_path
-        # If a non-empty database file already exists, verify v15 schema integrity
+        # If a non-empty database file already exists, verify v16 schema integrity
         # via a strictly READ-ONLY connection BEFORE enabling WAL mode so
         # incompatible or corrupted databases are refused with ZERO bytes modified!
         if db_path.exists() and db_path.stat().st_size > 0:
@@ -363,6 +226,7 @@ class SqliteTransactionManager:
 
         conn = self._connect()
         try:
+            conn.execute("PRAGMA journal_mode = WAL")
             existing_tables = conn.execute(
                 "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
             ).fetchall()
@@ -381,32 +245,193 @@ class SqliteTransactionManager:
         finally:
             conn.close()
 
-    @contextmanager
-    def read(self) -> Iterator[SqliteUnitOfWork]:
-        conn = self._connect()
-        try:
-            conn.execute("BEGIN DEFERRED")
-            try:
-                yield SqliteUnitOfWork(conn)
-            finally:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK")
-        finally:
-            conn.close()
+    def _check_open(self) -> None:
+        if self._closing:
+            raise DomainError(
+                DomainErrorCode.SERVICE_SHUTTING_DOWN, "Database is shutting down."
+            )
+
+    @staticmethod
+    def _busy() -> DomainError:
+        return DomainError(
+            DomainErrorCode.RUNTIME_BUSY,
+            "Database admission is busy. Retry the same operation.",
+            details={"retryable": True},
+        )
+
+    def _check_admission(self, deadline: float) -> None:
+        self._check_open()
+        cancelled = getattr(self._local, "cancelled", None)
+        if cancelled is not None and cancelled.is_set():
+            raise CancelledError()
+        if time.monotonic() >= deadline:
+            raise self._busy()
+
+    def _reserve(self, write: bool, deadline: float) -> sqlite3.Connection | None:
+        if getattr(self._local, "borrowing", False):
+            raise RuntimeError(
+                "Nested transactions are forbidden. Pass the current UnitOfWork."
+            )
+        with self._condition:
+            self._check_admission(deadline)
+            if write:
+                if len(self._waiters) >= self._config.queue_limit:
+                    raise self._busy()
+                ticket = object()
+                self._waiters.append(ticket)
+                try:
+                    while self._writing or self._waiters[0] is not ticket:
+                        self._condition.wait(deadline - time.monotonic())
+                        self._check_admission(deadline)
+                    self._writing = True
+                    conn, self._writer = self._writer, None
+                finally:
+                    self._waiters.remove(ticket)
+                    if not self._writing:
+                        self._condition.notify_all()
+            else:
+                while self._borrowed_reads == self._config.read_connections:
+                    self._condition.wait(deadline - time.monotonic())
+                    self._check_admission(deadline)
+                self._borrowed_reads += 1
+                conn = self._readers.pop() if self._readers else None
+            self._local.borrowing = True
+            return conn
 
     @contextmanager
-    def write(self) -> Iterator[SqliteUnitOfWork]:
-        conn = self._connect()
+    def _transaction(self, write: bool) -> Iterator[SqliteUnitOfWork]:
+        deadline = getattr(self._local, "deadline", None)
+        if deadline is None:
+            deadline = time.monotonic() + self._config.busy_timeout_ms / 1000
+        conn = self._reserve(write, deadline)
+        discard = False
         try:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                yield SqliteUnitOfWork(conn)
-            except BaseException:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK")
-                raise
+            if conn is None:
+                conn = self._connect()
+                if not write:
+                    conn.execute("PRAGMA query_only = ON")
+            self._check_admission(deadline)
+            if write:
+                # Include queue time in the SQLite writer-lock budget.
+                remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
+                conn.execute(f"PRAGMA busy_timeout = {remaining_ms}")
+                conn.execute("BEGIN IMMEDIATE")
             else:
-                if conn.in_transaction:
-                    conn.execute("COMMIT")
+                conn.execute("BEGIN DEFERRED")
+            self._check_admission(deadline)
+            yield SqliteUnitOfWork(conn)
+            if write:
+                conn.execute("COMMIT")
+        except sqlite3.DatabaseError as exc:
+            discard = not isinstance(exc, sqlite3.IntegrityError)
+            if getattr(exc, "sqlite_errorcode", 0) & 255 in (
+                sqlite3.SQLITE_BUSY,
+                sqlite3.SQLITE_LOCKED,
+            ):
+                raise self._busy() from exc
+            raise
         finally:
-            conn.close()
+            try:
+                if conn is not None and conn.in_transaction:
+                    conn.execute("ROLLBACK")
+            except BaseException:
+                discard = True
+                raise
+            finally:
+                with self._condition:
+                    self._local.borrowing = False
+                    if write:
+                        self._writing = False
+                    else:
+                        self._borrowed_reads -= 1
+                    try:
+                        if conn is not None:
+                            if discard or self._closing:
+                                conn.close()
+                            elif write:
+                                self._writer = conn
+                            else:
+                                self._readers.append(conn)
+                    finally:
+                        if (
+                            write
+                            or self._closing
+                            or self._borrowed_reads == self._config.read_connections - 1
+                        ):
+                            self._condition.notify_all()
+
+    def read(self) -> AbstractContextManager[SqliteUnitOfWork]:
+        return self._transaction(False)
+
+    def write(self) -> AbstractContextManager[SqliteUnitOfWork]:
+        return self._transaction(True)
+
+    async def run(self, operation: Callable[[], T]) -> T:
+        """Run a synchronous database operation off-loop; no connection crosses await."""
+        cancel = threading.Event()
+        deadline = time.monotonic() + self._config.busy_timeout_ms / 1000
+
+        def execute() -> T:
+            self._local.cancelled = cancel
+            self._local.deadline = deadline
+            try:
+                self._check_admission(deadline)
+                return operation()
+            finally:
+                del self._local.cancelled, self._local.deadline
+
+        loop = asyncio.get_running_loop()
+        with self._condition:
+            self._check_open()
+            if not self._pending.acquire(blocking=False):
+                raise self._busy()
+            try:
+                future = self._executor.submit(execute)
+            except BaseException:
+                self._pending.release()
+                raise
+            future.add_done_callback(lambda _: self._pending.release())
+        result = asyncio.wrap_future(future, loop=loop)
+        try:
+            return await asyncio.shield(result)
+        except asyncio.CancelledError:
+            cancel.set()
+            future.cancel()
+            with self._condition:
+                self._condition.notify_all()
+            # Even repeated cancellation cannot detach an already admitted commit.
+            while not result.done():
+                try:
+                    await asyncio.shield(result)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+            if result.done() and not result.cancelled():
+                result.exception()
+            raise
+
+    def close(self) -> None:
+        if getattr(self._local, "borrowing", False):
+            raise RuntimeError("Cannot close a database from inside a transaction.")
+        with self._condition:
+            if self._closing:
+                self._condition.wait_for(lambda: self._closed)
+                return
+            self._closing = True
+            self._condition.notify_all()
+        try:
+            self._executor.shutdown(wait=True)
+            with self._condition:
+                self._condition.wait_for(
+                    lambda: not self._writing and not self._borrowed_reads
+                )
+                while self._readers:
+                    self._readers.pop().close()
+                if self._writer is not None:
+                    self._writer.close()
+                    self._writer = None
+        finally:
+            with self._condition:
+                self._closed = True
+                self._condition.notify_all()

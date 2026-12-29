@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from multi_agent_mcp.domain.model.delivery import InputEvidence
+from multi_agent_mcp.domain.model.delivery import DeliveryStatus, DispatchHistory
 from multi_agent_mcp.interfaces.desktop.api_client import DesktopApiClient
 from multi_agent_mcp.interfaces.desktop.sse_worker import (
     AsyncTaskDispatcher,
@@ -31,6 +31,10 @@ from multi_agent_mcp.interfaces.desktop.theme import (
     make_table_item,
     plain_label,
     style_table,
+)
+from multi_agent_mcp.interfaces.desktop.views.delivery_diagnostics import (
+    DeliveryTaskDiagnostics,
+    validate_delivery_tasks_response,
 )
 
 
@@ -49,6 +53,7 @@ class OutboxView(QWidget):
         self._api = api
         self._dispatcher = dispatcher
         self._tasks: list[dict[str, Any]] = []
+        self._parsed_tasks: list[DeliveryTaskDiagnostics] = []
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 16, 16, 16)
@@ -61,15 +66,8 @@ class OutboxView(QWidget):
 
         self._status_filter = QComboBox()
         self._status_filter.addItem("全部状态", "")
-        for st in (
-            "pending",
-            "claimed",
-            "retry_wait",
-            "delivered",
-            "cancelled",
-            "dead_letter",
-        ):
-            self._status_filter.addItem(st, st)
+        for st in DeliveryStatus:
+            self._status_filter.addItem(st.value, st.value)
         self._status_filter.currentIndexChanged.connect(self.refresh)
         top.addWidget(self._status_filter)
 
@@ -86,37 +84,39 @@ class OutboxView(QWidget):
 
         root.addWidget(
             plain_label(
-                "诊断视图展示三路持久化投递任务（chat_messages / group_invitation / approval_result）、投递时机 (next/later) 与脱敏终止原因。",
+                "展示持久化投递任务、外发历史与结局分类；取消非失败，死信区分未送达、结果未知与证据不足。",
                 object_name="Muted",
                 word_wrap=True,
             )
         )
 
-        self._table = QTableWidget(0, 9)
+        self._table = QTableWidget(0, 10)
         self._table.setHorizontalHeaderLabels(
             [
                 "Delivery ID",
                 "Chat / 审批单号",
                 "Target Session",
-                "状态",
+                "状态 / 结局",
                 "时机",
                 "阶段",
                 "类型",
                 "序号区间",
                 "尝试",
+                "外发历史",
             ]
         )
         style_table(self._table)
         configure_table_columns(
             self._table,
             [
-                ("interactive", 148),
-                ("interactive", 172),
-                ("interactive", 148),
+                ("interactive", 104),
+                ("interactive", 118),
+                ("interactive", 98),
                 ("contents", None),
                 ("contents", None),
                 ("contents", None),
-                ("interactive", 125),
+                ("interactive", 112),
+                ("contents", None),
                 ("contents", None),
                 ("stretch", None),
             ],
@@ -136,29 +136,27 @@ class OutboxView(QWidget):
     def refresh(self) -> None:
         st = str(self._status_filter.currentData() or "") or None
 
-        def _work() -> dict[str, Any]:
-            return self._api.list_delivery_tasks(status=st, limit=100)
+        def _work() -> tuple[list[dict[str, Any]], list[DeliveryTaskDiagnostics]]:
+            res = self._api.list_delivery_tasks(status=st, limit=100)
+            return validate_delivery_tasks_response(res, context="投递 Outbox")
 
-        def _ok(res: dict[str, Any]) -> None:
-            _status_tones = {
-                "delivered": "ok",
-                "claimed": "info",
-                "pending": "warn",
-                "retry_wait": "warn",
-                "待核实": "warn",
-                "dead_letter": "danger",
-                "cancelled": "muted",
-            }
+        def _ok(
+            pair: tuple[list[dict[str, Any]], list[DeliveryTaskDiagnostics]],
+        ) -> None:
+            tasks, parsed = pair
             prev_row = self._table.currentRow()
             prev_id = (
                 str(self._tasks[prev_row].get("delivery_id") or "")
                 if 0 <= prev_row < len(self._tasks)
                 else ""
             )
-            self._tasks = list(res.get("tasks") or [])
+            self._tasks = tasks
+            self._parsed_tasks = parsed
             self._table.setRowCount(len(self._tasks))
             restore_row = -1
-            for r, t in enumerate(self._tasks):
+            for r, (t, diag) in enumerate(
+                zip(self._tasks, self._parsed_tasks, strict=True)
+            ):
                 did = str(t.get("delivery_id") or "")
                 if prev_id and did == prev_id:
                     restore_row = r
@@ -188,15 +186,14 @@ class OutboxView(QWidget):
                 self._table.setItem(
                     r, 2, make_table_item(target_sid, tooltip=target_sid, mono=True)
                 )
-                status = str(t.get("status") or "")
-                proof = (t.get("ack_payload") or {}).get("input_evidence")
-                if (
-                    status == "claimed"
-                    and proof == InputEvidence.AWAITING_CONFIRMATION.value
-                ):
-                    status = "待核实"
                 self._table.setItem(
-                    r, 3, make_status_item(status, _status_tones.get(status, "muted"))
+                    r,
+                    3,
+                    make_status_item(
+                        diag.status_label,
+                        diag.status_tone,
+                        tooltip=diag.summary,
+                    ),
                 )
                 self._table.setItem(
                     r,
@@ -210,7 +207,7 @@ class OutboxView(QWidget):
                     r,
                     5,
                     make_table_item(
-                        str(t.get("dispatch_phase") or "-"),
+                        diag.dispatch_phase.value,
                         align=Qt.AlignmentFlag.AlignCenter,
                     ),
                 )
@@ -238,12 +235,25 @@ class OutboxView(QWidget):
                         align=Qt.AlignmentFlag.AlignCenter,
                     ),
                 )
+                self._table.setItem(
+                    r,
+                    9,
+                    make_table_item(
+                        diag.dispatch_history_label,
+                        tooltip=diag.summary,
+                        muted=(diag.dispatch_history is DispatchHistory.NONE),
+                    ),
+                )
             if self._tasks:
                 target_row = restore_row if restore_row >= 0 else 0
                 self._table.setCurrentCell(target_row, 0)
             self._on_row_changed(self._table.currentRow(), 0, -1, 0)
 
         def _err(exc: BaseException) -> None:
+            self._tasks = []
+            self._parsed_tasks = []
+            self._table.setRowCount(0)
+            self._btn_reset_cb.setEnabled(False)
             self.diagnostic_view.setPlainText(f"加载失败：{format_client_error(exc)}")
 
         self._dispatcher.submit(_work, on_success=_ok, on_error=_err)
@@ -251,6 +261,7 @@ class OutboxView(QWidget):
     def _on_row_changed(self, row: int, _col: int, _pr: int, _pc: int) -> None:
         if 0 <= row < len(self._tasks):
             t = self._tasks[row]
+            diag = self._parsed_tasks[row] if row < len(self._parsed_tasks) else None
             has_chat = bool(t.get("chat_id"))
             self._btn_reset_cb.setEnabled(has_chat)
             self._btn_reset_cb.setToolTip(
@@ -258,23 +269,42 @@ class OutboxView(QWidget):
                 if has_chat
                 else "审批结果投递 (approval_result) 不属于任何聊天，无群唤醒冷却可重置。"
             )
-            payload = {
-                "ack_payload": t.get("ack_payload"),
-                "approval_request_id": t.get("approval_request_id"),
-                "available_at": format_ts_ms(t.get("available_at_ms")),
-                "chat_id": t.get("chat_id"),
-                "claimed_by_runtime_id": t.get("claimed_by_runtime_id"),
-                "delivery_guarantee": t.get("delivery_guarantee"),
+            payload: dict[str, Any] = {
+                "status": diag.status.value if diag else t.get("status"),
+                **({"status_summary": diag.summary} if diag is not None else {}),
+                "dispatch_history": (
+                    diag.dispatch_history.value if diag else t.get("dispatch_history")
+                ),
+                **(
+                    {"dispatch_history_label": diag.dispatch_history_label}
+                    if diag is not None
+                    else {}
+                ),
+                "failure_outcome": (
+                    diag.failure_outcome if diag else t.get("failure_outcome")
+                ),
+                **(
+                    {"failure_outcome_label": diag.failure_outcome_label}
+                    if diag is not None
+                    else {}
+                ),
                 "delivery_id": t.get("delivery_id"),
                 "delivery_kind": t.get("delivery_kind"),
                 "delivery_timing": t.get("delivery_timing"),
-                "diagnostic": t.get("diagnostic"),
-                "dispatch_phase": t.get("dispatch_phase"),
-                "dispatch_started_at": format_ts_ms(t.get("dispatch_started_at_ms")),
+                "dispatch_phase": (
+                    diag.dispatch_phase.value if diag else t.get("dispatch_phase")
+                ),
+                "chat_id": t.get("chat_id"),
+                "approval_request_id": t.get("approval_request_id"),
                 "frozen_end_sequence": t.get("frozen_end_sequence"),
-                "input_uuid": t.get("input_uuid"),
-                "status": t.get("status"),
+                "diagnostic": t.get("diagnostic"),
+                "ack_payload": t.get("ack_payload"),
+                "available_at": format_ts_ms(t.get("available_at_ms")),
+                "dispatch_started_at": format_ts_ms(t.get("dispatch_started_at_ms")),
                 "updated_at": format_ts_ms(t.get("updated_at_ms")),
+                "claimed_by_runtime_id": t.get("claimed_by_runtime_id"),
+                "delivery_guarantee": t.get("delivery_guarantee"),
+                "input_uuid": t.get("input_uuid"),
             }
             self.diagnostic_view.setPlainText(
                 json.dumps(payload, ensure_ascii=False, indent=2)

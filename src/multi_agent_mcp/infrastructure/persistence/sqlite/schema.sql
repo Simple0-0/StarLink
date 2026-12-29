@@ -1,4 +1,4 @@
--- Standalone Multi-Agent MCP Service SQLite Schema v15 (20 tables)
+-- Standalone Multi-Agent MCP Service SQLite Schema v16 (20 tables)
 
 PRAGMA foreign_keys = ON;
 
@@ -226,7 +226,6 @@ CREATE TABLE IF NOT EXISTS member_delivery_state (
     binding_status TEXT NOT NULL CHECK (binding_status IN ('active', 'released')),
     notification_mode TEXT NOT NULL CHECK (notification_mode IN ('all_messages', 'mentions_only', 'manual_only')),
     delivered_through_sequence INTEGER NOT NULL CHECK (delivered_through_sequence >= joined_after_sequence),
-    notified_scan_sequence INTEGER NOT NULL CHECK (notified_scan_sequence >= joined_after_sequence),
     version INTEGER NOT NULL DEFAULT 0 CHECK (version >= 0),
     created_at_ms INTEGER NOT NULL CHECK (created_at_ms > 0),
     updated_at_ms INTEGER NOT NULL CHECK (updated_at_ms >= created_at_ms),
@@ -295,7 +294,7 @@ CREATE TABLE IF NOT EXISTS chat_message (
     sent_at_ms INTEGER NOT NULL CHECK (sent_at_ms > 0),
     UNIQUE (chat_id, event_sequence)
 );
-CREATE INDEX IF NOT EXISTS idx_chat_message_chat_seq ON chat_message(chat_id, event_sequence);
+CREATE INDEX IF NOT EXISTS idx_chat_message_chat_seq_sender ON chat_message(chat_id, event_sequence, sender_member_id);
 
 CREATE TABLE IF NOT EXISTS chat_attachment (
     attachment_id INTEGER PRIMARY KEY,
@@ -317,7 +316,6 @@ CREATE TABLE IF NOT EXISTS chat_attachment (
     UNIQUE (message_id, ordinal)
 );
 CREATE INDEX IF NOT EXISTS idx_chat_attachment_chat ON chat_attachment(chat_id, status);
-CREATE INDEX IF NOT EXISTS idx_chat_attachment_message ON chat_attachment(message_id, ordinal);
 
 CREATE TABLE IF NOT EXISTS blob_cleanup_outbox (
     cleanup_id INTEGER PRIMARY KEY,
@@ -436,6 +434,7 @@ CREATE TABLE IF NOT EXISTS delivery_task (
     claimed_by_runtime_id TEXT NULL,
     input_uuid TEXT NULL UNIQUE,
     lease_expires_at_ms INTEGER NULL,
+    dispatch_history TEXT NOT NULL CHECK (dispatch_history IN ('none','intent_recorded','unknown')),
     dispatch_phase TEXT NOT NULL DEFAULT 'not_started' CHECK (dispatch_phase IN ('not_started', 'dispatching', 'confirmed')),
     dispatch_started_at_ms INTEGER NULL CHECK (dispatch_started_at_ms IS NULL OR dispatch_started_at_ms > 0),
     attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
@@ -487,6 +486,7 @@ CREATE TABLE IF NOT EXISTS delivery_task (
         )
     ),
     CHECK (status <> 'retry_wait' OR attempts >= 1),
+    CHECK (dispatch_history = 'intent_recorded' OR (dispatch_phase = 'not_started' AND status <> 'delivered')),
     CHECK (
         (frozen_message_ids_json IS NULL AND frozen_end_sequence IS NULL) OR
         (frozen_message_ids_json IS NOT NULL AND frozen_end_sequence IS NOT NULL)
@@ -499,7 +499,10 @@ CREATE TABLE IF NOT EXISTS delivery_task (
 CREATE UNIQUE INDEX IF NOT EXISTS uq_delivery_task_approval_request
     ON delivery_task(approval_request_id)
     WHERE delivery_kind = 'approval_result';
-CREATE INDEX IF NOT EXISTS idx_delivery_task_claimable ON delivery_task(status, available_at_ms, lease_expires_at_ms, created_at_ms);
+CREATE INDEX IF NOT EXISTS idx_delivery_task_due ON delivery_task(available_at_ms, created_at_ms)
+    WHERE status IN ('pending','retry_wait');
+CREATE INDEX IF NOT EXISTS idx_delivery_task_expired_claims ON delivery_task(lease_expires_at_ms, created_at_ms)
+    WHERE status='claimed';
 CREATE INDEX IF NOT EXISTS idx_delivery_task_session_claimed ON delivery_task(target_session_id, status, claimed_by_runtime_id, lease_expires_at_ms);
 CREATE INDEX IF NOT EXISTS idx_delivery_task_member_epoch ON delivery_task(chat_id, target_member_id, joined_after_sequence, status, frozen_end_sequence);
 

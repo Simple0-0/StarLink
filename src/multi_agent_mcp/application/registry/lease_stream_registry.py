@@ -42,6 +42,10 @@ class ActiveLeaseStream:
     last_consumed_seq: int = -1
     last_consumed_rotate: bool | None = None
     last_consumed_receipt: dict[str, Any] | None = None
+    # This lock is local to renew callers. Heartbeats and disconnects never wait on SQLite.
+    renewal_lock: threading.Lock = field(
+        default_factory=threading.Lock, repr=False, compare=False
+    )
 
 
 class LeaseStreamRegistry:
@@ -131,7 +135,12 @@ class LeaseStreamRegistry:
         """
         with self._lock:
             stream = self._streams.get(lease_id)
-            if stream is None or self._shutting_down:
+            if (
+                stream is None
+                or self._shutting_down
+                or stream.evict_reason is not None
+                or stream.lease_expires_at_ms <= now_ms()
+            ):
                 return "invalid", None
 
             matched = False

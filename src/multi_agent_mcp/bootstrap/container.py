@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from typing import Any
 
@@ -50,7 +51,7 @@ from multi_agent_mcp.application.registry.approval_handlers import (
     CancelApprovalRequestHandler,
     GetControlApprovalDetailHandler,
     ListControlApprovalsHandler,
-    ListMyApprovalRequestsHandler,
+    MyApprovalRequestsHandler,
     ProbeApprovalDraftHandler,
     RejectRequestHandler,
     SubmitApprovalRequestHandler,
@@ -111,9 +112,15 @@ from multi_agent_mcp.application.registry.project_handlers import (
 )
 from multi_agent_mcp.application.runtime_interaction import RuntimeInteractionService
 from multi_agent_mcp.bootstrap.settings import ServiceSettings
-from multi_agent_mcp.domain.canonical import now_ms, require_single_line_name
-from multi_agent_mcp.domain.model.chat import ChatKind
+from multi_agent_mcp.domain.canonical import (
+    format_entity_id,
+    now_ms,
+    parse_entity_id,
+    require_single_line_name,
+)
+from multi_agent_mcp.domain.model.chat import Chat, ChatKind
 from multi_agent_mcp.domain.model.common import MonotonicIdGenerator
+from multi_agent_mcp.domain.model.invitation import ChatInvitation, InvitationStatus
 from multi_agent_mcp.domain.model.operator import OperatorCredential, OperatorStatus
 from multi_agent_mcp.domain.policy.history_visibility_policy import (
     HistoryVisibilityPolicy,
@@ -134,6 +141,7 @@ class ApplicationContainer:
     """Explicitly wires all @Singleton services and manages reverse-order graceful shutdown."""
 
     def __init__(self, settings: ServiceSettings) -> None:
+        self._close_task: asyncio.Task[None] | None = None
         self.settings = settings
         self.policy = settings.security_policy
         self.ids = MonotonicIdGenerator()
@@ -157,21 +165,25 @@ class ApplicationContainer:
 
         # Registry, Operator & AccessTicket Handlers
         self.register_agent = RegisterAgentHandler(
+            on_committed=self._directory_updated,
             tx=self.tx,
             ids=self.ids,
             idempotency=self.idempotency,
             policy=self.policy,
         )
         self.update_agent = UpdateAgentHandler(
+            on_committed=self._directory_updated,
             idempotency=self.idempotency,
             qualifier=self.qualifier,
             policy=self.policy,
         )
         self.set_agent_status = SetAgentStatusHandler(
+            on_committed=self._directory_updated,
             idempotency=self.idempotency,
             qualifier=self.qualifier,
         )
         self.delete_agent = DeleteAgentHandler(
+            on_committed=self._subjects_removed,
             idempotency=self.idempotency,
             qualifier=self.qualifier,
             policy=self.policy,
@@ -186,6 +198,7 @@ class ApplicationContainer:
             secret_references=settings.secret_references,
         )
         self.create_session = CreateSessionHandler(
+            on_committed=self._directory_updated,
             ids=self.ids,
             idempotency=self.idempotency,
             qualifier=self.qualifier,
@@ -201,6 +214,7 @@ class ApplicationContainer:
             on_approval_updated=self._approval_updated_callback,
         )
         self.update_session = UpdateSessionHandler(
+            on_committed=self._directory_updated,
             idempotency=self.idempotency,
             qualifier=self.qualifier,
             policy=self.policy,
@@ -212,6 +226,7 @@ class ApplicationContainer:
             idempotency=self.idempotency,
         )
         self.delete_session = DeleteSessionHandler(
+            on_committed=self._subjects_removed,
             idempotency=self.idempotency,
             qualifier=self.qualifier,
         )
@@ -221,8 +236,12 @@ class ApplicationContainer:
             qualifier=self.qualifier,
             policy=self.policy,
         )
-        self.revoke_ticket = RevokeTicketHandler(idempotency=self.idempotency)
-        self.delete_ticket = DeleteTicketHandler(idempotency=self.idempotency)
+        self.revoke_ticket = RevokeTicketHandler(
+            on_committed=self.ticket_revoked, idempotency=self.idempotency
+        )
+        self.delete_ticket = DeleteTicketHandler(
+            on_committed=self._directory_updated, idempotency=self.idempotency
+        )
 
         # Operator Credential (`mao1.`) Handlers
         self.create_operator = CreateOperatorHandler(idempotency=self.idempotency)
@@ -231,21 +250,26 @@ class ApplicationContainer:
 
         # Agent Enrollment (`mae1.`) & Lease Stream Handlers
         self.issue_enrollment_token = IssueEnrollmentTokenHandler(
+            on_committed=self._directory_updated,
             idempotency=self.idempotency,
             qualifier=self.qualifier,
             policy=self.policy,
         )
         self.list_enrollment_tokens = ListEnrollmentTokensHandler(tx=self.tx)
         self.update_enrollment_token = UpdateEnrollmentTokenHandler(
+            on_committed=self._directory_updated,
             idempotency=self.idempotency,
         )
         self.rotate_enrollment_token = RotateEnrollmentTokenHandler(
+            on_committed=self._credentials_changed,
             idempotency=self.idempotency,
         )
         self.revoke_enrollment_token = RevokeEnrollmentTokenHandler(
+            on_committed=self._credentials_changed,
             idempotency=self.idempotency,
         )
         self.delete_enrollment_token = DeleteEnrollmentTokenHandler(
+            on_committed=self._credentials_changed,
             idempotency=self.idempotency,
         )
         self.lease_stream_registry = LeaseStreamRegistry()
@@ -265,7 +289,7 @@ class ApplicationContainer:
             ReclaimOrphanedEnrollmentLeasesHandler(tx=self.tx)
         )
         self.reset_session_resume_secret = ResetSessionResumeSecretHandler(
-            idempotency=self.idempotency
+            on_committed=self._credentials_changed, idempotency=self.idempotency
         )
 
         # Runtime Inspection & Probing
@@ -279,6 +303,7 @@ class ApplicationContainer:
             secret_references=settings.secret_references,
         )
         self.import_conversation = ImportConversationHandler(
+            on_committed=self._directory_updated,
             tx=self.tx,
             idempotency=self.idempotency,
             qualifier=self.qualifier,
@@ -304,7 +329,7 @@ class ApplicationContainer:
             idempotency=self.idempotency,
             policy=self.policy,
         )
-        self.list_my_approvals = ListMyApprovalRequestsHandler(tx=self.tx)
+        self.my_requests = MyApprovalRequestsHandler(tx=self.tx)
         self.list_control_approvals = ListControlApprovalsHandler(tx=self.tx)
         self.get_control_approval_detail = GetControlApprovalDetailHandler(
             tx=self.tx,
@@ -317,6 +342,7 @@ class ApplicationContainer:
             native_import=self.import_conversation,
         )
         self.approve_request = ApproveRequestHandler(
+            on_committed=self._directory_updated,
             tx=self.tx,
             idempotency=self.idempotency,
             policy=self.policy,
@@ -385,11 +411,13 @@ class ApplicationContainer:
             policy=self.policy,
         )
         self.update_chat = UpdateChatHandler(
+            on_committed=self._chat_directory_changed,
             idempotency=self.idempotency,
             qualifier=self.qualifier,
             guard=self.permission_guard,
         )
         self.delete_chat = DeleteChatHandler(
+            on_committed=self._chat_directory_changed,
             tx=self.tx,
             ids=self.ids,
             idempotency=self.idempotency,
@@ -398,6 +426,8 @@ class ApplicationContainer:
             blobs=self.blobs,
         )
         self.control_group_governance = ControlPlaneGroupGovernanceHandler(
+            on_transfer=self._owner_transferred,
+            on_dissolve=self._group_dissolved,
             tx=self.tx,
             ids=self.ids,
             idempotency=self.idempotency,
@@ -406,6 +436,7 @@ class ApplicationContainer:
 
         # Invitation Handlers
         self.send_invitation = SendInvitationHandler(
+            on_committed=self._invitation_changed,
             ids=self.ids,
             idempotency=self.idempotency,
             qualifier=self.qualifier,
@@ -417,11 +448,13 @@ class ApplicationContainer:
             qualifier=self.qualifier,
         )
         self.respond_invitation = RespondInvitationHandler(
+            on_committed=self._invitation_changed,
             ids=self.ids,
             idempotency=self.idempotency,
             qualifier=self.qualifier,
         )
         self.cancel_invitation = CancelInvitationHandler(
+            on_committed=self._invitation_changed,
             idempotency=self.idempotency,
             qualifier=self.qualifier,
             guard=self.permission_guard,
@@ -429,21 +462,25 @@ class ApplicationContainer:
 
         # Membership Handlers
         self.update_self_member = UpdateSelfMemberHandler(
+            on_committed=self._chat_updated,
             idempotency=self.idempotency,
             qualifier=self.qualifier,
             guard=self.permission_guard,
         )
         self.leave_chat = LeaveChatHandler(
+            on_committed=self._chat_directory_changed,
             idempotency=self.idempotency,
             qualifier=self.qualifier,
             guard=self.permission_guard,
         )
         self.update_member = UpdateMemberHandler(
+            on_committed=self._chat_updated,
             idempotency=self.idempotency,
             qualifier=self.qualifier,
             guard=self.permission_guard,
         )
         self.remove_member = RemoveMemberHandler(
+            on_committed=self._chat_directory_changed,
             idempotency=self.idempotency,
             qualifier=self.qualifier,
             guard=self.permission_guard,
@@ -451,12 +488,14 @@ class ApplicationContainer:
 
         # Messaging & Attachment Read Handlers
         self.read_history = ReadHistoryHandler(
+            on_read=self._member_read,
             tx=self.tx,
             qualifier=self.qualifier,
             guard=self.permission_guard,
             visibility=self.visibility_policy,
         )
         self.send_message = SendMessageHandler(
+            on_committed=self._message_posted,
             tx=self.tx,
             ids=self.ids,
             idempotency=self.idempotency,
@@ -500,6 +539,27 @@ class ApplicationContainer:
         )
         self._rebind_approval_notifiers()
 
+    def ticket_revoked(self, ticket_id: str) -> None:
+        self.read_history.waiters.notify(ticket_id=ticket_id)
+        if self.ui_event_broker:
+            self.ui_event_broker.publish_ticket_revoked(ticket_id)
+
+    def _credentials_changed(self, ticket_ids: tuple[str, ...]) -> None:
+        for ticket_id in ticket_ids:
+            self.ticket_revoked(ticket_id)
+        self._directory_updated()
+
+    def _subjects_removed(
+        self, ticket_ids: tuple[str, ...], chats: tuple[str, ...]
+    ) -> None:
+        if self.ui_event_broker:
+            for chat in chats:
+                cid = parse_entity_id(chat, entity_kind="chat")
+                # Invitations exist exclusively on groups.
+                self.ui_event_broker.publish_invitation_updated(chat_id=cid)
+                self.ui_event_broker.publish_workspace_group_updated(cid)
+        self._credentials_changed(ticket_ids)
+
     def _directory_updated(self) -> None:
         if self.ui_event_broker is not None:
             self.ui_event_broker.publish_directory_updated()
@@ -521,6 +581,61 @@ class ApplicationContainer:
                 broker.publish_delivery_updated(chat_id)
         if kind is ChatKind.GROUP or self.policy.allow_control_plane_direct_chat_audit:
             broker.publish_workspace_group_updated(chat_id)
+
+    def _owner_transferred(self, chat_id: int) -> None:
+        if self.ui_event_broker:
+            self.ui_event_broker.publish_chat_updated(chat_id)
+            self.ui_event_broker.publish_workspace_group_updated(chat_id)
+
+    def _group_dissolved(self, chat_id: int) -> None:
+        self.read_history.waiters.notify(chat_id=chat_id)
+        if self.ui_event_broker:
+            self.ui_event_broker.publish_directory_updated(chat_id=chat_id)
+            self.ui_event_broker.publish_workspace_group_updated(chat_id)
+
+    def _chat_updated(self, chat: Chat) -> None:
+        self.read_history.waiters.notify(chat_id=chat.chat_id)
+        if self.ui_event_broker:
+            self.ui_event_broker.publish_chat_updated(chat.chat_id)
+            self._member_read(chat.chat_kind, chat.chat_id)
+
+    def _chat_directory_changed(self, chat: Chat) -> None:
+        self._chat_updated(chat)
+        if self.ui_event_broker and chat.chat_kind is ChatKind.GROUP:
+            self.ui_event_broker.publish_directory_updated(chat_id=chat.chat_id)
+
+    def _message_posted(self, chat: Chat) -> None:
+        self._chat_updated(chat)
+        if self.ui_event_broker and (
+            chat.chat_kind is ChatKind.GROUP
+            or self.policy.allow_control_plane_direct_chat_audit
+        ):
+            self.ui_event_broker.publish_delivery_updated(chat.chat_id)
+
+    def _invitation_changed(self, invite: ChatInvitation) -> None:
+        if invite.status is InvitationStatus.ACCEPTED:
+            self.read_history.waiters.notify(chat_id=invite.chat_id)
+        broker = self.ui_event_broker
+        if not broker:
+            return
+        broker.publish_invitation_updated(
+            chat_id=invite.chat_id,
+            target_agent_id=format_entity_id(
+                invite.target_principal.session_id_int, entity_kind="agent"
+            ),
+        )
+        broker.publish_chat_updated(invite.chat_id)
+        broker.publish_workspace_group_updated(invite.chat_id)
+        if invite.status is InvitationStatus.ACCEPTED:
+            broker.publish_directory_updated(chat_id=invite.chat_id)
+        if invite.status is InvitationStatus.PENDING:
+            broker.publish_delivery_updated(invite.chat_id)
+
+    def _member_read(self, kind: ChatKind, chat_id: int) -> None:
+        if self.ui_event_broker and (
+            kind is ChatKind.GROUP or self.policy.allow_control_plane_direct_chat_audit
+        ):
+            self.ui_event_broker.publish_workspace_group_updated(chat_id)
 
     def _projects_changed(self, kind: ChatKind | None) -> None:
         if (
@@ -653,6 +768,9 @@ class ApplicationContainer:
 
     def begin_shutdown(self, *, reason: str = "server_shutdown") -> None:
         """Pre-drain shutdown hook called BEFORE Uvicorn waits on active connections."""
+        self.read_history.waiters.shutdown()
+        if self.delivery_orchestrator is not None:
+            self.delivery_orchestrator.begin_shutdown()
         self.lease_stream_registry.begin_shutdown(reason=reason)
         self.lease_waiter_hub.wake_all()
         if self.ui_event_broker is not None and hasattr(
@@ -661,6 +779,20 @@ class ApplicationContainer:
             self.ui_event_broker.publish_server_shutdown()
 
     async def aclose(self) -> None:
+        if self._close_task is None:
+            self._close_task = asyncio.create_task(self._close_services())
+        if self._close_task.done():
+            self._close_task.result()
+        else:
+            await asyncio.shield(self._close_task)
+
+    async def _close_services(self) -> None:
+        try:
+            await self._drain()
+        finally:
+            await asyncio.to_thread(self.tx.close)
+
+    async def _drain(self) -> None:
         self.begin_shutdown(reason="server_shutdown")
         await self.execution_status.aclose()
         await self.runtime_interactions.shutdown()

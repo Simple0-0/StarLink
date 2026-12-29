@@ -1,13 +1,16 @@
-"""MCP Governance Middleware: uniform 8-tool catalog projection, Bearer auth, and strict per-action parameter whitelists."""
+"""MCP Governance Middleware: uniform catalog projection, Bearer auth, and strict per-action parameter whitelists."""
 
 from __future__ import annotations
 
 import copy
 import logging
+from dataclasses import dataclass
 from typing import Any
 
 from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
 from mcp.types import CallToolResult, ListToolsResult, TextContent
+from pydantic import BaseModel
+from pydantic import ValidationError as InputValidationError
 
 from multi_agent_mcp.application.common.caller import TicketAuthenticator
 from multi_agent_mcp.domain.canonical import canonical_json_str
@@ -42,11 +45,7 @@ def project_uniform_tool_descriptors(
             continue
         raw_schema = tool.get("inputSchema")
         if not isinstance(raw_schema, dict):
-            raw_schema = {
-                "type": "object",
-                "properties": {},
-                "additionalProperties": False,
-            }
+            raise RuntimeError(f"Missing input schema for {tname}")
         projected.append(
             {
                 "description": str(tool.get("description") or ""),
@@ -57,30 +56,94 @@ def project_uniform_tool_descriptors(
     return projected
 
 
+@dataclass(frozen=True, slots=True)
+class ActionFields:
+    """Fields specific to one action, before the common tool parameters are added."""
+
+    required: tuple[str, ...] = ()
+    optional: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ToolInputs:
+    """One compiled schema for checking raw calls before SDK coercion."""
+
+    required: frozenset[str]
+    allowed: frozenset[str]
+    model: type[BaseModel]
+
+    def errors(self, arguments: dict[str, Any]) -> str:
+        # The SDK pre-parses strings (including JSON objects) and coerces numbers.
+        # Enforce the published wire types against the original JSON before dispatch.
+        missing = self.required.difference(arguments)
+        invalid = {
+            name
+            for name in self.allowed.intersection(arguments)
+            if arguments[name] is None
+        }
+        try:
+            self.model.model_validate(arguments, strict=True)
+        except InputValidationError as exc:
+            for error in exc.errors(include_url=False, include_input=False):
+                loc = error["loc"]
+                if loc and loc[0] in self.allowed and loc[0] not in missing:
+                    invalid.add(".".join(map(str, loc)))
+        return ". ".join(
+            f"{label}: {', '.join(keys)}"
+            for label, keys in (
+                ("Missing required fields", sorted(missing)),
+                ("Unexpected fields", sorted(arguments.keys() - self.allowed)),
+                ("Invalid fields", sorted(invalid)),
+            )
+            if keys
+        )
+
+
+def compile_tool_inputs(
+    name: str,
+    schema: dict[str, Any],
+    model: type[BaseModel],
+    action_fields: dict[str, ActionFields],
+) -> dict[str | None, ToolInputs]:
+    props = schema["properties"]
+    actions = MCP_TOOL_ACTIONS[name]
+    common = frozenset(schema.get("required", ()))
+    if (
+        set(action_fields) != set(actions)
+        or tuple(props.get("action", {}).get("enum", ())) != actions
+        or bool(actions) != ("action" in common)
+    ):
+        raise RuntimeError(f"Action contract mismatch for {name}")
+    if not actions:
+        return {None: ToolInputs(common, frozenset(props), model)}
+
+    compiled: dict[str | None, ToolInputs] = {}
+    used = set(common)
+    for action, fields in action_fields.items():
+        extra = fields.required + fields.optional
+        if len(set(extra)) != len(extra) or common.intersection(extra):
+            raise RuntimeError(f"Duplicate fields for {name}:{action}")
+        required = common.union(fields.required)
+        allowed = required.union(fields.optional)
+        used.update(allowed)
+        compiled[action] = ToolInputs(required, allowed, model)
+    if used != props.keys():
+        raise RuntimeError(
+            f"Field contract mismatch for {name}: {sorted(used ^ props.keys())}"
+        )
+    return compiled
+
+
 class McpGovernanceMiddleware:
-    """Layer-2 MCP middleware enforcing uniform 8-tool authentication and strict per-action parameter whitelists."""
+    """Layer-2 MCP middleware enforcing uniform authentication and strict per-action parameter whitelists."""
 
     def __init__(
         self,
         authenticator: TicketAuthenticator,
-        *,
-        tool_action_allowed_args: dict[str, dict[str | None, frozenset[str]]]
-        | None = None,
+        inputs: dict[str, dict[str | None, ToolInputs]],
     ) -> None:
         self._authenticator = authenticator
-        self._tool_action_allowed_args: dict[str, dict[str | None, frozenset[str]]] = {
-            tool: dict(action_map)
-            for tool, action_map in (tool_action_allowed_args or {}).items()
-        }
-
-    def set_tool_action_allowed_args(
-        self,
-        tool_action_allowed_args: dict[str, dict[str | None, frozenset[str]]],
-    ) -> None:
-        self._tool_action_allowed_args = {
-            tool: dict(action_map)
-            for tool, action_map in tool_action_allowed_args.items()
-        }
+        self._inputs = inputs
 
     async def __call__(
         self,
@@ -92,10 +155,10 @@ class McpGovernanceMiddleware:
         headers = req.headers if req is not None else {}
         auth_header = headers.get("authorization") or headers.get("Authorization")
 
-        # Uniform `tools/list`: authenticated AgentSessions all see the identical 8-tool catalog.
+        # Uniform `tools/list`: authenticated AgentSessions all see the same tool catalog.
         if method == "tools/list":
             try:
-                self._authenticator.authenticate(auth_header)
+                await self._authenticator.authenticate_async(auth_header)
             except DomainError:
                 return ListToolsResult(tools=[])
             result = await call_next(ctx)
@@ -129,17 +192,18 @@ class McpGovernanceMiddleware:
             raw_params = ctx.params or {}
             tool_name = raw_params.get("name")
             try:
-                caller = self._authenticator.authenticate(auth_header)
+                caller = await self._authenticator.authenticate_async(auth_header)
             except DomainError as exc:
                 logger.info(
                     "mcp.tools_call.auth_denied tool=%r code=%s",
                     tool_name,
                     exc.code.value,
                 )
-                return _error_call_result(exc.code.value, str(exc))
+                rejected = _error_call_result(exc.code.value, str(exc))
+                rejected.meta = {"starlink/pre_dispatch_error": exc.code.value}
+                return rejected
 
-            visible = visible_tool_actions()
-            if not isinstance(tool_name, str) or tool_name not in visible:
+            if not isinstance(tool_name, str) or tool_name not in self._inputs:
                 logger.info(
                     "mcp.tools_call.tool_denied principal=%s tool=%r origin=%s",
                     caller.principal.key,
@@ -159,86 +223,26 @@ class McpGovernanceMiddleware:
                 )
             args = raw_arguments if isinstance(raw_arguments, dict) else {}
 
-            # FastMCP pre-parses JSON inside strings. Require the actual wire object.
-            for key in ("project_ids", "add_project_ids", "remove_project_ids"):
-                if key in args and (
-                    not isinstance(args[key], list)
-                    or not all(isinstance(value, str) for value in args[key])
-                ):
-                    return _error_call_result(
-                        DomainErrorCode.INVALID_ARGUMENT.value,
-                        f"{key} must be an array of project IDs.",
-                    )
-            if "project_id" in args and not isinstance(args["project_id"], str):
+            variants = self._inputs[tool_name]
+            action_key = args.get("action") if None not in variants else None
+            if None not in variants and (
+                not isinstance(action_key, str) or action_key not in variants
+            ):
                 return _error_call_result(
                     DomainErrorCode.INVALID_ARGUMENT.value,
-                    "project_id must be a project ID.",
+                    f"{tool_name} requires an action from {', '.join(MCP_TOOL_ACTIONS[tool_name])}.",
                 )
-            if tool_name == "agent_instantiate":
-                extras = args.get("additional_workspaces", [])
-                if (
-                    ("workspace" in args and not isinstance(args["workspace"], dict))
-                    or not isinstance(extras, list)
-                    or any(not isinstance(w, dict) for w in extras)
-                ):
-                    return _error_call_result(
-                        DomainErrorCode.INVALID_ARGUMENT.value,
-                        "workspace and all additional_workspaces must be {kind, value} objects.",
-                    )
+            errors = variants[action_key].errors(args)
+            if errors:
+                return _error_call_result(
+                    DomainErrorCode.INVALID_ARGUMENT.value, errors
+                )
 
-            # Reject explicit JSON null on `self_profile` fields before Pydantic defaults turn null into omitted.
-            if tool_name == "self_profile":
-                if "name" in args and args["name"] is None:
-                    return _error_call_result(
-                        DomainErrorCode.INVALID_ARGUMENT.value,
-                        "`name` must be a non-empty string (explicit null is not allowed).",
-                    )
-                for clearable_field in ("role_description", "workspace_root", "model"):
-                    if clearable_field in args and args[clearable_field] is None:
-                        return _error_call_result(
-                            DomainErrorCode.INVALID_ARGUMENT.value,
-                            f"`{clearable_field}` must be a string (use '' to clear; explicit null is not allowed).",
-                        )
-
-            declared_actions = MCP_TOOL_ACTIONS.get(tool_name, ())
-            action_key: str | None = None
-            if declared_actions:
-                raw_action = args.get("action")
-                if not isinstance(raw_action, str) or not raw_action:
-                    return _error_call_result(
-                        DomainErrorCode.INVALID_ARGUMENT.value,
-                        f"Missing required 'action' argument for tool '{tool_name}'.",
-                    )
-                if raw_action not in declared_actions:
-                    return _error_call_result(
-                        DomainErrorCode.INVALID_ARGUMENT.value,
-                        f"Unsupported action '{raw_action}' for tool '{tool_name}'.",
-                    )
-                action_key = raw_action
-
-            allowed_arg_names = self._tool_action_allowed_args.get(tool_name, {}).get(
-                action_key
-            )
-            if allowed_arg_names is not None:
-                unknown_keys = sorted(set(args.keys()) - allowed_arg_names)
-                if unknown_keys:
-                    logger.info(
-                        "mcp.tools_call.unknown_args tool=%s action=%r unknown=%s",
-                        tool_name,
-                        action_key,
-                        unknown_keys,
-                    )
-                    scope_label = (
-                        f"'{tool_name}' action '{action_key}'"
-                        if action_key is not None
-                        else f"'{tool_name}'"
-                    )
-                    return _error_call_result(
-                        DomainErrorCode.INVALID_ARGUMENT.value,
-                        f"Argument(s) not allowed for {scope_label}: {', '.join(unknown_keys)}.",
-                    )
-
-            result = await call_next(ctx)
+            req.state.starlink_caller = caller
+            try:
+                result = await call_next(ctx)
+            finally:
+                del req.state.starlink_caller
             logger.debug(
                 "mcp.tools_call.completed principal=%s tool=%s action=%r",
                 caller.principal.key,

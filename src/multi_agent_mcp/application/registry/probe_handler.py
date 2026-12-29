@@ -288,12 +288,17 @@ class ProbeAgentRuntimeHandler:
             raise PermissionDeniedError(
                 "Probing agent runtime connectivity requires Control Plane console or operator authorization."
             )
-        with self._tx.read() as uow:
-            agent = uow.agents.get_by_id(agent_id)
-            if agent is None:
-                raise NotFoundError(
-                    f"RegisteredAgent id '{format_entity_id(agent_id, entity_kind='agent')}' was not found."
-                )
+
+        def load_environment():
+            with self._tx.read() as uow:
+                agent = uow.agents.get_by_id(agent_id)
+                if agent is None:
+                    raise NotFoundError(
+                        f"RegisteredAgent id '{format_entity_id(agent_id, entity_kind='agent')}' was not found."
+                    )
+            return agent
+
+        agent = await self._tx.run(load_environment)
         return await self.probe_agent_object(agent, include_agent_ref=True)
 
 
@@ -328,17 +333,22 @@ class ProbeSessionWorkspaceHandler:
             raise PermissionDeniedError(
                 "Probing session workspaces requires Control Plane console or operator authorization."
             )
-        with self._tx.read() as uow:
-            session = uow.sessions.get_by_id(session_id)
-            if session is None:
-                raise NotFoundError(
-                    f"AgentSession id '{format_entity_id(session_id, entity_kind='session')}' was not found."
-                )
-            agent = uow.agents.get_by_id(session.agent_id)
-            if agent is None:
-                raise NotFoundError(
-                    f"Parent RegisteredAgent id '{format_entity_id(session.agent_id, entity_kind='agent')}' was not found."
-                )
+
+        def load_target():
+            with self._tx.read() as uow:
+                session = uow.sessions.get_by_id(session_id)
+                if session is None:
+                    raise NotFoundError(
+                        f"AgentSession id '{format_entity_id(session_id, entity_kind='session')}' was not found."
+                    )
+                agent = uow.agents.get_by_id(session.agent_id)
+                if agent is None:
+                    raise NotFoundError(
+                        f"Parent RegisteredAgent id '{format_entity_id(session.agent_id, entity_kind='agent')}' was not found."
+                    )
+            return session, agent
+
+        session, agent = await self._tx.run(load_target)
 
         sess_ref = NamedEntityRef.of(
             session.name, session.session_id, entity_kind="session"

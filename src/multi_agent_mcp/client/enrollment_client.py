@@ -326,34 +326,27 @@ def exclusive_file_lock(lock_path: Path) -> Iterator[None]:
         if os.name == "nt":
             import msvcrt
 
-            os.lseek(fd, 0, os.SEEK_SET)
-            if os.fstat(fd).st_size == 0:
-                os.write(fd, b"\x00")
-            os.lseek(fd, 0, os.SEEK_SET)
+            # A Windows byte-range lock can extend past EOF. Never write a
+            # sentinel before locking: another opener can already own byte zero.
             while True:
                 try:
-                    msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
                     break
-                except OSError:
+                except PermissionError:
                     time.sleep(0.02)
         else:
             import fcntl
 
             fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
         try:
+            yield
+        finally:
             if os.name == "nt":
-                import msvcrt
-
                 os.lseek(fd, 0, os.SEEK_SET)
                 msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
             else:
-                import fcntl
-
                 fcntl.flock(fd, fcntl.LOCK_UN)
-        except OSError:
-            pass
+    finally:
         os.close(fd)
 
 
@@ -1029,10 +1022,8 @@ class EnrolledSessionHandle:
         self._notify_closed_once()
         return sid, lid, mar
 
-    def _prepare_enroll_request(
-        self,
-    ) -> tuple[dict[str, Any], bool]:
-        """Prepare `/lease-stream` payload under local store lock (writing pre-flight `pending_enroll` for fresh durable enrollments)."""
+    def _lease_request(self) -> dict[str, Any]:
+        """Build a fresh request for this bridge, without a claim or resume secret."""
         mode = self._identity_key.session_mode
         ns = self._identity_key.host_namespace
         key = self._identity_key.client_identity_key
@@ -1053,25 +1044,33 @@ class EnrolledSessionHandle:
             body["host_namespace"] = ns
             body["client_identity_key"] = key
 
-        if self._resume_store is None:
-            return body, False
+        return body
 
+    def _resume_request(self, stored: FinalizedResumeRecord) -> dict[str, Any]:
+        body = self._lease_request()
+        body["resume_session_id"] = stored.session_id
+        body["resume_secret"] = stored.resume_secret
+        return body
+
+    def _prepare_enroll_request(self) -> dict[str, Any]:
+        """Persist a claim before a first request, or use the finalized binding."""
+        if self._resume_store is None:
+            return self._lease_request()
         with self._resume_store.locked():
             stored = self._resume_store.read()
             if isinstance(stored, FinalizedResumeRecord):
-                body["resume_session_id"] = stored.session_id
-                body["resume_secret"] = stored.resume_secret
-                return body, True
-
+                return self._resume_request(stored)
+            body = self._lease_request()
             if isinstance(stored, PendingEnrollRecord):
                 body["request_id"] = stored.request_id
                 body["bridge_instance_id"] = stored.bridge_instance_id
                 body["enroll_claim_secret"] = stored.enroll_claim_secret
-                return body, False
+                return body
 
             # A nameless request can only resume or receive a diagnostic. Do not reserve a new local identity.
             if not self._session_name or not self._session_name.strip():
-                return body, False
+                return body
+            ns = self._identity_key.host_namespace
             assert ns is not None
             claim_secret = _mint_client_enroll_claim_secret()
             self._resume_store.write_pending_enroll_atomic(
@@ -1080,11 +1079,59 @@ class EnrolledSessionHandle:
                 enroll_claim_secret=claim_secret,
                 api_base_url=self._api_base_url,
                 enrollment_id=self._enrollment_id,
-                session_mode=mode,
+                session_mode=self._identity_key.session_mode,
                 host_namespace=ns,
             )
             body["enroll_claim_secret"] = claim_secret
-            return body, False
+            return body
+
+    @contextmanager
+    def _open_lease_stream(
+        self, client: httpx.Client, body: dict[str, Any]
+    ) -> Iterator[tuple[httpx.Response, bool]]:
+        """Follow a concurrent pending → finalized transition once, before Frame 1.
+
+        Two processes can read the same pending claim. After the winner has
+        persisted the resume record and acknowledged it, the claim is spent.
+        Only the server can decide whether the finalized lease is available.
+        """
+        path = "/api/v1/agent-auth/lease-stream"
+        deadline = time.monotonic() + self._lease_wait_ms / 1000
+        headers = {
+            "Authorization": f"Bearer {self._enrollment_token}",
+            "Content-Type": "application/json",
+            "Accept": "application/x-ndjson, application/json",
+        }
+        while True:
+            with client.stream(
+                "POST", self._api_base_url + path, headers=headers, json=body
+            ) as resp:
+                if resp.status_code < 400:
+                    yield resp, "resume_session_id" in body
+                    return
+                error = _parse_server_error_payload(
+                    status_code=resp.status_code,
+                    raw_text=resp.read().decode("utf-8", errors="replace"),
+                    path=path,
+                )
+            if (
+                not isinstance(error, ResumeCredentialRequiredError)
+                or error.http_status != 409
+                or "enroll_claim_secret" not in body
+                or self._resume_store is None
+                or self._stop_event.is_set()
+            ):
+                raise error
+            with self._resume_store.locked():
+                stored = self._resume_store.read()
+            if (
+                not isinstance(stored, FinalizedResumeRecord)
+                or self._stop_event.is_set()
+            ):
+                raise error
+            # A resume request carries no pre-flight claim, so it cannot retry.
+            body = self._resume_request(stored)
+            body["wait_timeout_ms"] = max(0, int((deadline - time.monotonic()) * 1000))
 
     def start(
         self,
@@ -1105,7 +1152,7 @@ class EnrolledSessionHandle:
             self._started = True
 
         try:
-            body, is_resume = self._prepare_enroll_request()
+            body = self._prepare_enroll_request()
         except Exception:
             self._terminate_local_state()
             raise
@@ -1137,27 +1184,9 @@ class EnrolledSessionHandle:
             self._stream_client = stream_client
 
         def _stream_loop() -> None:
-            url = f"{self._api_base_url}/api/v1/agent-auth/lease-stream"
             frame1_done = False
             try:
-                with stream_client.stream(
-                    "POST",
-                    url,
-                    headers={
-                        "Authorization": f"Bearer {self._enrollment_token}",
-                        "Content-Type": "application/json",
-                        "Accept": "application/x-ndjson, application/json",
-                    },
-                    json=body,
-                ) as resp:
-                    if resp.status_code >= 400:
-                        raw_err = resp.read().decode("utf-8", errors="replace")
-                        raise _parse_server_error_payload(
-                            status_code=resp.status_code,
-                            raw_text=raw_err,
-                            path="/api/v1/agent-auth/lease-stream",
-                        )
-
+                with self._open_lease_stream(stream_client, body) as (resp, is_resume):
                     for raw_line in resp.iter_lines():
                         if self._stop_event.is_set():
                             return
@@ -1297,7 +1326,10 @@ class EnrolledSessionHandle:
             assert self._resume_store is not None
             with self._resume_store.locked():
                 stored = self._resume_store.read()
-                if not isinstance(stored, FinalizedResumeRecord):
+                if (
+                    not isinstance(stored, FinalizedResumeRecord)
+                    or stored.session_id != session_id
+                ):
                     raise ResumeStateCorruptedError(
                         "Expected finalized resume record during resume finalization."
                     )

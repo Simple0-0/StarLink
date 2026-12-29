@@ -36,7 +36,7 @@ from multi_agent_mcp.interfaces.desktop.theme import apply_mono_style, plain_lab
 
 
 class IssueEnrollmentTokenDialog(QDialog):
-    """Issues a RegisteredAgent-level enrollment token (`mae1.`) — uniform 8-tool catalog, capacity on RegisteredAgent."""
+    """Issues a RegisteredAgent-level enrollment token (`mae1.`) — uniform tool catalog, capacity on RegisteredAgent."""
 
     def __init__(
         self,
@@ -58,7 +58,7 @@ class IssueEnrollmentTokenDialog(QDialog):
         root.addWidget(
             plain_label(
                 "Agent 接入凭证（mae1.）面向外部主动接入客户端（Codex Desktop、Codex CLI、Claude Desktop、Antigravity）。"
-                "所有接入的普通 AgentSession 享有统一的 8 工具协作目录，同时运行上限统一由所属 RegisteredAgent 的 max_live_sessions 控制。",
+                "普通 AgentSession 使用相同的协作工具。所属 RegisteredAgent 的 max_live_sessions 决定并发上限。",
                 object_name="Muted",
                 word_wrap=True,
             )

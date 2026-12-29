@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+from collections.abc import Callable
 from typing import Any
 
 from multi_agent_mcp.application.common.caller import CallerContext
@@ -93,10 +94,12 @@ class UpdateSelfMemberHandler:
     def __init__(
         self,
         *,
+        on_committed: Callable[[Chat], None],
         idempotency: IdempotencyExecutor,
         qualifier: EntityQualifier,
         guard: ChatPermissionGuard,
     ) -> None:
+        self._on_committed = on_committed
         self._idempotency = idempotency
         self._qualifier = qualifier
         self._guard = guard
@@ -116,10 +119,14 @@ class UpdateSelfMemberHandler:
         parse_entity_id(chat_ref.id, entity_kind="chat")
         fp_payload = {"chat": chat_ref.to_dict(), "notification_mode": notif_enum.value}
 
+        changed: Chat | None = None
+
         def _exec(uow: UnitOfWork, t_now: int) -> dict[str, Any]:
+            nonlocal changed
             q = self._qualifier.qualify_chat_member_caller(
                 uow, caller=caller, chat_ref=chat_ref
             )
+            changed = q.chat
             self._guard.require_can_update_self(chat=q.chat, actor=q.member)
 
             updated_state = q.delivery_state
@@ -165,7 +172,7 @@ class UpdateSelfMemberHandler:
                 ),
             }
 
-        receipt, _ = self._idempotency.execute(
+        receipt, replayed = self._idempotency.execute(
             caller=caller,
             command_name="chat_manage:update_my_settings",
             operation_id=operation_id,
@@ -173,6 +180,8 @@ class UpdateSelfMemberHandler:
             action=_exec,
             required_tool="chat_manage:update_my_settings",
         )
+        if not replayed and changed is not None:
+            self._on_committed(changed)
         return receipt
 
 
@@ -182,10 +191,12 @@ class LeaveChatHandler:
     def __init__(
         self,
         *,
+        on_committed: Callable[[Chat], None],
         idempotency: IdempotencyExecutor,
         qualifier: EntityQualifier,
         guard: ChatPermissionGuard,
     ) -> None:
+        self._on_committed = on_committed
         self._idempotency = idempotency
         self._qualifier = qualifier
         self._guard = guard
@@ -201,10 +212,14 @@ class LeaveChatHandler:
         parse_entity_id(chat_ref.id, entity_kind="chat")
         fp_payload = {"chat": chat_ref.to_dict()}
 
+        changed: Chat | None = None
+
         def _exec(uow: UnitOfWork, t_now: int) -> dict[str, Any]:
+            nonlocal changed
             q = self._qualifier.qualify_chat_member_caller(
                 uow, caller=caller, chat_ref=chat_ref
             )
+            changed = q.chat
             active_members = uow.members.list_by_chat(
                 chat_id=q.chat.chat_id, active_only=True
             )
@@ -307,7 +322,7 @@ class LeaveChatHandler:
                 ).to_dict(),
             }
 
-        receipt, _ = self._idempotency.execute(
+        receipt, replayed = self._idempotency.execute(
             caller=caller,
             command_name="chat_manage:leave",
             operation_id=operation_id,
@@ -315,6 +330,8 @@ class LeaveChatHandler:
             action=_exec,
             required_tool="chat_manage:leave",
         )
+        if not replayed and changed is not None:
+            self._on_committed(changed)
         return receipt
 
 
@@ -324,10 +341,12 @@ class UpdateMemberHandler:
     def __init__(
         self,
         *,
+        on_committed: Callable[[Chat], None],
         idempotency: IdempotencyExecutor,
         qualifier: EntityQualifier,
         guard: ChatPermissionGuard,
     ) -> None:
+        self._on_committed = on_committed
         self._idempotency = idempotency
         self._qualifier = qualifier
         self._guard = guard
@@ -364,10 +383,14 @@ class UpdateMemberHandler:
             "role": role,
         }
 
+        changed: Chat | None = None
+
         def _exec(uow: UnitOfWork, t_now: int) -> dict[str, Any]:
+            nonlocal changed
             q = self._qualifier.qualify_chat_member_caller(
                 uow, caller=caller, chat_ref=chat_ref
             )
+            changed = q.chat
             target = self._qualifier.qualify_target_member(
                 uow, chat=q.chat, member_ref=member_ref
             )
@@ -436,7 +459,7 @@ class UpdateMemberHandler:
                 "role": target.role.value,
             }
 
-        receipt, _ = self._idempotency.execute(
+        receipt, replayed = self._idempotency.execute(
             caller=caller,
             command_name="group_membership:update_member",
             operation_id=operation_id,
@@ -444,6 +467,8 @@ class UpdateMemberHandler:
             action=_exec,
             required_tool="group_membership:update_member",
         )
+        if not replayed and changed is not None:
+            self._on_committed(changed)
         return receipt
 
 
@@ -453,10 +478,12 @@ class RemoveMemberHandler:
     def __init__(
         self,
         *,
+        on_committed: Callable[[Chat], None],
         idempotency: IdempotencyExecutor,
         qualifier: EntityQualifier,
         guard: ChatPermissionGuard,
     ) -> None:
+        self._on_committed = on_committed
         self._idempotency = idempotency
         self._qualifier = qualifier
         self._guard = guard
@@ -476,10 +503,14 @@ class RemoveMemberHandler:
             "member": member_ref.to_dict(),
         }
 
+        changed: Chat | None = None
+
         def _exec(uow: UnitOfWork, t_now: int) -> dict[str, Any]:
+            nonlocal changed
             q = self._qualifier.qualify_chat_member_caller(
                 uow, caller=caller, chat_ref=chat_ref
             )
+            changed = q.chat
             target = self._qualifier.qualify_target_member(
                 uow, chat=q.chat, member_ref=member_ref
             )
@@ -540,7 +571,7 @@ class RemoveMemberHandler:
                 ).to_dict(),
             }
 
-        receipt, _ = self._idempotency.execute(
+        receipt, replayed = self._idempotency.execute(
             caller=caller,
             command_name="group_membership:remove",
             operation_id=operation_id,
@@ -548,4 +579,6 @@ class RemoveMemberHandler:
             action=_exec,
             required_tool="group_membership:remove",
         )
+        if not replayed and changed is not None:
+            self._on_committed(changed)
         return receipt

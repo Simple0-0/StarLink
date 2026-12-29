@@ -10,7 +10,7 @@ from multi_agent_mcp.domain.canonical import (
     format_iso_timestamp,
 )
 from multi_agent_mcp.domain.model.common import NamedEntityRef
-from multi_agent_mcp.domain.model.message import ChatMessage
+from multi_agent_mcp.domain.model.message import ChatMessage, MessageReference
 from multi_agent_mcp.domain.ports.repositories import UnitOfWork
 
 
@@ -85,17 +85,15 @@ class VisibleMessageProjector:
     """Projects persisted ChatMessage rows into viewer-authorized VisibleMessageView instances."""
 
     @staticmethod
-    def project_one(
-        uow: UnitOfWork,
+    def _project(
+        refs: dict[int, ChatMessage | MessageReference],
         *,
         msg: ChatMessage,
         min_visible_sequence: int,
     ) -> VisibleMessageView:
         reply_ref: VisibleReplyRef | None = None
         if msg.reply_to_message_id is not None:
-            target = uow.messages.get_by_id(
-                chat_id=msg.chat_id, message_id=msg.reply_to_message_id
-            )
+            target = refs.get(msg.reply_to_message_id)
             if target is None or target.event_sequence < min_visible_sequence:
                 reply_ref = VisibleReplyRef(
                     message_id=format_entity_id(
@@ -151,7 +149,33 @@ class VisibleMessageProjector:
         messages: tuple[ChatMessage, ...],
         min_visible_sequence: int,
     ) -> tuple[VisibleMessageView, ...]:
+        if not messages:
+            return ()
+        chat_id = messages[0].chat_id
+        if any(m.chat_id != chat_id for m in messages):
+            raise ValueError("Message page spans multiple chats.")
+        refs: dict[int, ChatMessage | MessageReference] = {
+            m.message_id: m for m in messages
+        }
+        missing = tuple(
+            dict.fromkeys(
+                m.reply_to_message_id
+                for m in messages
+                if m.reply_to_message_id is not None
+                and m.reply_to_message_id not in refs
+            )
+        )
+        if missing:
+            refs.update(uow.messages.references(chat_id=chat_id, message_ids=missing))
         return tuple(
-            cls.project_one(uow, msg=m, min_visible_sequence=min_visible_sequence)
+            cls._project(refs, msg=m, min_visible_sequence=min_visible_sequence)
             for m in messages
         )
+
+    @classmethod
+    def project_one(
+        cls, uow: UnitOfWork, *, msg: ChatMessage, min_visible_sequence: int
+    ) -> VisibleMessageView:
+        return cls.project_many(
+            uow, messages=(msg,), min_visible_sequence=min_visible_sequence
+        )[0]

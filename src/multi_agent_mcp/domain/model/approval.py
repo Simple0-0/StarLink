@@ -42,6 +42,7 @@ from multi_agent_mcp.domain.model.agent import (
     validate_env_key_allowed,
     validate_launch_spec_reserved_flags,
 )
+from multi_agent_mcp.domain.model.project import parse_project_ids, public_project_ids
 from multi_agent_mcp.domain.model.workspace_selection import SessionCreationIntent
 
 _MANAGED_DRIVER_KINDS: frozenset[AgentDriverKind] = frozenset(
@@ -118,10 +119,12 @@ class WorkspaceRequestDraft:
         if unknown:
             raise ValidationError(f"Unknown workspace draft fields: {sorted(unknown)}.")
         raw_path = data.get("path")
+        if raw_path is not None and not isinstance(raw_path, str):
+            raise ValidationError("workspace.path must be a string when supplied.")
         return cls(
-            name=str(data.get("name", "")),
-            description=str(data.get("description", "") or ""),
-            path=(str(raw_path) if raw_path is not None else None),
+            name=data.get("name", ""),
+            description=data.get("description", ""),
+            path=raw_path,
         )
 
 
@@ -159,7 +162,7 @@ def validate_register_agent_original_payload(raw: Mapping[str, Any]) -> dict[str
         raise ValidationError(f"Invalid driver_kind: {raw.get('driver_kind')}") from exc
     if dk not in _MANAGED_DRIVER_KINDS:
         raise ValidationError(
-            "agent_request(register) supports managed sdk_driver kinds only "
+            "environment_request(register) supports managed sdk_driver kinds only "
             "(claude_code, antigravity_cli, codex, opencode)."
         )
 
@@ -171,7 +174,7 @@ def validate_register_agent_original_payload(raw: Mapping[str, Any]) -> dict[str
         ) from exc
     if tk not in {TransportKind.LOCAL_PROCESS, TransportKind.SSH_PROCESS}:
         raise ValidationError(
-            "agent_request(register) requires transport_kind='local_process' or 'ssh_process'."
+            "environment_request(register) requires transport_kind='local_process' or 'ssh_process'."
         )
 
     if tk is TransportKind.LOCAL_PROCESS:
@@ -466,34 +469,28 @@ def validate_add_workspace_original_payload(
 ) -> dict[str, Any]:
     if not isinstance(raw, Mapping):
         raise ValidationError("add_workspace payload must be an object.")
-    allowed = {"workspace_name", "workspace_path", "workspace_description", "reason"}
-    unknown = set(raw.keys()) - allowed
+    unknown = set(raw) - {"workspace", "reason"}
     if unknown:
         raise ValidationError(
             f"Unknown add_workspace request fields: {sorted(unknown)}."
         )
-    ws_name = require_single_line_name(
-        raw.get("workspace_name"), field_name="workspace_name", max_length=64
-    )
-    ws_desc = require_session_description(
-        str(raw.get("workspace_description", "") or ""),
-        field_name="workspace_description",
-        max_length=500,
-    )
+    draft = WorkspaceRequestDraft.from_dict(raw.get("workspace"))
     reason = require_non_empty_text(
         raw.get("reason"), field_name="reason", max_length=2000
     )
-    raw_path = raw.get("workspace_path")
-    ws_path: str | None = None
-    if raw_path is not None and str(raw_path).strip():
-        ws_path = normalize_workspace_path(
-            str(raw_path), field_name="workspace_path", require_posix=is_posix
+    path = (
+        normalize_workspace_path(
+            draft.path, field_name="workspace.path", require_posix=is_posix
         )
+        if draft.path is not None
+        else None
+    )
+    # The canonical approval draft is also the input to the command fingerprint.
     return {
         "reason": reason,
-        "workspace_description": ws_desc,
-        "workspace_name": ws_name,
-        "workspace_path": ws_path,
+        "workspace_description": draft.description,
+        "workspace_name": draft.name,
+        "workspace_path": path,
     }
 
 
@@ -732,6 +729,16 @@ class ApprovalRequest:
             "workspace_name": str(self.final_payload.get("workspace_name", "")),
         }
 
+    @property
+    def requested_project_ids(self) -> tuple[int, ...]:
+        if self.kind is ApprovalKind.IMPORT_CONVERSATION:
+            payload = self.original_payload
+        elif self.session_creation is not None:
+            payload = self.session_creation
+        else:
+            return ()
+        return parse_project_ids(payload.get("project_ids", ()))
+
     def to_requester_dict(self) -> dict[str, Any]:
         """Sanitized requester-only view (ZERO command lines, env vars, SSH hosts, or secret refs)."""
         out: dict[str, Any] = {
@@ -758,6 +765,23 @@ class ApprovalRequest:
                 ),
                 "name": self.resulting_agent_name_snapshot,
             }
+        if (
+            self.session_creation is not None
+            or self.kind is ApprovalKind.IMPORT_CONVERSATION
+        ):
+            # Only the immutable selection. Never reveal the current affiliations
+            # of a different Agent, even to its original creator.
+            selected = public_project_ids(self.requested_project_ids)
+            out["requested_project_ids"] = selected
+            if self.resulting_session is not None and not (
+                self.final_payload or {}
+            ).get("adopt_session_id"):
+                out["applied_project_ids"] = list(selected)
+                if (
+                    self.session_creation
+                    and "workspace_source" in self.session_creation
+                ):
+                    out["workspace_source"] = self.session_creation["workspace_source"]
         if self.resulting_session is not None:
             ref = self.resulting_session
             out["resulting_agent"] = {

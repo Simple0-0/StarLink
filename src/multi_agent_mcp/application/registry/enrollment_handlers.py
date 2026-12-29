@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import hmac
 import uuid
+from collections.abc import Callable
 from typing import Any
 
 from multi_agent_mcp.application.common.caller import (
@@ -188,10 +189,12 @@ class IssueEnrollmentTokenHandler:
     def __init__(
         self,
         *,
+        on_committed: Callable[[], None],
         idempotency: IdempotencyExecutor,
         qualifier: EntityQualifier,
         policy: ServerSecurityPolicy,
     ) -> None:
+        self._on_committed = on_committed
         self._idempotency = idempotency
         self._qualifier = qualifier
         self._policy = policy
@@ -278,6 +281,8 @@ class IssueEnrollmentTokenHandler:
             fingerprint_payload=fp_payload,
             action=_exec,
         )
+        if not replayed:
+            self._on_committed()
         if not replayed and minted_once:
             return {
                 **receipt,
@@ -339,7 +344,10 @@ class ListEnrollmentTokensHandler:
 class UpdateEnrollmentTokenHandler:
     """Control-Plane metadata & TTL update for an active `AgentEnrollmentToken`."""
 
-    def __init__(self, *, idempotency: IdempotencyExecutor) -> None:
+    def __init__(
+        self, *, on_committed: Callable[[], None], idempotency: IdempotencyExecutor
+    ) -> None:
+        self._on_committed = on_committed
         self._idempotency = idempotency
 
     def handle(
@@ -419,20 +427,28 @@ class UpdateEnrollmentTokenHandler:
                 ),
             }
 
-        receipt, _ = self._idempotency.execute(
+        receipt, replayed = self._idempotency.execute(
             caller=caller,
             command_name="enrollment_token_update",
             operation_id=operation_id,
             fingerprint_payload=fp_payload,
             action=_exec,
         )
+        if not replayed:
+            self._on_committed()
         return receipt
 
 
 class RotateEnrollmentTokenHandler:
     """Rotates the secret of an active `AgentEnrollmentToken` while keeping the SAME `enrollment_id`."""
 
-    def __init__(self, *, idempotency: IdempotencyExecutor) -> None:
+    def __init__(
+        self,
+        *,
+        on_committed: Callable[[tuple[str, ...]], None],
+        idempotency: IdempotencyExecutor,
+    ) -> None:
+        self._on_committed = on_committed
         self._idempotency = idempotency
 
     def handle(
@@ -501,6 +517,8 @@ class RotateEnrollmentTokenHandler:
             fingerprint_payload=fp_payload,
             action=_exec,
         )
+        if not replayed:
+            self._on_committed(tuple(receipt["revoked_ticket_ids"]))
         if not replayed and minted_once:
             return {
                 **receipt,
@@ -521,7 +539,13 @@ class RotateEnrollmentTokenHandler:
 class RevokeEnrollmentTokenHandler:
     """Revokes an `AgentEnrollmentToken` and cascades revocation to all derived `mam1.` tickets & active leases."""
 
-    def __init__(self, *, idempotency: IdempotencyExecutor) -> None:
+    def __init__(
+        self,
+        *,
+        on_committed: Callable[[tuple[str, ...]], None],
+        idempotency: IdempotencyExecutor,
+    ) -> None:
+        self._on_committed = on_committed
         self._idempotency = idempotency
 
     def handle(
@@ -577,6 +601,8 @@ class RevokeEnrollmentTokenHandler:
             fingerprint_payload=fp_payload,
             action=_exec,
         )
+        if not replayed:
+            self._on_committed(tuple(receipt["revoked_ticket_ids"]))
         if not replayed and fresh_evicted_leases:
             return {**receipt, "evicted_lease_ids": list(fresh_evicted_leases)}
         return {**receipt, "evicted_lease_ids": []}
@@ -585,7 +611,13 @@ class RevokeEnrollmentTokenHandler:
 class DeleteEnrollmentTokenHandler:
     """Permanently deletes an already-revoked `AgentEnrollmentToken`."""
 
-    def __init__(self, *, idempotency: IdempotencyExecutor) -> None:
+    def __init__(
+        self,
+        *,
+        on_committed: Callable[[tuple[str, ...]], None],
+        idempotency: IdempotencyExecutor,
+    ) -> None:
+        self._on_committed = on_committed
         self._idempotency = idempotency
 
     def handle(
@@ -633,6 +665,8 @@ class DeleteEnrollmentTokenHandler:
             fingerprint_payload=fp_payload,
             action=_exec,
         )
+        if not replayed:
+            self._on_committed(tuple(receipt["revoked_ticket_ids"]))
         if not replayed and fresh_evicted_leases:
             return {**receipt, "evicted_lease_ids": list(fresh_evicted_leases)}
         return {**receipt, "evicted_lease_ids": []}
@@ -1358,22 +1392,59 @@ class RenewAgentSessionLeaseHandler:
                 code=DomainErrorCode.LEASE_STREAM_REQUIRED,
             )
 
-        status, cached = self._registry.check_renew_challenge(
-            lease_id=cleaned_lease,
-            lease_seq=lease_seq,
-            lease_challenge=cleaned_challenge,
-            rotate_ticket=bool(rotate_ticket),
-        )
-        if status == "invalid":
+        stream = self._registry.get(cleaned_lease)
+        if stream is None:
             raise ConflictError(
-                "Lease stream is not active or the monotonic lease challenge is invalid/already consumed.",
-                code=DomainErrorCode.LEASE_STREAM_REQUIRED,
+                "Lease stream is closed.", code=DomainErrorCode.LEASE_STREAM_REQUIRED
             )
+        # The durable commit and the stream's exact replay receipt form one renewal.
+        # Do not serialize unrelated leases or hold the registry lock across I/O.
+        with stream.renewal_lock:
+            return self._renew(
+                caller=caller,
+                sess_int_id=sess_int_id,
+                cleaned_lease=cleaned_lease,
+                lease_seq=lease_seq,
+                cleaned_challenge=cleaned_challenge,
+                rotate_ticket=rotate_ticket,
+                presented_hash=presented_hash,
+            )
+
+    def _renew(
+        self,
+        *,
+        caller: EnrollmentCallerContext,
+        sess_int_id: int,
+        cleaned_lease: str,
+        lease_seq: int,
+        cleaned_challenge: str,
+        rotate_ticket: bool,
+        presented_hash: str,
+    ) -> dict[str, Any]:
+        assert self._registry is not None
+
+        def challenge():
+            result = self._registry.check_renew_challenge(
+                lease_id=cleaned_lease,
+                lease_seq=lease_seq,
+                lease_challenge=cleaned_challenge,
+                rotate_ticket=rotate_ticket,
+            )
+            if result[0] == "invalid":
+                raise ConflictError(
+                    "Lease stream is not active or the monotonic lease challenge is invalid/already consumed.",
+                    code=DomainErrorCode.LEASE_STREAM_REQUIRED,
+                )
+            return result
+
+        status, cached = challenge()
         if status == "replay" and cached is not None:
             with self._tx.read() as uow:
                 existing = uow.sessions.get_by_id(sess_int_id)
                 if (
                     existing is None
+                    or existing.status is not AgentSessionStatus.ACTIVE
+                    or (existing.active_lease_expires_at_ms or 0) <= now_ms()
                     or existing.enrollment_id != caller.enrollment.enrollment_id
                     or existing.resume_secret_sha256 is None
                     or not hmac.compare_digest(
@@ -1387,6 +1458,8 @@ class RenewAgentSessionLeaseHandler:
             return {**cached, "replayed": True}
 
         with self._tx.write() as uow:
+            # The stream can close or rotate while admission is queued.
+            challenge()
             t_now = now_ms()
             enr = uow.enrollment_tokens.get_by_id(caller.enrollment.enrollment_id)
             if enr is None or enr.status is not EnrollmentTokenStatus.ACTIVE:
@@ -1654,7 +1727,13 @@ class VerifySessionResumeHandler:
 class ResetSessionResumeSecretHandler:
     """Control Plane recovery (`POST /api/v1/sessions/{session_id}/reset-resume-secret`)."""
 
-    def __init__(self, *, idempotency: IdempotencyExecutor) -> None:
+    def __init__(
+        self,
+        *,
+        on_committed: Callable[[tuple[str, ...]], None],
+        idempotency: IdempotencyExecutor,
+    ) -> None:
+        self._on_committed = on_committed
         self._idempotency = idempotency
 
     def handle(
@@ -1820,6 +1899,8 @@ class ResetSessionResumeSecretHandler:
             fingerprint_payload=fp_payload,
             action=_exec,
         )
+        if not replayed:
+            self._on_committed(tuple(receipt["revoked_ticket_ids"]))
         if not replayed and minted_once:
             return {
                 **receipt,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from enum import Enum
 from types import MappingProxyType
@@ -1656,16 +1657,42 @@ class RegisteredAgent:
             return self.workspaces[0]
         return next((entry for entry in self.workspaces if entry.is_default), None)
 
+    @property
+    def workspace_selection_mode(
+        self,
+    ) -> Literal[
+        "explicit_default", "sole_workspace", "needs_selection", "no_registered"
+    ]:
+        default = self.default_workspace
+        if default:
+            return "explicit_default" if default.is_default else "sole_workspace"
+        return "needs_selection" if self.workspaces else "no_registered"
+
+    def workspace_choices(self) -> dict[str, Any]:
+        """The execution host owns path syntax. Only registered public names leave this boundary."""
+        default = self.default_workspace
+        return {
+            "host_path_style": "posix"
+            if self.transport_kind is TransportKind.SSH_PROCESS or os.name == "posix"
+            else "windows",
+            "workspace_selection_mode": self.workspace_selection_mode,
+            "workspaces_version": self.workspaces_version,
+            "default_workspace": default.name if default else None,
+            "workspaces": [w.to_public_dict() for w in self.workspaces],
+        }
+
     def require_default_workspace(self) -> WorkspaceEntry:
         default = self.default_workspace
         if default is not None:
             return default
         if not self.workspaces:
             raise ValidationError(
-                "No registered workspace. Specify an absolute path in workspace to request approval."
+                "No registered workspace. Specify an absolute path for approval or request add_workspace.",
+                details=self.workspace_choices(),
             )
         raise ValidationError(
-            "Multiple workspaces have no default. Choose a workspace by name or path."
+            "Multiple workspaces have no default. Choose a workspace by name or path.",
+            details=self.workspace_choices(),
         )
 
     def find_workspace(self, name: str) -> WorkspaceEntry | None:

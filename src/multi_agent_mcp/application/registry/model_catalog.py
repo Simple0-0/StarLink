@@ -188,12 +188,17 @@ class ModelCatalogHandler:
 
     async def refresh_internal(self, *, agent_id: int) -> dict[str, Any]:
         """Probe target environment outside DB lock and commit with env-fingerprint CAS (never bumps agent.version)."""
-        with self._tx.read() as uow:
-            agent = uow.agents.get_by_id(agent_id)
-            if agent is None:
-                raise NotFoundError(
-                    f"RegisteredAgent id '{format_entity_id(agent_id, entity_kind='agent')}' was not found."
-                )
+
+        def load_environment():
+            with self._tx.read() as uow:
+                agent = uow.agents.get_by_id(agent_id)
+                if agent is None:
+                    raise NotFoundError(
+                        f"RegisteredAgent id '{format_entity_id(agent_id, entity_kind='agent')}' was not found."
+                    )
+            return agent
+
+        agent = await self._tx.run(load_environment)
 
         pre_version = agent.version
         pre_fp = agent.catalog_source_fingerprint(
@@ -247,29 +252,33 @@ class ModelCatalogHandler:
                         error=str(exc)[:900] or "Model catalog probe failed.",
                     )
 
-        with self._tx.write() as uow:
-            current = uow.agents.get_by_id(agent_id)
-            if current is None:
-                raise NotFoundError(
-                    f"RegisteredAgent id '{format_entity_id(agent_id, entity_kind='agent')}' was not found."
+        def save_catalog():
+            with self._tx.write() as uow:
+                current = uow.agents.get_by_id(agent_id)
+                if current is None:
+                    raise NotFoundError(
+                        f"RegisteredAgent id '{format_entity_id(agent_id, entity_kind='agent')}' was not found."
+                    )
+                current_fp = current.catalog_source_fingerprint(
+                    resolved_secret_env=resolve_agent_secret_env(current, self._secrets)
                 )
-            current_fp = current.catalog_source_fingerprint(
-                resolved_secret_env=resolve_agent_secret_env(current, self._secrets)
-            )
-            if current_fp != pre_fp:
-                raise ConflictError(
-                    "RegisteredAgent execution environment changed during model catalog probe; "
-                    "stale probe result was discarded."
+                if current_fp != pre_fp:
+                    raise ConflictError(
+                        "RegisteredAgent execution environment changed during model catalog probe; "
+                        "stale probe result was discarded."
+                    )
+                written = uow.agents.update_model_catalog_cas(
+                    agent_id=agent_id,
+                    catalog=projection,
+                    expected_version=current.version,
                 )
-            written = uow.agents.update_model_catalog_cas(
-                agent_id=agent_id,
-                catalog=projection,
-                expected_version=current.version,
-            )
-            if not written:
-                raise ConflictError(
-                    "RegisteredAgent changed concurrently during model catalog writeback; retry refresh."
-                )
+                if not written:
+                    raise ConflictError(
+                        "RegisteredAgent changed concurrently during model catalog writeback; retry refresh."
+                    )
+            return current
+
+        current = await self._tx.run(save_catalog)
 
         return {
             "agent": NamedEntityRef.of(

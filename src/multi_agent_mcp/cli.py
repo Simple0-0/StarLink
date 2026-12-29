@@ -6,6 +6,7 @@ Zero plaintext credential argv flags for operator or recovery operations (strict
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import os
 import sys
@@ -485,7 +486,7 @@ def run_cli(argv: list[str] | None = None) -> dict[str, Any] | None:
             handle_idle_release_seconds=args.handle_idle_release_seconds,
             lease_wait_ms=args.lease_wait_ms,
         )
-        bridge.serve_streams()
+        asyncio.run(bridge.serve_streams())
         return None
 
     if args.command == "claude-tool-hook":
@@ -697,37 +698,46 @@ def run_cli(argv: list[str] | None = None) -> dict[str, Any] | None:
 
     if args.command == "init-admin":
         container = ApplicationContainer(settings)
-        return container.bootstrap_operator_credential(name=args.name)
+        try:
+            return container.bootstrap_operator_credential(name=args.name)
+        finally:
+            container.tx.close()
 
     if args.command == "issue-ticket":
         admin_token = _resolve_secure_admin_token(args, parser)
         container = ApplicationContainer(settings)
-        admin = container.authenticator.authenticate_control_plane(
-            f"Bearer {admin_token}"
-        )
-        sess_ref = NamedEntityRef(
-            name=args.target_session_name, id=args.target_session_id
-        )
-        return container.issue_ticket.handle(
-            caller=admin,
-            operation_id=args.operation_id,
-            target_session_ref=sess_ref,
-            ttl_seconds=args.ttl_seconds,
-        )
+        try:
+            admin = container.authenticator.authenticate_control_plane(
+                f"Bearer {admin_token}"
+            )
+            sess_ref = NamedEntityRef(
+                name=args.target_session_name, id=args.target_session_id
+            )
+            return container.issue_ticket.handle(
+                caller=admin,
+                operation_id=args.operation_id,
+                target_session_ref=sess_ref,
+                ttl_seconds=args.ttl_seconds,
+            )
+        finally:
+            container.tx.close()
 
     if args.command == "reset-resume-secret":
         admin_token = _resolve_secure_admin_token(args, parser)
         container = ApplicationContainer(settings)
-        admin = container.authenticator.authenticate_control_plane(
-            f"Bearer {admin_token}"
-        )
-        return container.reset_session_resume_secret.handle(
-            caller=admin,
-            operation_id=args.operation_id,
-            session_id=args.session_id,
-            verify_host_namespace=args.verify_host_namespace,
-            verify_client_identity_key=args.verify_identity_key,
-        )
+        try:
+            admin = container.authenticator.authenticate_control_plane(
+                f"Bearer {admin_token}"
+            )
+            return container.reset_session_resume_secret.handle(
+                caller=admin,
+                operation_id=args.operation_id,
+                session_id=args.session_id,
+                verify_host_namespace=args.verify_host_namespace,
+                verify_client_identity_key=args.verify_identity_key,
+            )
+        finally:
+            container.tx.close()
 
     if args.command == "serve":
         container = build_application_container(settings)

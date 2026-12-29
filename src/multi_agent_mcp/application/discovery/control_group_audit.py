@@ -33,6 +33,7 @@ from multi_agent_mcp.domain.model.chat import (
     MemberRole,
     MemberStatus,
 )
+from multi_agent_mcp.domain.model.collaboration import AgentIdentity
 from multi_agent_mcp.domain.model.common import (
     NamedEntityRef,
     Principal,
@@ -249,12 +250,41 @@ class ControlPlaneGroupAuditHandler:
     ) -> dict[str, Any]:
         self._require_control_audit_actor(caller)
         t_now = now_ms()
-        identity_cache: dict[
-            str, tuple[dict[str, str] | None, dict[str, str] | None, bool]
-        ] = {}
         with self._tx.read() as uow:
             chat = self._require_observable_chat(uow, chat_id)
             members = uow.members.list_by_chat(chat_id=chat.chat_id, active_only=False)
+            invitations = (
+                uow.invitations.list_invitations(
+                    chat_id=chat.chat_id,
+                    limit=200,
+                )
+                if isinstance(chat, GroupChat)
+                else ()
+            )
+            sessions = uow.sessions.by_ids(
+                tuple(
+                    {m.session_id for m in members}
+                    | {inv.target_principal.session_id_int for inv in invitations}
+                )
+            )
+            agents = uow.agents.by_ids(tuple({s.agent_id for s in sessions.values()}))
+            identities = {
+                s.principal.key: (
+                    NamedEntityRef.of(
+                        s.name, s.session_id, entity_kind="session"
+                    ).to_dict(),
+                    NamedEntityRef.of(
+                        ag.name, ag.agent_id, entity_kind="agent"
+                    ).to_dict()
+                    if (ag := agents.get(s.agent_id))
+                    else None,
+                    False,
+                )
+                for s in sessions.values()
+            }
+            states = uow.delivery_states.current_for_chat(chat_id)
+            unread = uow.messages.unread_counts(members)
+            confirmed = uow.delivery_tasks.latest_confirmed(chat_id)
             members_out: list[dict[str, Any]] = []
             for m in members:
                 if (
@@ -262,18 +292,13 @@ class ControlPlaneGroupAuditHandler:
                     and m.status is not MemberStatus.ACTIVE
                 ):
                     continue
-                d_state = uow.delivery_states.get_for_epoch(
-                    member_id=m.member_id,
-                    joined_after_sequence=m.joined_after_sequence,
+                d_state = states.get(m.member_id)
+                session_ref_dict, agent_ref_dict, session_deleted = identities.get(
+                    m.principal.key, (None, None, True)
                 )
-                session_ref_dict, agent_ref_dict, session_deleted = (
-                    self._resolve_principal_identity(uow, m.principal, identity_cache)
-                )
-                unread_count = uow.messages.count_in_range(
-                    chat_id=chat.chat_id,
-                    after_sequence=m.read_through_sequence,
-                    through_sequence=chat.event_sequence,
-                )
+                sess = sessions.get(m.session_id)
+                env = agents.get(sess.agent_id) if sess else None
+                unread_count = unread[m.member_id]
                 members_out.append(
                     {
                         "agent": agent_ref_dict,
@@ -288,8 +313,11 @@ class ControlPlaneGroupAuditHandler:
                         "notification_mode": (
                             d_state.notification_mode.value if d_state else None
                         ),
-                        "notified_scan_sequence": (
-                            d_state.notified_scan_sequence if d_state else 0
+                        "delivery_mode": AgentIdentity.of(sess, env).delivery_mode
+                        if sess and env
+                        else None,
+                        "latest_delivered_sequence": confirmed.get(
+                            (m.member_id, m.joined_after_sequence)
                         ),
                         "principal": m.principal.key,
                         "principal_kind": m.principal.kind.value,
@@ -302,20 +330,10 @@ class ControlPlaneGroupAuditHandler:
                     }
                 )
 
-            invitations = (
-                uow.invitations.list_invitations(
-                    chat_id=chat.chat_id,
-                    limit=200,
-                )
-                if isinstance(chat, GroupChat)
-                else ()
-            )
             invitations_out: list[dict[str, Any]] = []
             for inv in invitations:
-                target_session_ref, target_agent_ref, target_deleted = (
-                    self._resolve_principal_identity(
-                        uow, inv.target_principal, identity_cache
-                    )
+                target_session_ref, target_agent_ref, target_deleted = identities.get(
+                    inv.target_principal.key, (None, None, True)
                 )
                 invitations_out.append(
                     {

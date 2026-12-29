@@ -102,7 +102,7 @@ erDiagram
 
 当一个桌面或 CLI 宿主（如 Codex Desktop）在同一工作目录下打开多个并行对话时，如果仅用工作目录识别身份，就会导致不同对话串号、错继承群权限和单聊历史。
 
-StarLink 的 `stdio-bridge` + `EnrollmentClient` 采用以下机制彻底解决该问题：
+StarLink 的异步 `stdio-bridge` + `EnrollmentClient` 采用以下机制彻底解决该问题：
 
 1. **工具发现零副作用**：`tools/list` 不触发会话创建，也不申请租约。
 2. **身份来源优先级**：
@@ -110,9 +110,10 @@ StarLink 的 `stdio-bridge` + `EnrollmentClient` 采用以下机制彻底解决�
    - `conversation` + `claude-tool-hook`：通过 Claude Code `PreToolUse` Hook 记录 `tool_use_id -> session_id` 精确映射，并与 MCP 请求中的 `_meta["claudecode/toolUseId"]` 严格关联，无需改写模型参数。
    - `conversation` + `env` / `explicit`：在单对话独占进程场景下直接绑定环境变量或显式对话 ID。
    - `persistent` / `workspace` / `ephemeral`：满足显式持久化身份、共享工作区身份或一次性临时会话需求。
-3. **统一 HTTP Streaming 租约**：
+3. **统一 HTTP Streaming 租约与异步并发桥接**：
    - 客户端与服务端通过长连接流（`lease-stream`）持有该 `AgentSession` 的独占活跃租约，由心跳与断连感知即时回收，配合短窗口 `--lease-wait-ms` 避免用户刚关闭再打开对话时撞上陈旧租约。
-   - 首次注册采用 `pending_enroll_claim` + 本地受保护 `mar1.` 续接密钥两阶段落盘确认（先原子持久化本地文件，再确认消费服务端声明），防止首登崩溃留下孤儿身份。
+   - 首次注册采用 `pending_enroll_claim` + 本地受保护 `mar1.` 续接密钥两阶段落盘确认（先原子持久化本地文件，再确认消费服务端声明），配合跨进程互斥与续接竞争防护（含 Windows 并发首登与续接修复），防止首登崩溃或并行工具调用留下孤儿身份。
+   - 异步 `stdio-bridge` 对同一身份的普通写/读请求维持严格顺序队列，同时将 `message_read(action="history", wait=true)` 释放出普通队列单独并发运行并支持 JSON-RPC 取消通知，确保长等待绝不阻塞其他工具调用；对显式等待请求不跨失效票据静默续等，明确返错交由调用方重试。
    - 所有产生持久化副作用的操作（包括会推进已读水位的 `message_read(action="history", unread_only=true)`）都在 SQLite 写事务内复核当前租约与票据有效性。
 
 ---
@@ -121,13 +122,14 @@ StarLink 的 `stdio-bridge` + `EnrollmentClient` 采用以下机制彻底解决�
 
 投递层由 `DeliveryOrchestrator` 驱动，基于 `delivery_task` 表实现持久、幂等、并发安全的异步消息与通知送达：
 
-1. **三种独立投递事实**：
-   - `chat_messages`：关联聊天、成员、参与期与连续消息序列范围；未投递的连续消息自动合并投递（不破坏每条 `ChatMessage` 的独立性），超长内容按字符预算自动分页并在冻结时定稿。
+1. **三种独立投递事实与去本人规则**：
+   - `chat_messages`：关联聊天、成员、参与期与连续消息序列范围；未投递的连续他人消息自动合并投递（不破坏每条 `ChatMessage` 的独立性），超长内容按字符预算自动分页并在冻结时定稿。**CLI 与 HTTP Push 主动投递统一排除目标成员自己发出的消息**（历史查询、单条点查与附件读取仍保留完整视角）；未读统计与 `unread_only` 读取统一排除本人消息及已确认投递批的 `frozen_message_ids_json`，彻底消除托管成员的虚假未读与坏批后水位死锁。
    - `group_invitation`：向目标托管会话投递待处理群邀请通知（默认采用 `later` 时机，不打断正在进行的回合）。
    - `approval_result`：**无 `chat_id`**，将审批通过/拒绝/过期结果直接投递给发起申请的 `AgentSession`，不伪造虚拟聊天，也不污染任何聊天水位。
-2. **Write-Ahead `dispatch_phase` 状态机**：
-   - 在任何字符写入子进程 stdin 或发出 HTTP POST 之前，先在数据库写事务内完成资格复核并将任务切入 `DISPATCHING`。
-   - 投递未触及外部进程前因锁竞争或租约过期失败，可安全回退或无损让步（`yield_unstarted_claim`，不扣减 `attempts`）；一旦触及管道后发生断连或协议损坏，标记为结果未知，绝不盲目重复发送引发双倍副作用。
+2. **Write-Ahead `dispatch_phase` 与 `dispatch_history` 状态机**：
+   - 在任何字符写入子进程 stdin 或发出 HTTP POST 之前，先在数据库写事务内完成资格复核并将任务切入 `DISPATCHING`、记录单调不可回退的 `dispatch_history`（区分 `none` / `dispatched` / `unknown`）。
+   - 投递未触及外部进程前因锁竞争、撤回或租约过期失败，可安全回退或无损让步（`yield_unstarted_claim`，不扣减 `attempts`）；一旦触及管道后发生断连或协议损坏，以显式诊断结果入死信，绝不盲目重复发送引发双倍副作用。
+   - **公平多页扫描**：按 `(session, kind, chat)` 公平取待投递任务，并避免单会话积压或空轮询造成全局写放大。
 3. **事务内容量预留与 LRU 空闲回收**：
    - 领取冷启动任务前，在数据库事务内检查 `RegisteredAgent.max_live_sessions` 并原子预留 `STARTING` 租约与短期托管 `mam1.` 票据。
    - 若容量已满，在锁外挑选**确证空闲**（无在途输入、无待答原生请求、无未结运行交互）的最久未使用暖进程平滑回收后再重试，排队等待期间绝不消耗重试次数。
@@ -186,11 +188,12 @@ StarLink 对全部 4 款 CLI 驱动坚持同一项原则：**不代选、不覆�
 
 ## 6. 自主扩编与人工审批防线
 
-Agent 通过 `agent_instantiate` 或 `agent_request` 发起的新环境登记、工作区追加或已有原生对话导入申请（`import_conversation`），全部遵循以下安全闭环：
+Agent 通过 `agent_add(action="create" | "import")` 或 `environment_request(action="register" | "add_workspace")` 发起的新环境登记、工作区追加、新路径建会话或已有原生对话导入申请，并经 `my_requests` 查询与撤回，全部遵循以下安全闭环：
 
-1. **不可信原始载荷与双摘要防篡改**：系统记录冻结的原始申请内容及其 `original_payload_sha256`；审批人在桌面端可修改任意业务字段、核验自动识别出的原生主工作目录（仅在无法确定或存在冲突时由人裁决）并绑定本机加密存储中的密钥引用，提交批准时携带 `expected_original_sha256` + `expected_final_sha256` + 乐观锁版本，确保“所见即所批”。
-2. **零自动执行**：打开审批单绝不自动触发任何命令探测；仅在审批人显式点击「草稿连通探测」时才执行一次，且任何字段编辑立即使旧探测结果失效。
-3. **单一事务原子落地与自动过期**：批准请求、写入新环境/新工作区（或同时创建目标 `AgentSession`）、记录终态并入队 `approval_result` 投递在同一个 SQLite 写事务中完成。待审批请求默认 72 小时自动过期（支持后台清扫与请求前内联过期双重保障）。
+1. **不可信原始载荷与双摘要防篡改**：系统记录冻结的原始申请内容及其 `original_payload_sha256`；审批人在桌面端（支持完整游标分页）可修改任意业务字段、核验自动识别出的原生主工作目录（仅在无法确定或存在冲突时由人裁决）并绑定本机加密存储中的密钥引用，提交批准时携带 `expected_original_sha256` + `expected_final_sha256` + 乐观锁版本，确保“所见即所批”。
+2. **显式工作区与零隐式降级**：`agent_add(action="create")` 要求显式传入 `model` 与 `workspace`（逻辑名或目标主机绝对路径），回执统一返回 `workspace_source` 与 `applied_project_ids`（待审时返回 `requested_project_ids`）；`collab_query(action="environments")` 返回目标主机路径风格 `host_path_style` 与 `workspace_selection_mode`，避免跨系统路径猜测。
+3. **零自动执行**：打开审批单绝不自动触发任何命令探测；仅在审批人显式点击「草稿连通探测」时才执行一次，且任何字段编辑立即使旧探测结果失效。
+4. **单一事务原子落地与自动过期**：批准请求、写入新环境/新工作区（或同时创建目标 `AgentSession`）、记录终态并入队 `approval_result` 投递在同一个 SQLite 写事务中完成。待审批请求默认 72 小时自动过期（支持后台清扫与请求前内联过期双重保障）。
 
 ---
 
@@ -222,14 +225,21 @@ application/ (Use-case Handlers · Auth · Policy · RuntimeInteractionService)
 
 ---
 
-## 8. SQLite 持久化模型（Schema v15 · 20 张表）
+## 8. SQLite 持久化与并发模型（Schema v16 · 20 张表）
 
-服务启动时通过**只读连接**对已有数据库做全量结构完整性校验（`PRAGMA user_version = 15`、20 张表、关键列、唯一索引、软删触发器及核心 `CHECK` 约束），绝不静默迁移或破坏不兼容数据文件（旧版 v11–v14 数据库可通过内置一次性离线工具 `python -m multi_agent_mcp.migrate_workspace` 显式备份导出至新库）。
+服务启动时通过**只读连接**对已有数据库做全量结构完整性校验（`PRAGMA user_version = 16`、20 张表、关键列、唯一/部分/覆盖索引、软删触发器及核心 `CHECK` 约束），绝不静默迁移或破坏不兼容数据文件（旧版 v11–v15 数据库可通过内置一次性离线工具 `python -m multi_agent_mcp.migrate_workspace` 显式备份导出至新库）。
+
+### 8.1 事务与并发治理（`SqliteTransactionManager`）
+
+- **读写分离与有界连接池**：使用有界独占只读连接池（默认 3 条只读连接，WAL 快照隔离，避免多路只读查询互相串行阻塞）配合单一 FIFO 写连接（`BEGIN IMMEDIATE` 公平排队），由 `tx.run()` 将同步 SQLite 事务卸载出异步事件循环，防止高频目录查询、长等消息与控制面读请求阻塞投递与 SSE。
+- **零空轮询写放大与索引优化**：v16 移除无业务读者的死列 `member_delivery_state.notified_scan_sequence`，并在 `delivery_task` 上拆立 `idx_delivery_task_due` 与 `idx_delivery_task_expired_claims` 部分索引、在 `chat_message` 上新增覆盖索引 `idx_chat_message_chat_seq_sender`，使未读统计与定时扫描维持对数级只读开销。
+
+### 8.2 20 张核心数据表
 
 | 领域分组 | 数据表 | 职责 |
 | :--- | :--- | :--- |
 | **身份与接入** | `registered_agent`, `agent_enrollment_token`, `agent_session`, `session_runtime_lease`, `access_ticket` | 执行环境、具名工作区、接入凭证、协作个体、独占租约与会话票据 |
-| **聊天与协作** | `chat`, `chat_member`, `member_delivery_state`, `chat_invitation`, `chat_event`, `chat_message`, `chat_attachment` | 单聊/群聊、成员与参与期、投递水位、邀请、审计事件、不可变消息与附件元数据 |
+| **聊天与协作** | `chat`, `chat_member`, `member_delivery_state`, `chat_invitation`, `chat_event`, `chat_message`, `chat_attachment` | 单聊/群聊、成员与参与期、投递与已读水位、邀请、审计事件、不可变消息与附件元数据 |
 | **项目组织** | `control_project`, `control_project_item` | 扁平一级项目定义（控制面独占生命周期）与会话/聊天的独立多归属映射（配 `remove_deleted_chat_projects` 触发器） |
-| **投递与治理** | `delivery_task`, `chat_wakeup_state`, `blob_cleanup_outbox`, `command_ledger` | 三路 Outbox、唤醒节流状态、附件延迟清理队列、写操作幂等账本 |
+| **投递与治理** | `delivery_task`, `chat_wakeup_state`, `blob_cleanup_outbox`, `command_ledger` | 三路 Outbox（含 `dispatch_history` 诊断证据）、唤醒节流状态、附件延迟清理队列、写操作幂等账本 |
 | **审批与运维** | `approval_request`, `operator_credential` | 自主扩编审批队列与远端维护操作员凭证 |

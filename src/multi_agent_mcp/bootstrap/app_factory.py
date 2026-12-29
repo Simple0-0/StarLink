@@ -262,7 +262,11 @@ def create_combined_asgi_app(
     async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         _ = app
         # Acquire strict fail-closed single-instance exclusive OS lock BEFORE traffic/reclaim/orchestrator.
-        server_lock.acquire()
+        try:
+            server_lock.acquire()
+        except BaseException:
+            await container.aclose()
+            raise
         sweep_stop = asyncio.Event()
         sweep_task: asyncio.Task[None] | None = None
         try:
@@ -270,11 +274,17 @@ def create_combined_asgi_app(
             active_loop[0] = loop
             container.lease_stream_registry.bind_event_loop(loop)
             container.lease_waiter_hub.bind_event_loop(loop)
+
+            def verify_incoming_pages() -> None:
+                with container.tx.read() as uow:
+                    uow.delivery_tasks.check_frozen_recipients()
+
+            await container.tx.run(verify_incoming_pages)
             # Reclaim orphaned enrollment leases from a dead prior server instance (preserves unexpired pending claims!)
-            container.reclaim_orphaned_enrollment_leases.handle()
-            container.reconcile_pending_blob_cleanups()
+            await container.tx.run(container.reclaim_orphaned_enrollment_leases.handle)
+            await container.tx.run(container.reconcile_pending_blob_cleanups)
             # Run initial approval TTL expiration sweep + periodic background task in ALL server modes (including --pull-only!).
-            await asyncio.to_thread(container.approval_sweeper.sweep_once)
+            await container.tx.run(container.approval_sweeper.sweep_once)
 
             async def _approval_sweep_loop() -> None:
                 interval = max(
@@ -286,7 +296,7 @@ def create_combined_asgi_app(
                         break
                     except TimeoutError:
                         try:
-                            await asyncio.to_thread(
+                            await container.tx.run(
                                 container.approval_sweeper.sweep_once
                             )
                         except Exception as exc:
@@ -315,12 +325,14 @@ def create_combined_asgi_app(
                     bg.cancel()
                 if bg_refresh_tasks:
                     await asyncio.gather(*bg_refresh_tasks, return_exceptions=True)
-                active_loop[0] = None
-                await container.aclose()
                 if mcp_only_server is not None:
                     await mcp_only_server.stop()
         finally:
-            server_lock.release()
+            active_loop[0] = None
+            try:
+                await container.aclose()
+            finally:
+                server_lock.release()
 
     control_app.state.container = container
     control_app.state.server_lock = server_lock

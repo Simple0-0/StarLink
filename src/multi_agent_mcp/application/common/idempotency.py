@@ -1,8 +1,9 @@
-"""Frozen 6-step write command IdempotencyExecutor (ledger BEFORE live state, in-lock credential revalidation, SAVEPOINT)."""
+"""One request fingerprint, read-only replay and atomic command publication."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 from multi_agent_mcp.application.common.caller import (
@@ -42,39 +43,61 @@ def _revalidate_actor_in_tx(
         revalidate_live_operator(uow, credential_id=caller.credential.credential_id)
 
 
+@dataclass(frozen=True, slots=True)
+class PreparedCommand:
+    caller: CallerContext | ControlActor
+    name: str
+    operation_id: str
+    identity: str
+    fingerprint: str
+    tool: str | None
+
+    def replay(self, uow: UnitOfWork, at_ms: int) -> dict[str, Any] | None:
+        _revalidate_actor_in_tx(
+            uow, caller=self.caller, required_tool=self.tool, current_ms=at_ms
+        )
+        entry = uow.ledger.get(self.identity)
+        if entry is None:
+            return None
+        if entry.request_fingerprint != self.fingerprint:
+            raise CommandConflictError(
+                f"operation_id '{self.operation_id}' was already used for '{self.tool or self.name}' with different parameters."
+            )
+        return dict(entry.receipt)
+
+
 class IdempotencyExecutor:
-    """Enforces exact 6-step idempotent execution order for every side-effecting write command."""
+    """A prepared miss may be raced, so every commit rechecks it under the writer lock."""
 
     def __init__(self, tx: TransactionManager) -> None:
         self._tx = tx
 
-    def lookup_replay(
+    def prepare(
         self,
         *,
         caller: CallerContext | ControlActor,
         command_name: str,
         operation_id: str,
         fingerprint_payload: dict[str, Any],
-    ) -> dict[str, Any] | None:
+        required_tool: str | None = None,
+    ) -> PreparedCommand | dict[str, Any]:
         require_identity(operation_id, field_name="operation_id")
-        cmd_id = command_identity_sha256(
-            actor_principal_key=caller.actor_key,
-            command_name=command_name,
-            operation_id=operation_id,
+        command = PreparedCommand(
+            caller,
+            command_name,
+            operation_id,
+            command_identity_sha256(
+                actor_principal_key=caller.actor_key,
+                command_name=command_name,
+                operation_id=operation_id,
+            ),
+            canonical_sha256(fingerprint_payload),
+            required_tool
+            or (command_name if command_name in COLLAB_CAPABILITIES else None),
         )
-        req_fp = canonical_sha256(fingerprint_payload)
         with self._tx.read() as uow:
-            _revalidate_actor_in_tx(
-                uow, caller=caller, required_tool=None, current_ms=now_ms()
-            )
-            existing = uow.ledger.get(cmd_id)
-            if existing is None:
-                return None
-            if existing.request_fingerprint != req_fp:
-                raise CommandConflictError(
-                    f"operation_id '{operation_id}' was already used for '{command_name}' with different parameters."
-                )
-            return dict(existing.receipt)
+            replay = command.replay(uow, now_ms())
+        return command if replay is None else replay
 
     def execute(
         self,
@@ -86,66 +109,39 @@ class IdempotencyExecutor:
         action: Callable[[UnitOfWork, int], dict[str, Any]],
         required_tool: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
-        """Execute `action` atomically and return `(receipt, was_replayed)`."""
-        require_identity(operation_id, field_name="operation_id")
-        cmd_id = command_identity_sha256(
-            actor_principal_key=caller.actor_key,
+        command = self.prepare(
+            caller=caller,
             command_name=command_name,
             operation_id=operation_id,
+            fingerprint_payload=fingerprint_payload,
+            required_tool=required_tool,
         )
-        req_fp = canonical_sha256(fingerprint_payload)
-        effective_tool = (
-            required_tool
-            if required_tool is not None
-            else (command_name if command_name in COLLAB_CAPABILITIES else None)
-        )
+        if isinstance(command, dict):
+            return command, True
+        return self.commit(command, action=action)
 
-        # Fast-path ledger check BEFORE live entity checks (re-verifying live credential)
-        with self._tx.read() as uow:
-            existing = uow.ledger.get(cmd_id)
-            if existing is not None:
-                _revalidate_actor_in_tx(
-                    uow,
-                    caller=caller,
-                    required_tool=effective_tool,
-                    current_ms=now_ms(),
-                )
-                if existing.request_fingerprint != req_fp:
-                    raise CommandConflictError(
-                        f"operation_id '{operation_id}' was already used for '{command_name}' with different parameters."
-                    )
-                return dict(existing.receipt), True
-
-        # BEGIN IMMEDIATE + in-lock credential revalidation + double-check + SAVEPOINT + atomic ledger write
+    def commit(
+        self,
+        command: PreparedCommand,
+        *,
+        action: Callable[[UnitOfWork, int], dict[str, Any]],
+    ) -> tuple[dict[str, Any], bool]:
         with self._tx.write() as uow:
             t_now = now_ms()
-            _revalidate_actor_in_tx(
-                uow,
-                caller=caller,
-                required_tool=effective_tool,
-                current_ms=t_now,
+            replay = command.replay(uow, t_now)
+            if replay is not None:
+                return replay, True
+            receipt = action(uow, t_now)
+            uow.ledger.insert(
+                CommandLedgerEntry(
+                    command_identity_sha256=command.identity,
+                    actor_principal_key=command.caller.actor_key,
+                    command_name=command.name,
+                    operation_id=command.operation_id,
+                    request_fingerprint=command.fingerprint,
+                    status="committed",
+                    receipt=receipt,
+                    created_at_ms=t_now,
+                )
             )
-
-            existing = uow.ledger.get(cmd_id)
-            if existing is not None:
-                if existing.request_fingerprint != req_fp:
-                    raise CommandConflictError(
-                        f"operation_id '{operation_id}' was already used for '{command_name}' with different parameters."
-                    )
-                return dict(existing.receipt), True
-
-            with uow.savepoint():
-                receipt = action(uow, t_now)
-
-            entry = CommandLedgerEntry(
-                command_identity_sha256=cmd_id,
-                actor_principal_key=caller.actor_key,
-                command_name=command_name,
-                operation_id=operation_id,
-                request_fingerprint=req_fp,
-                status="committed",
-                receipt=receipt,
-                created_at_ms=t_now,
-            )
-            uow.ledger.insert(entry)
             return dict(receipt), False

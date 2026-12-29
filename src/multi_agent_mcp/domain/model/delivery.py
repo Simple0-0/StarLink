@@ -53,6 +53,7 @@ __all__ = [
     "DeliveryTask",
     "DeliveryTiming",
     "DispatchPhase",
+    "DispatchHistory",
     "DriverCapabilities",
     "McpHttpEndpointSpec",
     "RuntimeExecutionOutcome",
@@ -77,6 +78,23 @@ class DeliveryStatus(str, Enum):
     RETRY_WAIT = "retry_wait"
     CANCELLED = "cancelled"
     DEAD_LETTER = "dead_letter"
+
+
+class DispatchHistory(str, Enum):
+    """Durable record of dispatch intent across all attempts."""
+
+    NONE = "none"
+    INTENT_RECORDED = "intent_recorded"
+    UNKNOWN = "unknown"
+
+    def failure_outcome_for(self, status: DeliveryStatus) -> str | None:
+        if status is not DeliveryStatus.DEAD_LETTER:
+            return None
+        return {
+            DispatchHistory.NONE: "not_delivered",
+            DispatchHistory.INTENT_RECORDED: "outcome_unknown",
+            DispatchHistory.UNKNOWN: "evidence_insufficient",
+        }[self]
 
 
 class DispatchPhase(str, Enum):
@@ -221,6 +239,7 @@ class DeliveryTask:
     claimed_by_runtime_id: str | None = None
     input_uuid: str | None = None
     dispatch_phase: DispatchPhase = DispatchPhase.NOT_STARTED
+    dispatch_history: DispatchHistory = DispatchHistory.NONE
     dispatch_started_at_ms: int | None = None
     introduction_json: str | None = None
 
@@ -389,6 +408,13 @@ class DeliveryTask:
             require_identity(self.input_uuid, field_name="input_uuid", max_length=64)
         if not isinstance(self.dispatch_phase, DispatchPhase):
             raise ValidationError("dispatch_phase must be a DispatchPhase.")
+        if not isinstance(self.dispatch_history, DispatchHistory):
+            raise ValidationError("dispatch_history must be a DispatchHistory.")
+        if (
+            self.status is DeliveryStatus.DELIVERED
+            or self.dispatch_phase is not DispatchPhase.NOT_STARTED
+        ) and self.dispatch_history is not DispatchHistory.INTENT_RECORDED:
+            raise ValidationError("A dispatch or delivery requires a committed intent.")
         if self.dispatch_phase is DispatchPhase.NOT_STARTED:
             if self.dispatch_started_at_ms is not None:
                 raise ValidationError(
@@ -398,6 +424,10 @@ class DeliveryTask:
             require_positive_int(
                 self.dispatch_started_at_ms, field_name="dispatch_started_at_ms"
             )
+
+    @property
+    def failure_outcome(self) -> str | None:
+        return self.dispatch_history.failure_outcome_for(self.status)
 
 
 @dataclass(frozen=True)

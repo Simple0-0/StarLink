@@ -451,15 +451,15 @@ class StdioToHttpMcpBridge:
         timeout = self._timeout
         if waiting:
             timeout = self._wait_timeout
-            budget = payload["params"]["arguments"].get("timeout_ms")
+            wait_seconds = payload["params"]["arguments"].get("timeout_seconds")
             if (
-                type(budget) is int
-                and 0 < budget <= 2**53 - 1
+                type(wait_seconds) is int
+                and 0 < wait_seconds <= 2**53 - 1
                 and self._timeout.read is not None
             ):
                 # Include the caller's wait in addition to normal transport time.
                 timeout = httpx.Timeout(
-                    self._timeout.read, read=budget / 1000 + self._timeout.read
+                    self._timeout.read, read=wait_seconds + self._timeout.read
                 )
         for attempt in range(2):
             headers = {"Accept": "application/json, text/event-stream"}
@@ -542,7 +542,7 @@ class StdioToHttpMcpBridge:
         args = params.get("arguments")
         return (
             isinstance(args, dict)
-            and args.get("action") == "history"
+            and args.get("action") == "incoming"
             and args.get("wait") is True
         )
 

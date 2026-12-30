@@ -356,6 +356,7 @@ class NativeConversationsView(QWidget):
         self._driver_combo.addItem("Antigravity CLI", "antigravity_cli")
         self._driver_combo.addItem("Codex", "codex")
         self._driver_combo.addItem("OpenCode", "opencode")
+        self._driver_combo.addItem("Grok Build CLI", "grok_build")
         self._driver_combo.addItem("非托管外部接入", "unmanaged")
         self._driver_combo.currentIndexChanged.connect(
             lambda _i: self._on_local_filter_changed()

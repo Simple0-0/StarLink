@@ -65,6 +65,7 @@ DRIVER_KIND_LABELS: dict[str, str] = {
     "antigravity_cli": "Antigravity CLI",
     "codex": "Codex",
     "opencode": "OpenCode",
+    "grok_build": "Grok Build CLI",
 }
 
 LIFECYCLE_STATUS_LABELS: dict[str, str] = {

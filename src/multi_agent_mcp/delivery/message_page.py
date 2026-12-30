@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from multi_agent_mcp.application.common.introduction import AgentIntroduction
 from multi_agent_mcp.application.common.security_policy import ServerSecurityPolicy
@@ -19,12 +19,13 @@ from multi_agent_mcp.domain.model.delivery import (
     DeliveryKind,
     DeliveryStatus,
     DeliveryTask,
+    DispatchHistory,
     DispatchPhase,
 )
 from multi_agent_mcp.domain.policy.history_visibility_policy import (
     HistoryVisibilityPolicy,
 )
-from multi_agent_mcp.domain.ports.repositories import UnitOfWork
+from multi_agent_mcp.domain.ports.repositories import UnitOfWork, UnreadSelection
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,7 +46,11 @@ def page_floor(
 ) -> int:
     if task.batch_end_sequence is not None:
         assert task.from_sequence is not None
-        return max(task.from_sequence - 1, state.delivered_through_sequence)
+        return max(
+            task.from_sequence - 1,
+            member.read_through_sequence,
+            state.delivered_through_sequence,
+        )
     return max(
         member.read_through_sequence,
         state.delivered_through_sequence,
@@ -55,6 +60,48 @@ def page_floor(
             joined_after_sequence=member.joined_after_sequence,
         ),
     )
+
+
+def reconcile_read_page(
+    uow: UnitOfWork, task: DeliveryTask, member: ChatMember, now: int
+) -> DeliveryTask | None:
+    """Replace only a page with no external intent, in the caller's claim/dispatch transaction."""
+    if task.dispatch_history is not DispatchHistory.NONE or not task.frozen_message_ids:
+        return task
+    remaining = uow.messages.unread_ids(member, task.frozen_message_ids)
+    if remaining == task.frozen_message_ids:
+        return task
+    uow.delivery_tasks.mark_cancelled(
+        delivery_id=task.delivery_id,
+        expected_version=task.version,
+        now_ms=now,
+        reason="superseded_by_partial_read"
+        if remaining
+        else "already_read_before_dispatch",
+    )
+    if not remaining:
+        return None
+    positions = uow.messages.references(chat_id=member.chat_id, message_ids=remaining)
+    # The continuation already exists. Keep its origin/window and do not
+    # turn this replacement back into a coalescible first page.
+    attempts = task.attempts - int(task.status is DeliveryStatus.CLAIMED)
+    replacement = replace(
+        task,
+        delivery_id=f"dlv_{uuid.uuid4().hex[:24]}",
+        from_sequence=positions[remaining[0]].event_sequence,
+        frozen_end_sequence=positions[remaining[-1]].event_sequence,
+        frozen_message_ids=remaining,
+        status=DeliveryStatus.RETRY_WAIT if attempts else DeliveryStatus.PENDING,
+        attempts=attempts,
+        claimed_by_worker_id=None,
+        claimed_by_runtime_id=None,
+        input_uuid=None,
+        lease_expires_at_ms=None,
+        version=0,
+        updated_at_ms=now,
+    )
+    uow.delivery_tasks.insert(replacement)
+    return replacement
 
 
 class MessagePagePlanner:
@@ -135,7 +182,7 @@ class MessagePagePlanner:
         continuation_task = None
         window_msgs, _, has_more_beyond_window = uow.messages.query_window(
             chat_id=chat.chat_id,
-            incoming_for=member,
+            unread=UnreadSelection(member),
             min_sequence=min_vis,
             max_sequence=batch_end,
             before_sequence=None,

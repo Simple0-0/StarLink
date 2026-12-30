@@ -123,6 +123,9 @@ def build_application_container(settings: ServiceSettings) -> ApplicationContain
             from multi_agent_mcp.managed_runtime.codex_app_server_driver import (
                 CodexAppServerDriver,
             )
+            from multi_agent_mcp.managed_runtime.grok_build_driver import (
+                GrokBuildDriver,
+            )
             from multi_agent_mcp.managed_runtime.opencode_driver import (
                 OpenCodeDriver,
             )
@@ -159,6 +162,11 @@ def build_application_container(settings: ServiceSettings) -> ApplicationContain
                 CodexAppServerDriver(
                     transports=transports,
                     secret_references=settings.secret_references,
+                )
+            )
+            container.driver_registry.register(
+                GrokBuildDriver(
+                    transports=transports, secret_references=settings.secret_references
                 )
             )
             container.driver_registry.register(
@@ -272,6 +280,7 @@ def create_combined_asgi_app(
         try:
             loop = asyncio.get_running_loop()
             active_loop[0] = loop
+            container.execution_status.bind_event_loop(loop)
             container.lease_stream_registry.bind_event_loop(loop)
             container.lease_waiter_hub.bind_event_loop(loop)
 

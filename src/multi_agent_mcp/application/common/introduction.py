@@ -39,6 +39,21 @@ class AgentIntroduction:
         return cls(identity, previous is None)
 
     @classmethod
+    def for_reader(
+        cls, session: SessionAccess, environment: EnvironmentAccess
+    ) -> AgentIntroduction | None:
+        if environment.wakeup_mode is not AgentWakeupMode.PULL_ONLY:
+            return None
+        return cls.pending(session, environment)
+
+    def reader_payload(self, uow: UnitOfWork, session: SessionAccess) -> dict[str, Any]:
+        """Prepare private content in the reader's snapshot without consuming it."""
+        live = uow.sessions.get_by_id(session.session_id)
+        if live is None or live.version != session.version:
+            raise ConflictError("Profile changed during introduction.")
+        return {"agent_context": self.content(live)}
+
+    @classmethod
     def for_delivery(
         cls, session: AgentSession, environment: RegisteredAgent, frozen: str | None
     ) -> AgentIntroduction | None:
@@ -73,14 +88,9 @@ def present_to_reader(
     uow: UnitOfWork, session: SessionAccess, environment: EnvironmentAccess
 ) -> dict[str, Any]:
     """The caller owns the write transaction and has validated the live reader."""
-    if environment.wakeup_mode is not AgentWakeupMode.PULL_ONLY:
-        return {}
-    intro = AgentIntroduction.pending(session, environment)
+    intro = AgentIntroduction.for_reader(session, environment)
     if not intro:
         return {}
-    # Only actual introductions need the private input. Read it under this same writer.
-    live = uow.sessions.get_by_id(session.session_id)
-    if live is None or live.version != session.version:
-        raise ConflictError("Profile changed during introduction.")
-    uow.sessions.record_identity(live, intro.identity.digest)
-    return {"agent_context": intro.content(live)}
+    payload = intro.reader_payload(uow, session)
+    uow.sessions.record_identity(session, intro.identity.digest)
+    return payload

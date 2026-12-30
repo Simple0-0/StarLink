@@ -23,6 +23,7 @@ _NATIVE_DRIVERS = frozenset(
         AgentDriverKind.CLAUDE_CODE,
         AgentDriverKind.ANTIGRAVITY_CLI,
         AgentDriverKind.OPENCODE,
+        AgentDriverKind.GROK_BUILD,
     )
 )
 

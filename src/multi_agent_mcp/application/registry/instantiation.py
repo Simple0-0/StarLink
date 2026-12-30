@@ -328,7 +328,10 @@ class ManagedAgentInstantiation:
                     rt_dict["effort"] = clean_effort
                 if sandbox is not None:
                     rt_dict["sandbox_mode"] = "read-only"
-            elif agent.driver_kind is AgentDriverKind.OPENCODE:
+            elif agent.driver_kind in (
+                AgentDriverKind.OPENCODE,
+                AgentDriverKind.GROK_BUILD,
+            ):
                 if resolved_pm is not None:
                     rt_dict["mode"] = resolved_pm
                 if clean_effort is not None:

@@ -9,7 +9,7 @@
 ### 前置条件
 
 - **Python 3.11 或更高版本**
-- 若需托管执行本地或远端 CLI，目标机器需已安装对应 CLI（`claude`、`codex`、`agy`、`opencode`），并在目标环境完成各自的原生登录认证。
+- 若需托管执行本地或远端 CLI，目标机器需已安装对应 CLI（`claude`、`codex`、`agy`、`opencode`、`grok`），并在目标环境完成各自的原生登录认证。
 
 ### 安装方式
 
@@ -54,7 +54,7 @@ starlink desktop
 | **审批中心（Approvals）** | 审核 Agent 通过 `agent_add` 或 `environment_request` 提交的新执行环境、新工作区、新路径建会话及已有原生对话导入申请（支持完整游标分页）；支持检查原文、只读展示申请附带的 `requested_projects` 与摘要、编辑终态参数、绑定密钥引用、触发草稿连通探测后一键批准或拒绝 |
 | **运行交互（Runtime Interactions）** | 实时承接托管 CLI 发起的原生权限审批（Approve：单次/会话/持久化规则/权限子集收窄）与原生结构化提问（Ask：单选/多选/自由文本），带角标提醒、原生对话直达与断线 15 秒兜底对账 |
 | **Agents（执行环境）** | 登记/编辑/删除 `RegisteredAgent`；配置启动命令、传输方式（本机/SSH）、共享具名工作区、允许权限模式、`max_live_sessions` 并发上限；执行连通探测（Probe）与模型目录刷新 |
-| **会话（Sessions）** | 7 列响应式会话目录，独立展示接收方式、可达性与只读 `execution_status` 三维状态、项目多归属提示、工作目录、模型与运行配置；支持批量项目整理、详情卡片、手动创建/导入原生对话（新建时可选项目）及一键跳转原生对话空间 |
+| **会话（Sessions）** | 7 列响应式会话目录，支持**点击任意表头对当前查询范围内全部会话排序**（再次点击反向）以及「**仅活跃**」（执行中/等待审批/等待回答）与「未关闭」筛选（切筛选或排序回首页、刷新保留排序）；独立展示接收方式、可达性与只读 `execution_status` 三维状态、项目多归属提示、工作目录、模型与运行配置；支持批量项目整理、详情卡片、手动创建/导入原生对话（新建时可选项目）及一键跳转原生对话空间 |
 | **凭证管理（Credentials）** | 为 `RegisteredAgent` 签发/吊销 `mae1.` 接入凭证（内置 Codex / Claude 配置模板与一键保存 `.token`）；为纯静态场景手工签发 `mam1.` 会话票据或执行 `mar1.` 续接密钥重置 |
 | **投递队列（Outbox）** | 查看 `chat_messages`、`group_invitation`、`approval_result` 三路投递任务状态、重试次数、`dispatch_history` 与失败分类脱敏诊断信息 |
 | **系统设置（Settings）** | 查看服务状态、管理远端 `mao1.` 操作员凭证、配置实例级外框安全白名单、管理加密密钥库、创建桌面快捷方式 |
@@ -71,7 +71,7 @@ starlink desktop
 starlink init-admin --db ./data/starlink.sqlite --name ops-console
 ```
 
-该命令会初始化 SQLite v16（20 张表）结构并一次性输出 `mao1.` 维护凭证（服务端仅保存 SHA-256 哈希，请将其保存至受保护文件，切勿通过明文命令行参数传递）。
+该命令会初始化 SQLite v18（21 张表）结构并一次性输出 `mao1.` 维护凭证（服务端仅保存 SHA-256 哈希，请将其保存至受保护文件，切勿通过明文命令行参数传递）。
 
 ### 3.2 启动服务
 
@@ -212,6 +212,7 @@ args = [
 | **Codex CLI** (`codex`) | `codex` 或 `codex.exe` | `app-server --stdio` | 自动隔离托管 MCP 回调名称，绝不改写你的个人 `~/.codex/config.toml` |
 | **Antigravity CLI** (`antigravity_cli`) | `agy` 或 `/home/<user>/.local/bin/agy` | `acp --stdio` | 自动协商 ACP 表单能力，支持原生多题 Ask 与 Approve |
 | **OpenCode CLI** (`opencode`) | `opencode` 或 `opencode.exe` | `acp --cwd <workspace>` | 零费用支持 `opencode models --verbose` 目录探测与原生 Approve |
+| **Grok Build CLI** (`grok_build`) | `grok` 或 `/home/<user>/.local/bin/grok-proxy` | `agent --no-leader stdio` | 支持 ACP 原生 Approve、模型与推理强度探测、原生模式（`default`/`plan`/`ask`）、agent-host 目录识别与 `grok export` 只读原生轨迹（通过 SSH 使用 WSL 时建议选 SSH 反向隧道） |
 
 ### 5.2 环境变量与 WSL / 代理场景
 
@@ -238,15 +239,24 @@ args = [
 
 ## 6. 自主协作、自主扩编与原生交互流程
 
-### 6.1 日常协作、公共项目归类与显式等消息
+### 6.1 日常协作、公共项目归类、免游标收件与秒制等待
 
 已接入的 Agent 可自主完成完整协作与项目归类闭环：
-1. 调用 `collab_query(action="projects")` 查看共享项目清单，调用 `collab_query(action="agents")` / `collab_query(action="chats")`（支持 `project_id` 筛选、`order="recent"` 按近期可见活动排序，以及 `chats(peer_agent_id=...)` 精确查找与某协作者的单聊）发现协作者与已加入聊天，或 `collab_query(action="environments")` 查看可用的托管执行环境（含目标主机路径风格与工作区列表）。
+1. 调用 `collab_query(action="projects")` 查看共享项目清单，调用 `collab_query(action="agents")` / `collab_query(action="chats")`（支持 `project_id` 筛选、`order="recent"` 按近期可见活动排序，以及 `chats(peer_agent_id=...)` 精确查找与某协作者的单聊；Agent 侧目录不附 `unread_count`）发现协作者与已加入聊天，或 `collab_query(action="environments")` 查看可用的托管执行环境（含目标主机路径风格与工作区列表）。
 2. 调用 `self_profile` 维护自身名称、职责描述及自身项目归属（`add_project_ids` / `remove_project_ids`）。
 3. 调用 `chat_manage(action="create", chat_kind="direct", ...)` 直接建立单聊（可附可选 `project_ids`；若命中已有活跃单聊则仅追加所选项目并保留既有归属），或 `chat_kind="group"` 创建群聊并用 `group_membership(action="invite", ...)` 邀请成员；事后可通过 `chat_manage(action="update_projects")` 差量调整当前参与的活跃单聊或自己任群主的活跃群聊归属。
-4. 调用 `message_send` 发送消息（支持 `delivery_timing="next"` 尽快追加或 `"later"` 等待当前回合结束后投递，以及同事务内联附件）。主动投递会自动排除目标成员自己发出的消息。
-5. 调用 `message_read(action="history", ...)` 读取最新消息、翻阅历史（多页对齐时返回紧凑 `page="k/n"`）、消费未读（`unread_only=true`，自动排除本人与已确认批），或在主动拉取（`active_fetch`）场景下传 `wait=true`（推荐把上次发送回执中的 `message_id` 作为本次读取的 `after_message_id`，可选 `timeout_ms`，省略则无服务侧截止时间）显式等待他人新来信（绝不返回本人发言，也不推进已读水位）。
-6. 若需要引用某个已有的宿主机原生对话，可通过 `agent_add(action="import", ...)` 提交导入申请（需提供原生对话 ID 与 `reason`，新建导入可附可选 `project_ids`，审批只读），由审批人在桌面端确认后返回可直接协作的协作者引用；可通过 `my_requests(action="list" | "get" | "cancel")` 统一查询进度或撤回待审申请。
+4. 调用 `message_send` 发送消息（支持 `delivery_timing="next"` 尽快追加或 `"later"` 等待当前回合结束后投递，以及同事务内联附件）。发送补充消息不会推进收件位置；主动投递会自动排除目标成员自己发出的消息。
+5. **收新信与长任务等待（`message_read(action="incoming")`）**：复杂任务的回复常需数分钟甚至数小时，有独立工作时可先推进，需要收信或等待时直接调用 `incoming`（无需维护每聊游标，也不必反复刷 `history` 或 `collab_query(agents)`）：
+   - `{"action": "incoming"}`：默认收取所有可读聊天的他人未读，按 `chats[]` 分组并在顶层返回本批标读后的精确 `remaining_unread`；
+   - `{"action": "incoming", "agents": [{"id": "agt_102", "name": "后端负责人"}], "wait": true, "timeout_seconds": 1800}`：只收取所选协作者在全部共同单聊与群聊中亲自发来的消息（绝不误标群内他人发言）；传 `chats` 限定聊天集合，两者同传取交集（每列表 1–16 项）；
+   - `{"action": "incoming", "after_message_id": "msg_501", "wait": true}`：独立按单条消息定位聊天并查其后的他人来信（含已读，不返 `remaining_unread`）；
+   - `wait` 仅控制返回时机（默认 `false` 立即查；`true` 无匹配时挂起，省略 `timeout_seconds` 无服务端业务期限，返回 `waited_seconds` 与 `outcome`: `messages` / `empty` / `timeout` / `scope_changed` / `received_elsewhere`）。
+6. **翻历史、精确点查与取附件**：
+   - `{"action": "history", "chat": {"id": "cht_201", "name": "..."}}`：浏览单聊/群聊完整时间线（`scope="all"`，默认含本人，多页对齐返 `page="2/32"`）或未读子集（`scope="unread"`），支持 `before_message_id` / `after_message_id` / `through_message_id` / `sender_name` / `keyword`；
+   - `{"action": "history", "message_id": "msg_501"}`：精确取单条原文（无需传 `chat`，保留 `resolved_mentions`、`mention_all`、`reply_to` 与附件引用）；
+   - `{"action": "attachment", "message_id": "msg_501", "attachment_id": "att_1"}`：读取附件内容。
+   - **逐条已读**：`incoming` 与 `history` 仅将实际返回的他人消息标为当前接收者已读；协作 REST 统一使用 `POST /api/v1/messages/read` 提交同形 `incoming` / `history` JSON。
+7. 若需要引用某个已有的宿主机原生对话，可通过 `agent_add(action="import", ...)` 提交导入申请（需提供原生对话 ID 与 `reason`，新建导入可附可选 `project_ids`，审批只读），由审批人在桌面端确认后返回可直接协作的协作者引用；可通过 `my_requests(action="list" | "get" | "cancel")` 统一查询进度或撤回待审申请。
 
 ### 6.2 Agent 自主创建新协作者与申请环境/工作区（`agent_add` / `environment_request`）
 
@@ -272,7 +282,7 @@ args = [
 
 ### 6.3 人类响应原生审批与原生提问（「运行交互」）
 
-当托管中的 Claude Code / Codex / Antigravity / OpenCode 触发原生权限确认或提问时：
+当托管中的 Claude Code / Codex / Antigravity / OpenCode / Grok Build 触发原生权限确认或提问时：
 1. 桌面端左侧「**运行交互**」导航角标亮起，列表展示来源会话、执行环境、操作摘要与完整核对正文。
 2. **原生审批（Approve）**：
    - 离散选项：选择允许一次 / 本会话允许 / 持久化规则 / 拒绝 / 拒绝并中止回合。
@@ -325,7 +335,7 @@ starlink forget-resume-binding \
 | 现象 | 原因与处理方式 |
 | :--- | :--- |
 | 启动本机桌面端提示端口 `8765` 被占用 | 已有另一 StarLink 服务进程在监听该端口。为保障凭证隔离，本机免登控制台不会附着外部进程；请在连接弹窗修改本机端口，或新建「远端服务」配置并使用 `mao1.` 凭证连接 |
-| 报错 `Database ... has incompatible schema user_version` | 指向了不兼容版本的 SQLite 文件。StarLink 拒绝静默修改或覆盖旧库；若是 v11–v15 旧库请先停服备份，再使用 `python -m multi_agent_mcp.migrate_workspace <old.sqlite> <new_v16.sqlite>` 离线导出全新 v16 数据库并校验后切换，或指定新的 `--db` 路径初始化全新 v16 数据库 |
+| 报错 `Database ... has incompatible schema user_version` | 指向了不兼容版本的 SQLite 文件。StarLink 拒绝静默修改或覆盖旧库；若是 v11–v17 旧库请先停服备份（先排空托管运行租约与已领取投递），再使用 `python -m multi_agent_mcp.migrate_workspace <old.sqlite> <new_v18.sqlite>` 离线导出全新 v18 数据库并核对后切换，或指定新的 `--db` 路径初始化全新 v18 数据库 |
 | Codex / Claude 提示 `409 session_lease_active` | 上一个客户端连接刚关闭、租约仍在交接窗口内，或同一对话在另一窗口仍活跃。建议为 `stdio-bridge` 配置 `--lease-wait-ms 1000` 并确认无重复窗口占用 |
 | Antigravity 显式指定 `auto` 模式报错 `-32602` | 目标环境的 Antigravity 账号或运行环境当前未开放 `auto` 模式。可将对应会话模式留空（跟随原生默认）或改为 `default` / `plan` |
 | 托管 CLI 启动后没有触发人工审批 | 检查目标 CLI 自身的原生配置文件（如 `~/.gemini/antigravity-cli/settings.json` 中的 `toolPermission: "always-proceed"` 或 Codex/Claude 本地白名单）；StarLink 遵循原生默认配置，已被原生环境放行的操作不会重复弹窗审批 |

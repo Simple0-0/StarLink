@@ -51,6 +51,7 @@ _MANAGED_DRIVER_KINDS: frozenset[AgentDriverKind] = frozenset(
         AgentDriverKind.ANTIGRAVITY_CLI,
         AgentDriverKind.CODEX,
         AgentDriverKind.OPENCODE,
+        AgentDriverKind.GROK_BUILD,
     }
 )
 
@@ -163,7 +164,7 @@ def validate_register_agent_original_payload(raw: Mapping[str, Any]) -> dict[str
     if dk not in _MANAGED_DRIVER_KINDS:
         raise ValidationError(
             "environment_request(register) supports managed sdk_driver kinds only "
-            "(claude_code, antigravity_cli, codex, opencode)."
+            "(claude_code, antigravity_cli, codex, opencode, grok_build)."
         )
 
     try:

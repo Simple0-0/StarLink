@@ -42,7 +42,7 @@ ChatManagementAction = Literal[
 AgentAddAction = Literal["create", "import"]
 EnvironmentRequestAction = Literal["register", "add_workspace"]
 MyRequestAction = Literal["list", "get", "cancel"]
-MessageReadAction = Literal["history", "message", "attachment"]
+MessageReadAction = Literal["incoming", "history", "attachment"]
 GroupMembershipAction = Literal[
     "invite",
     "cancel_invite",

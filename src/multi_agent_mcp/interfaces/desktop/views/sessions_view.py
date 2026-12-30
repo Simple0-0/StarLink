@@ -76,7 +76,6 @@ from multi_agent_mcp.interfaces.desktop.views.reader_primitives import (
     focus_safe_set_visible,
 )
 from multi_agent_mcp.interfaces.desktop.views.session_presentation import (
-    EXECUTION_STATUS_LABELS,
     compact_session_status,
     fetch_all_sessions,
     format_execution_status,
@@ -87,6 +86,14 @@ from multi_agent_mcp.interfaces.desktop.views.session_presentation import (
 
 EXECUTION_STATUS_COL = 3
 _SESSIONS_PAGE_SIZE = 50
+_ACTIVE_EXECUTION = frozenset(
+    {
+        ExecutionStatus.RUNNING.value,
+        ExecutionStatus.WAITING_APPROVAL.value,
+        ExecutionStatus.WAITING_INPUT.value,
+        ExecutionStatus.WAITING_INTERACTION.value,
+    }
+)
 
 _INTERACTION_KIND_SHORT: dict[str, str] = {
     "permission": "授权",
@@ -229,11 +236,13 @@ class SessionsView(QWidget):
         filter_row.addWidget(self._search_edit, 1)
 
         self._status_combo = QComboBox(self)
-        self._status_combo.addItem("全部状态", False)
-        self._status_combo.addItem("仅活跃", True)
-        self._status_combo.currentIndexChanged.connect(
-            lambda _i: self._on_filter_changed()
+        self._status_combo.addItem("全部状态", "all")
+        self._status_combo.addItem("仅活跃", "busy")
+        self._status_combo.addItem("未关闭", "open")
+        self._status_combo.setToolTip(
+            "仅活跃包含执行中和等待交互的会话。未关闭还包含空闲和离线会话。"
         )
+        self._status_combo.currentIndexChanged.connect(self._reset_directory_page)
         filter_row.addWidget(self._status_combo)
 
         self._btn_batch_mode = QPushButton("批量整理", self)
@@ -327,6 +336,14 @@ class SessionsView(QWidget):
         row_h = max(48, self._table.fontMetrics().lineSpacing() * 2 + 14)
         self._table.verticalHeader().setDefaultSectionSize(row_h)
         header = self._table.horizontalHeader()
+        header.setSectionsClickable(True)
+        header.setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
+        header.setSortIndicatorShown(True)
+        header.setCursor(Qt.CursorShape.PointingHandCursor)
+        header.sortIndicatorChanged.connect(self._reset_directory_page)
+        for col in range(self._table.columnCount()):
+            item = self._table.horizontalHeaderItem(col)
+            item.setToolTip(f"按{item.text()}排序，再次点击反向排序")
         header.setMinimumSectionSize(52)
         header.setStretchLastSection(False)
         for col in range(7):
@@ -514,6 +531,62 @@ class SessionsView(QWidget):
         self._dir_page_index = 0
         self.refresh()
 
+    def _reset_directory_page(self) -> None:
+        self._dir_page_index = 0
+        self._render_current_page(preserve_id=self._current_selected_id())
+
+    def _directory_rows(self) -> list[dict[str, Any]]:
+        """Apply the same projection to paging, deep links and the rows used by actions."""
+        scope = self._status_combo.currentData()
+        rows = self._sessions
+        if scope != "all":
+            rows = [
+                s
+                for s in rows
+                if s.get("status") == "active"
+                and (scope == "open" or s.get("execution_status") in _ACTIVE_EXECUTION)
+            ]
+        header = self._table.horizontalHeader()
+        column = header.sortIndicatorSection()
+        if column < 0:
+            return rows
+
+        def key(s: dict[str, Any]) -> str:
+            if column == 0:
+                return str((s.get("session") or {}).get("name") or "").casefold()
+            if column in (1, 2, 3):
+                return compact_session_status(s)[column - 1]
+            if column == 4:
+                agent = s.get("agent") or {}
+                return str(
+                    agent.get("name") or agent.get("id") or s.get("agent_id") or "-"
+                ).casefold()
+            if column == 5:
+                return format_session_runtime_summary(
+                    s.get("driver_kind"), s.get("model"), s.get("runtime_config")
+                ).casefold()
+            return _format_runtime_interaction_cell(s.get("runtime_interaction") or {})[
+                0
+            ]
+
+        return sorted(
+            rows,
+            key=key,
+            reverse=header.sortIndicatorOrder() == Qt.SortOrder.DescendingOrder,
+        )
+
+    def _locate_rows(self, session_id: str) -> list[dict[str, Any]]:
+        rows = self._directory_rows()
+        if (
+            self._status_combo.currentData() != "all"
+            and self._find_session_record(session_id) is not None
+            and not any(s["session"]["id"] == session_id for s in rows)
+        ):
+            # An explicit deep link can clear a status filter, never the active project.
+            self._status_combo.setCurrentIndex(0)
+            return self._directory_rows()
+        return rows
+
     def _current_selected_id(self) -> str | None:
         cur = self._selected()
         if cur is None:
@@ -531,7 +604,7 @@ class SessionsView(QWidget):
           if unverifiable/forbidden, wipe state cleanly.
         """
         self._pending_select_id = session_id
-        for idx, s in enumerate(self._sessions):
+        for idx, s in enumerate(self._locate_rows(session_id)):
             if str((s.get("session") or {}).get("id") or "") == session_id:
                 self._out_of_scope_session = None
                 self._scope_notice_bar.clear_notice()
@@ -673,7 +746,6 @@ class SessionsView(QWidget):
         self._load_seq += 1
         seq = self._load_seq
         scope_kwargs = self._project_scope.to_api_kwargs()
-        active_only = bool(self._status_combo.currentData())
         keyword = self._search_edit.text().strip() or None
 
         def _finish() -> bool:
@@ -687,7 +759,7 @@ class SessionsView(QWidget):
         def _work() -> tuple[dict[str, Any], list[dict[str, Any]]]:
             collected = fetch_all_sessions(
                 self._api,
-                active_only=active_only,
+                active_only=False,
                 keyword=keyword,
                 page_limit=200,
                 **scope_kwargs,
@@ -709,7 +781,6 @@ class SessionsView(QWidget):
                 self._batch_mode
                 and self._selected_session_ids
                 and not self._search_edit.text().strip()
-                and not bool(self._status_combo.currentData())
             ):
                 valid_ids = {
                     str((s.get("session") or {}).get("id") or "")
@@ -722,7 +793,7 @@ class SessionsView(QWidget):
             unresolved_pending: str | None = None
             if self._pending_select_id:
                 found_in_scope = False
-                for idx, s in enumerate(self._sessions):
+                for idx, s in enumerate(self._locate_rows(self._pending_select_id)):
                     if (
                         str((s.get("session") or {}).get("id") or "")
                         == self._pending_select_id
@@ -741,32 +812,22 @@ class SessionsView(QWidget):
         def _err(exc: BaseException) -> None:
             if not _finish() or seq != self._load_seq:
                 return
-            for row, session in enumerate(self._page_sessions):
+            for session in self._sessions:
                 session["execution_status"] = ExecutionStatus.UNKNOWN.value
-                self._table.setItem(
-                    row,
-                    EXECUTION_STATUS_COL,
-                    make_status_item(
-                        EXECUTION_STATUS_LABELS[ExecutionStatus.UNKNOWN.value], "muted"
-                    ),
-                )
+            self._render_current_page(preserve_id=self._current_selected_id())
             if not background:
                 QMessageBox.warning(self, "加载会话失败", format_client_error(exc))
 
         self._dispatcher.submit(_work, on_success=_ok, on_error=_err)
 
-    def _total_pages(self) -> int:
-        if not self._sessions:
-            return 1
-        return (len(self._sessions) + _SESSIONS_PAGE_SIZE - 1) // _SESSIONS_PAGE_SIZE
-
     def _render_current_page(self, *, preserve_id: str | None) -> None:
-        total = len(self._sessions)
-        total_pages = self._total_pages()
+        rows = self._directory_rows()
+        total = len(rows)
+        total_pages = max(1, (total + _SESSIONS_PAGE_SIZE - 1) // _SESSIONS_PAGE_SIZE)
         self._dir_page_index = max(0, min(self._dir_page_index, total_pages - 1))
         start = self._dir_page_index * _SESSIONS_PAGE_SIZE
         end = min(total, start + _SESSIONS_PAGE_SIZE)
-        self._page_sessions = self._sessions[start:end]
+        self._page_sessions = rows[start:end]
 
         current = -1
         self._table.blockSignals(True)
@@ -909,7 +970,9 @@ class SessionsView(QWidget):
             self._render_current_page(preserve_id=self._current_selected_id())
 
     def _dir_next_page(self) -> None:
-        if self._dir_page_index < self._total_pages() - 1:
+        if (self._dir_page_index + 1) * _SESSIONS_PAGE_SIZE < len(
+            self._directory_rows()
+        ):
             self._dir_page_index += 1
             self._render_current_page(preserve_id=self._current_selected_id())
 

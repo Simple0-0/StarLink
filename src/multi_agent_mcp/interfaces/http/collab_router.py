@@ -29,6 +29,7 @@ from multi_agent_mcp.domain.model.collaboration import (
 )
 from multi_agent_mcp.domain.model.common import NamedEntityRef
 from multi_agent_mcp.interfaces.http.event_broker import UiEventBroker, UiSignalEvent
+from multi_agent_mcp.interfaces.message_read import MessageReadRequest
 from multi_agent_mcp.interfaces.workspace_selection import WorkspaceSelectionSchema
 
 
@@ -540,52 +541,15 @@ def build_collab_router(
 
     # --- Messages & Explicit Read Progress ---
 
-    @router.get("/chats/{chat_id}/messages")
-    async def read_history(
-        request: Request,
-        chat_id: str,
-        name: str,
-        limit: int = 20,
-        unread_only: bool = False,
-        before_message_id: str | None = None,
-        after_message_id: str | None = None,
-        through_message_id: str | None = None,
-        sender_name: str | None = None,
-        keyword: str | None = None,
-        wait: bool = False,
-        timeout_ms: int | None = None,
+    @router.post("/messages/read")
+    async def read_messages(
+        request: Request, body: MessageReadRequest
     ) -> dict[str, Any]:
         caller = await container.tx.run(lambda: _auth(request))
-        params = request.query_params
-        if any(len(params.getlist(k)) > 1 for k in params):
-            raise ValidationError("Duplicate history parameters.")
-        if "wait" in params and params["wait"] not in ("true", "false"):
-            raise ValidationError("wait must be true or false.")
-        if "timeout_ms" in params and not (
-            params["timeout_ms"].isascii() and params["timeout_ms"].isdigit()
-        ):
-            raise ValidationError("timeout_ms requires a positive decimal integer.")
-        return await container.read_history.history(
-            caller=caller,
-            chat_ref=NamedEntityRef(name=name, id=chat_id),
-            limit=limit,
-            unread_only=unread_only,
-            before_message_id=before_message_id,
-            after_message_id=after_message_id,
-            through_message_id=through_message_id,
-            sender_name=sender_name,
-            keyword=keyword,
-            wait=wait,
-            timeout_ms=timeout_ms,
-            disconnected=request.is_disconnected,
-        )
-
-    @router.get("/messages/{message_id}")
-    def read_single_message(request: Request, message_id: str) -> dict[str, Any]:
-        caller = _auth(request)
-        if "wait" in request.query_params or "timeout_ms" in request.query_params:
-            raise ValidationError("Only history reads can wait.")
-        return container.read_history.handle(caller=caller, message_id=message_id)
+        if request.query_params:
+            raise ValidationError("Supply reading options in the request body.")
+        body.check_fields()
+        return await body.execute(container, caller, request)
 
     @router.post("/chats/{chat_id}/messages")
     def send_message(
@@ -614,8 +578,8 @@ def build_collab_router(
         mode: Literal["auto", "text", "base64", "metadata_only"] = "auto",
     ) -> dict[str, Any]:
         caller = _auth(request)
-        if "wait" in request.query_params or "timeout_ms" in request.query_params:
-            raise ValidationError("Only history reads can wait.")
+        if set(request.query_params) - {"mode"}:
+            raise ValidationError("Attachment accepts mode only.")
         return container.read_attachment.handle(
             caller=caller,
             message_id=message_id,

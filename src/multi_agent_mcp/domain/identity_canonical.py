@@ -86,9 +86,12 @@ def normalize_native_conversation_id(host: str, value: str) -> str:
     """UUIDs use their canonical spelling. Opaque IDs retain byte case."""
     import uuid
 
-    if host in {"codex", "claude_code", "antigravity_cli"} or host.startswith(
-        "remote_"
-    ):
+    if host in {
+        "codex",
+        "claude_code",
+        "antigravity_cli",
+        "grok_build",
+    } or host.startswith("remote_"):
         try:
             return str(uuid.UUID(value))
         except ValueError:

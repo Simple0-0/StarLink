@@ -190,8 +190,8 @@ def _confirm(
             d_state=live_state,
         )
 
-        # Epoch version also fences a concurrent unread selection when an earlier
-        # failed page holds the delivery frontier below this confirmation.
+        # A receipt remains a delivery fact even when a previous failure
+        # prevents the contiguous delivery watermark from advancing.
         uow.delivery_states.update(
             dataclasses.replace(
                 live_state,
@@ -201,21 +201,7 @@ def _confirm(
             ),
             expected_version=live_state.version,
         )
-        covered = uow.messages.read_prefix(
-            live_member,
-            after=live_member.read_through_sequence,
-            confirmed_page=task.frozen_message_ids,
-        )
-        if covered > live_member.read_through_sequence:
-            uow.members.update(
-                dataclasses.replace(
-                    live_member,
-                    read_through_sequence=covered,
-                    version=live_member.version + 1,
-                ),
-                expected_version=live_member.version,
-            )
-
+        uow.messages.record_read(live_member, task.frozen_message_ids or ())
     elif task.delivery_kind is DeliveryKind.GROUP_INVITATION:
         assert task.chat_id is not None
         assert task.target_invitation_id is not None

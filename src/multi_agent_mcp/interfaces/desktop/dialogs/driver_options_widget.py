@@ -40,6 +40,7 @@ PERMISSION_MODE_LABELS: dict[str, str] = {
     "on-request": "on-request — 按需审批",
     "never": "never — 永不审批 [高危]",
     "build": "build — 完整构建模式",
+    "ask": "ask — 询问模式",
 }
 
 CODEX_SANDBOX_MODES: tuple[tuple[str, str], ...] = (
@@ -93,7 +94,7 @@ def format_session_runtime_summary(
         if cfg.get("effort"):
             parts.append(f"effort={cfg['effort']}")
             explicit_any = True
-    elif driver_kind == "opencode":
+    elif driver_kind in ("opencode", "grok_build"):
         if cfg.get("mode"):
             parts.append(str(cfg["mode"]))
             explicit_any = True
@@ -150,7 +151,7 @@ class SessionRuntimeConfigEditorWidget(QWidget):
         self._effort_combo.currentIndexChanged.connect(self._effort_selected)
         lay.addLayout(top_form)
 
-        # Driver-specific stacked panel: 0=claude_code, 1=antigravity_cli, 2=codex, 3=opencode
+        # Driver-specific stacked panel: 0=claude_code, 1=antigravity_cli, 2=codex, 3=mode + effort
         self._stack = QStackedWidget()
 
         # Page 0: Claude Code
@@ -191,13 +192,13 @@ class SessionRuntimeConfigEditorWidget(QWidget):
         xf.addRow("沙箱模式", self._codex_sandbox)
         self._stack.addWidget(p_codex)
 
-        # Page 3: OpenCode
+        # Page 3: OpenCode and Grok Build
         p_oc = QWidget()
         of = QFormLayout(p_oc)
         of.setContentsMargins(0, 0, 0, 0)
         of.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
-        self._oc_mode = self._make_combo()
-        of.addRow("运行模式", self._oc_mode)
+        self._acp_mode = self._make_combo()
+        of.addRow("运行模式", self._acp_mode)
         self._stack.addWidget(p_oc)
 
         lay.addWidget(self._stack)
@@ -262,7 +263,7 @@ class SessionRuntimeConfigEditorWidget(QWidget):
             target_combo = self._codex_approval
         else:
             self._stack.setCurrentIndex(3)
-            target_combo = self._oc_mode
+            target_combo = self._acp_mode
 
         if target_combo is not None:
             prev = target_combo.currentData()
@@ -388,11 +389,11 @@ class SessionRuntimeConfigEditorWidget(QWidget):
             sb = str(cfg.get("sandbox_mode") or "")
             s_idx = self._codex_sandbox.findData(sb)
             self._codex_sandbox.setCurrentIndex(s_idx if s_idx >= 0 else 0)
-        elif self._driver_kind == "opencode":
+        elif self._driver_kind in ("opencode", "grok_build"):
             md = str(cfg.get("mode") or "")
-            idx = self._oc_mode.findData(md)
+            idx = self._acp_mode.findData(md)
             if idx >= 0:
-                self._oc_mode.setCurrentIndex(idx)
+                self._acp_mode.setCurrentIndex(idx)
 
     def build_model_and_runtime_config(self) -> tuple[str | None, dict[str, Any]]:
         model, effort = self._selection()
@@ -429,8 +430,8 @@ class SessionRuntimeConfigEditorWidget(QWidget):
             if effort:
                 cfg["effort"] = effort
             return model, cfg
-        cfg = {"driver_kind": "opencode"}
-        oc_md = str(self._oc_mode.currentData() or "").strip()
+        cfg = {"driver_kind": self._driver_kind}
+        oc_md = str(self._acp_mode.currentData() or "").strip()
         if oc_md:
             cfg["mode"] = oc_md
         if effort:

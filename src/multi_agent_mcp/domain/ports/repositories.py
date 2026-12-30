@@ -21,6 +21,7 @@ from multi_agent_mcp.domain.model.chat import (
     Chat,
     ChatKind,
     ChatMember,
+    ChatStatus,
     MemberDeliveryState,
 )
 from multi_agent_mcp.domain.model.collaboration import EnvironmentAccess, SessionAccess
@@ -349,8 +350,20 @@ class ChatRepository(Protocol):
     ) -> tuple[tuple[AccessibleChat, ...], bool]: ...
 
 
+@dataclass(frozen=True, slots=True)
+class InboxMembership:
+    member: ChatMember
+    status: ChatStatus
+    latest_sequence: int
+    # These pairs are populated only for a sender-scoped query.
+    senders: tuple[tuple[int, int], ...] = ()
+
+
 @runtime_checkable
 class MemberRepository(Protocol):
+    def inbox_memberships(
+        self, session_id: int, *, chat_ids: tuple[int, ...], agent_ids: tuple[int, ...]
+    ) -> tuple[InboxMembership, ...]: ...
     def by_ids(self, ids: tuple[int, ...]) -> dict[int, ChatMember]: ...
     def insert(self, member: ChatMember) -> None: ...
     def update(self, member: ChatMember, *, expected_version: int) -> None: ...
@@ -429,20 +442,26 @@ class EventRepository(Protocol):
 @dataclass(frozen=True, slots=True)
 class UnreadSelection:
     member: ChatMember
-    confirmed_ids: tuple[int, ...]
+    sender_member_ids: tuple[int, ...] = ()
 
 
 @runtime_checkable
 class MessageRepository(Protocol):
-    def unread_counts(self, members: tuple[ChatMember, ...]) -> dict[int, int]: ...
-    def unread_selection(self, member: ChatMember) -> UnreadSelection: ...
-    def read_prefix(
+    def unread_counts(
         self,
-        member: ChatMember,
+        members: tuple[ChatMember, ...],
         *,
-        after: int,
-        confirmed_page: tuple[int, ...] | None = None,
-    ) -> int: ...
+        sender_member_ids: tuple[int, ...] = (),
+    ) -> dict[int, int]: ...
+    def unread_heads(
+        self, members: tuple[ChatMember, ...], *, sender_member_ids: tuple[int, ...]
+    ) -> tuple[int, ...]: ...
+    def record_read(
+        self, member: ChatMember, message_ids: tuple[int, ...]
+    ) -> ChatMember: ...
+    def unread_ids(
+        self, member: ChatMember, message_ids: tuple[int, ...]
+    ) -> tuple[int, ...]: ...
 
     def insert(self, message: ChatMessage) -> None: ...
     def get_by_id(self, *, chat_id: int, message_id: int) -> ChatMessage | None: ...
@@ -486,6 +505,7 @@ class MessageRepository(Protocol):
     def has_incoming(
         self,
         *,
+        sender_member_ids: tuple[int, ...] = (),
         member: ChatMember,
         min_sequence: int,
         after_sequence: int | None,

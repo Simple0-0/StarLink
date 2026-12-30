@@ -45,6 +45,7 @@ from multi_agent_mcp.application.messaging.handlers import (
     ReadHistoryHandler,
     SendMessageHandler,
 )
+from multi_agent_mcp.application.messaging.receiving import ReadIncomingHandler
 from multi_agent_mcp.application.registry.approval_handlers import (
     ApprovalExpirationSweeper,
     ApproveRequestHandler,
@@ -487,6 +488,13 @@ class ApplicationContainer:
         )
 
         # Messaging & Attachment Read Handlers
+        self.read_incoming = ReadIncomingHandler(
+            tx=self.tx,
+            qualifier=self.qualifier,
+            visibility=self.visibility_policy,
+            on_read=self._member_read,
+            activity=self.execution_status,
+        )
         self.read_history = ReadHistoryHandler(
             on_read=self._member_read,
             tx=self.tx,
@@ -520,6 +528,9 @@ class ApplicationContainer:
 
     def attach_delivery_orchestrator(self, orchestrator: Any) -> None:
         self.delivery_orchestrator = orchestrator
+        orchestrator.bind_receipt_listener(
+            lambda chat_id: self.read_incoming.waiters.notify(chat_id=chat_id)
+        )
         self.runtime_interactions.bind_notifiers(
             on_orchestrator_wakeup=orchestrator.notify_new_work
         )
@@ -540,7 +551,7 @@ class ApplicationContainer:
         self._rebind_approval_notifiers()
 
     def ticket_revoked(self, ticket_id: str) -> None:
-        self.read_history.waiters.notify(ticket_id=ticket_id)
+        self.read_incoming.waiters.notify(ticket_id=ticket_id)
         if self.ui_event_broker:
             self.ui_event_broker.publish_ticket_revoked(ticket_id)
 
@@ -588,24 +599,27 @@ class ApplicationContainer:
             self.ui_event_broker.publish_workspace_group_updated(chat_id)
 
     def _group_dissolved(self, chat_id: int) -> None:
-        self.read_history.waiters.notify(chat_id=chat_id)
+        self.read_incoming.waiters.notify(chat_id=chat_id)
         if self.ui_event_broker:
             self.ui_event_broker.publish_directory_updated(chat_id=chat_id)
             self.ui_event_broker.publish_workspace_group_updated(chat_id)
 
     def _chat_updated(self, chat: Chat) -> None:
-        self.read_history.waiters.notify(chat_id=chat.chat_id)
+        self.read_incoming.waiters.notify(chat_id=chat.chat_id)
         if self.ui_event_broker:
             self.ui_event_broker.publish_chat_updated(chat.chat_id)
-            self._member_read(chat.chat_kind, chat.chat_id)
+            self._workspace_changed(chat.chat_kind, chat.chat_id)
 
     def _chat_directory_changed(self, chat: Chat) -> None:
         self._chat_updated(chat)
         if self.ui_event_broker and chat.chat_kind is ChatKind.GROUP:
             self.ui_event_broker.publish_directory_updated(chat_id=chat.chat_id)
 
-    def _message_posted(self, chat: Chat) -> None:
-        self._chat_updated(chat)
+    def _message_posted(self, chat: Chat, recipients: tuple[int, ...]) -> None:
+        self.read_incoming.waiters.notify(chat_id=chat.chat_id, session_ids=recipients)
+        if self.ui_event_broker:
+            self.ui_event_broker.publish_chat_updated(chat.chat_id)
+            self._workspace_changed(chat.chat_kind, chat.chat_id)
         if self.ui_event_broker and (
             chat.chat_kind is ChatKind.GROUP
             or self.policy.allow_control_plane_direct_chat_audit
@@ -614,7 +628,7 @@ class ApplicationContainer:
 
     def _invitation_changed(self, invite: ChatInvitation) -> None:
         if invite.status is InvitationStatus.ACCEPTED:
-            self.read_history.waiters.notify(chat_id=invite.chat_id)
+            self.read_incoming.waiters.notify(chat_id=invite.chat_id)
         broker = self.ui_event_broker
         if not broker:
             return
@@ -632,6 +646,10 @@ class ApplicationContainer:
             broker.publish_delivery_updated(invite.chat_id)
 
     def _member_read(self, kind: ChatKind, chat_id: int) -> None:
+        self.read_incoming.waiters.notify(chat_id=chat_id)
+        self._workspace_changed(kind, chat_id)
+
+    def _workspace_changed(self, kind: ChatKind, chat_id: int) -> None:
         if self.ui_event_broker and (
             kind is ChatKind.GROUP or self.policy.allow_control_plane_direct_chat_audit
         ):
@@ -768,7 +786,7 @@ class ApplicationContainer:
 
     def begin_shutdown(self, *, reason: str = "server_shutdown") -> None:
         """Pre-drain shutdown hook called BEFORE Uvicorn waits on active connections."""
-        self.read_history.waiters.shutdown()
+        self.read_incoming.waiters.shutdown()
         if self.delivery_orchestrator is not None:
             self.delivery_orchestrator.begin_shutdown()
         self.lease_stream_registry.begin_shutdown(reason=reason)

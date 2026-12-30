@@ -504,6 +504,7 @@ class ApprovalReviewDialog(QDialog):
             ("antigravity_cli", "antigravity_cli"),
             ("codex", "codex"),
             ("opencode", "opencode"),
+            ("Grok Build CLI", "grok_build"),
         ]:
             self._reg_driver.addItem(label, val)
         dk = str(src.get("driver_kind") or "claude_code")

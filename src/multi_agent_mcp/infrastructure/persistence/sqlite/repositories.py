@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from dataclasses import replace
 from typing import Any
 
 from multi_agent_mcp.domain.canonical import canonical_json_str
@@ -93,6 +94,7 @@ from multi_agent_mcp.domain.ports.repositories import (
     AccessibleChat,
     ControlChatEntry,
     DirectoryMember,
+    InboxMembership,
     UnreadSelection,
 )
 from multi_agent_mcp.infrastructure.persistence.sqlite.projects import project_filter
@@ -2055,6 +2057,12 @@ class SqliteChatRepository:
                 ),
             )
             _require_updated(cur, entity="chat")
+            if chat.status is ChatStatus.DELETED:
+                self._conn.execute(
+                    """DELETE FROM chat_member_read_ahead WHERE member_id IN
+                    (SELECT member_id FROM chat_member WHERE chat_id=?)""",
+                    (chat.chat_id,),
+                )
         except sqlite3.IntegrityError as exc:
             raise _translate_integrity_error(exc, context="chat.update") from exc
 
@@ -2283,6 +2291,52 @@ def _chat_member_from_row(row: sqlite3.Row) -> ChatMember:
 
 
 class SqliteMemberRepository:
+    def inbox_memberships(
+        self, session_id: int, *, chat_ids: tuple[int, ...], agent_ids: tuple[int, ...]
+    ) -> tuple[InboxMembership, ...]:
+        # Establish a shared chat before resolving a peer's display name.
+        params: list[object] = []
+        peer_join = ""
+        projection = ""
+        if agent_ids:
+            peer_join = """
+                JOIN chat_member peer ON peer.chat_id=m.chat_id
+                 AND peer.session_id IN (SELECT value FROM json_each(?))
+                 AND (peer.status='active' OR (c.chat_kind='direct' AND c.status='closed'))
+            """
+            projection = ",peer.session_id AS peer_id,peer.member_id AS sender_id"
+            params.append(json.dumps(agent_ids))
+        params.append(session_id)
+        chat_filter = ""
+        if chat_ids:
+            chat_filter = " AND m.chat_id IN (SELECT value FROM json_each(?))"
+            params.append(json.dumps(chat_ids))
+        rows = self._conn.execute(
+            f"""
+            SELECT m.*, c.status AS chat_status, c.event_sequence AS latest {projection}
+            FROM chat_member m JOIN chat c ON c.chat_id=m.chat_id {peer_join}
+            WHERE m.session_id=? AND m.status='active' AND c.status IN ('active','closed')
+                {chat_filter} ORDER BY m.chat_id
+        """,
+            params,
+        )
+        own: dict[int, sqlite3.Row] = {}
+        senders: dict[int, list[tuple[int, int]]] = {}
+        for row in rows:
+            cid = row["chat_id"]
+            own[cid] = row
+            if agent_ids:
+                senders.setdefault(cid, []).append((row["peer_id"], row["sender_id"]))
+        return tuple(
+            InboxMembership(
+                _chat_member_from_row(row),
+                ChatStatus(row["chat_status"]),
+                row["latest"],
+                tuple(senders.get(cid, ())),
+            )
+            for cid, row in own.items()
+        )
+
     def by_ids(self, ids: tuple[int, ...]) -> dict[int, ChatMember]:
         if not ids:
             return {}
@@ -2348,6 +2402,16 @@ class SqliteMemberRepository:
                 ),
             )
             _require_updated(cur, entity="chat_member")
+            if member.status is not MemberStatus.ACTIVE:
+                self._conn.execute(
+                    "DELETE FROM chat_member_read_ahead WHERE member_id=?",
+                    (member.member_id,),
+                )
+            elif member.read_through_sequence == member.joined_after_sequence:
+                self._conn.execute(
+                    "DELETE FROM chat_member_read_ahead WHERE member_id=? AND joined_after_sequence<>?",
+                    (member.member_id, member.joined_after_sequence),
+                )
         except sqlite3.IntegrityError as exc:
             raise _translate_integrity_error(exc, context="chat_member.update") from exc
 
@@ -3121,124 +3185,135 @@ class SqliteMessageRepository:
         ).fetchone()
         return self._hydrate_rows([row])[0] if row is not None else None
 
-    def unread_counts(self, members: tuple[ChatMember, ...]) -> dict[int, int]:
-        """Read all members' counts in one snapshot; unpack only confirmed tails above R."""
+    # All receipt queries use the same two-part read set: the contiguous
+    # prefix on the membership, then individual IDs above that prefix.
+    _NEW_FOR_MEMBER = """
+        x.chat_id=m.chat_id AND x.event_sequence>m.read_through_sequence
+        AND x.sender_member_id<>m.member_id
+        AND NOT EXISTS (SELECT 1 FROM chat_member_read_ahead r
+          WHERE r.member_id=m.member_id AND r.joined_after_sequence=m.joined_after_sequence
+          AND r.message_id=x.message_id)
+    """
+
+    def _unread_by_member(
+        self, members: tuple[ChatMember, ...], senders: tuple[int, ...], *, heads: bool
+    ) -> list[sqlite3.Row]:
         if not members:
-            return {}
-        rows = self._conn.execute(
-            """
-            WITH target AS MATERIALIZED (
-                SELECT member_id, chat_id, joined_after_sequence, read_through_sequence
-                FROM chat_member WHERE member_id IN (SELECT value FROM json_each(?))
-            ), confirmed AS (
-                SELECT m.member_id, count(DISTINCT msg.message_id) AS n
-                -- Keep json_each before the message PK lookup. Reordering this join
-                -- would scan the entire unread tail once per confirmed batch.
-                FROM target m CROSS JOIN delivery_task d
-                  ON d.chat_id=m.chat_id AND d.target_member_id=m.member_id
-                  AND d.joined_after_sequence=m.joined_after_sequence
-                  AND d.status='delivered' AND d.frozen_end_sequence>m.read_through_sequence
-                  AND d.delivery_kind='chat_messages'
-                CROSS JOIN json_each(d.frozen_message_ids_json) ids
-                CROSS JOIN chat_message msg ON msg.message_id=ids.value AND msg.chat_id=m.chat_id
-                  AND msg.event_sequence>m.read_through_sequence AND msg.sender_member_id<>m.member_id
-                GROUP BY m.member_id
-            )
-            SELECT t.member_id, (
-                SELECT count(*) FROM chat_message a
-                WHERE a.chat_id=t.chat_id AND a.event_sequence>t.read_through_sequence
-                  AND a.sender_member_id<>t.member_id
-            ) - COALESCE(c.n,0) AS n
-            FROM target t LEFT JOIN confirmed c ON c.member_id=t.member_id
-            """,
-            (json.dumps([m.member_id for m in members]),),
-        )
-        return {r["member_id"]: r["n"] for r in rows}
+            return []
+        args: list[Any] = []
+        where = self._NEW_FOR_MEMBER
+        if senders:
+            where += " AND x.sender_member_id IN (SELECT value FROM json_each(?))"
+            args.append(json.dumps(senders))
+        args.append(json.dumps([m.member_id for m in members]))
+        if heads:
+            sql = f"""SELECT m.member_id FROM chat_member m JOIN chat_message first_msg
+                ON first_msg.message_id=(SELECT x.message_id FROM chat_message x
+                  WHERE {where} ORDER BY x.event_sequence LIMIT 1)
+                WHERE m.member_id IN (SELECT value FROM json_each(?))
+                ORDER BY first_msg.sent_at_ms,first_msg.message_id"""
+        else:
+            sql = f"""SELECT m.member_id,(SELECT count(*) FROM chat_message x
+                WHERE {where}) AS n FROM chat_member m
+                WHERE m.member_id IN (SELECT value FROM json_each(?))"""
+        return self._conn.execute(sql, args).fetchall()
 
-    def unread_selection(self, member: ChatMember) -> UnreadSelection:
-        # Frozen IDs, never a through_sequence range. The list can have holes.
-        rows = self._conn.execute(
-            """SELECT frozen_message_ids_json FROM delivery_task
-            WHERE chat_id=? AND target_member_id=? AND joined_after_sequence=?
-              AND status='delivered' AND frozen_end_sequence>? AND delivery_kind='chat_messages'
-            ORDER BY frozen_end_sequence""",
-            (
-                member.chat_id,
-                member.member_id,
-                member.joined_after_sequence,
-                member.read_through_sequence,
-            ),
-        )
-        ids = []
-        for row in rows:
-            page = json.loads(row[0])
-            if (
-                not isinstance(page, list)
-                or not page
-                or any(type(i) is not int or i <= 0 for i in page)
-            ):
-                raise PersistenceError("Invalid confirmed message page.")
-            ids.extend(page)
-        return UnreadSelection(member, tuple(ids))
-
-    def read_prefix(
+    def unread_counts(
         self,
-        member: ChatMember,
+        members: tuple[ChatMember, ...],
         *,
-        after: int,
-        confirmed_page: tuple[int, ...] | None = None,
-    ) -> int:
-        """Extend consumption only across proven incoming messages, stopping at the first hole."""
-        latest = self._conn.execute(
-            """SELECT max(frozen_end_sequence) FROM delivery_task
-            WHERE chat_id=? AND target_member_id=? AND joined_after_sequence=?
-              AND status='delivered' AND frozen_end_sequence>? AND delivery_kind='chat_messages'""",
-            (member.chat_id, member.member_id, member.joined_after_sequence, after),
-        ).fetchone()[0]
-        if latest is None:
-            return after
-        if confirmed_page is not None:
-            first = self._conn.execute(
-                """SELECT message_id FROM chat_message WHERE chat_id=? AND event_sequence>?
-                AND sender_member_id<>? ORDER BY event_sequence LIMIT 1""",
-                (member.chat_id, after, member.member_id),
-            ).fetchone()
-            if first is None or first[0] not in confirmed_page:
-                return after
-        cursor = after
-        # Keyset chunks bound memory even after a very old unresolved delivery.
-        while cursor < latest:
-            rows = self._conn.execute(
-                """SELECT message_id,event_sequence FROM chat_message
-                WHERE chat_id=? AND event_sequence>? AND event_sequence<=? AND sender_member_id<>?
-                ORDER BY event_sequence LIMIT 256""",
-                (member.chat_id, cursor, latest, member.member_id),
-            ).fetchall()
-            if not rows:
-                break
-            # Pages are frozen in message order. Include the first page that crosses the chunk boundary.
-            confirmed = self._conn.execute(
-                """SELECT frozen_message_ids_json,frozen_end_sequence FROM delivery_task
-                WHERE chat_id=? AND target_member_id=? AND joined_after_sequence=?
-                AND status='delivered' AND frozen_end_sequence>? AND delivery_kind='chat_messages'
-                ORDER BY frozen_end_sequence""",
+        sender_member_ids: tuple[int, ...] = (),
+    ) -> dict[int, int]:
+        return {
+            row["member_id"]: row["n"]
+            for row in self._unread_by_member(members, sender_member_ids, heads=False)
+        }
+
+    def unread_heads(
+        self, members: tuple[ChatMember, ...], *, sender_member_ids: tuple[int, ...]
+    ) -> tuple[int, ...]:
+        return tuple(
+            row["member_id"]
+            for row in self._unread_by_member(members, sender_member_ids, heads=True)
+        )
+
+    def _unread_positions(
+        self, member: ChatMember, ids: tuple[int, ...]
+    ) -> list[sqlite3.Row]:
+        if not ids:
+            return []
+        return self._conn.execute(
+            f"""
+            SELECT x.message_id,x.event_sequence FROM chat_member m JOIN chat_message x
+              ON {self._NEW_FOR_MEMBER}
+            WHERE m.member_id=? AND m.chat_id=? AND m.joined_after_sequence=?
+              AND m.status='active' AND x.message_id IN (SELECT value FROM json_each(?))
+            ORDER BY x.event_sequence""",
+            (
+                member.member_id,
+                member.chat_id,
+                member.joined_after_sequence,
+                json.dumps(ids),
+            ),
+        ).fetchall()
+
+    def unread_ids(
+        self, member: ChatMember, message_ids: tuple[int, ...]
+    ) -> tuple[int, ...]:
+        return tuple(
+            r["message_id"] for r in self._unread_positions(member, message_ids)
+        )
+
+    def record_read(
+        self, member: ChatMember, message_ids: tuple[int, ...]
+    ) -> ChatMember:
+        """Atomically union actual returned/confirmed incoming IDs, compacting the prefix."""
+        fresh = self._unread_positions(member, message_ids)
+        if not fresh:
+            return member
+        # Look for the first real hole after taking this selection. A sequence
+        # may represent a membership change or an outgoing message.
+        gap = self._conn.execute(
+            f"""SELECT x.event_sequence FROM chat_member m JOIN chat_message x
+            ON {self._NEW_FOR_MEMBER}
+            WHERE m.member_id=? AND x.message_id NOT IN (SELECT value FROM json_each(?))
+            ORDER BY x.event_sequence LIMIT 1""",
+            (member.member_id, json.dumps(message_ids)),
+        ).fetchone()
+        previous = member.read_through_sequence
+        end = (
+            self._conn.execute(
+                """SELECT max(event_sequence) FROM chat_message
+            WHERE chat_id=? AND sender_member_id<>? AND event_sequence>?
+              AND event_sequence<?""",
                 (
                     member.chat_id,
                     member.member_id,
-                    member.joined_after_sequence,
-                    cursor,
+                    previous,
+                    gap[0] if gap else 2**63 - 1,
                 ),
+            ).fetchone()[0]
+            or previous
+        )
+        updated = replace(member, read_through_sequence=end, version=member.version + 1)
+        SqliteMemberRepository(self._conn).update(
+            updated, expected_version=member.version
+        )
+        key = (member.member_id, member.joined_after_sequence)
+        if end > previous:
+            self._conn.execute(
+                """DELETE FROM chat_member_read_ahead
+                WHERE member_id=? AND joined_after_sequence=? AND message_id IN (
+                    SELECT message_id FROM chat_message WHERE chat_id=? AND event_sequence>? AND event_sequence<=?
+                )""",
+                (*key, member.chat_id, previous, end),
             )
-            ids: set[int] = set()
-            for page in confirmed:
-                ids.update(json.loads(page[0]))
-                if page[1] >= rows[-1][1]:
-                    break
-            for message_id, seq in rows:
-                if message_id not in ids:
-                    return cursor
-                cursor = seq
-        return cursor
+        self._conn.executemany(
+            """INSERT INTO chat_member_read_ahead
+            (member_id,joined_after_sequence,message_id) VALUES(?,?,?)""",
+            [(*key, r["message_id"]) for r in fresh if r["event_sequence"] > end],
+        )
+        return updated
 
     @staticmethod
     def _build_filter_where(
@@ -3265,9 +3340,14 @@ class SqliteMessageRepository:
             incoming_for = unread.member
             clauses.append("event_sequence > ?")
             params.append(unread.member.read_through_sequence)
-            if unread.confirmed_ids:
-                clauses.append("message_id NOT IN (SELECT value FROM json_each(?))")
-                params.append(json.dumps(unread.confirmed_ids))
+            clauses.append("""NOT EXISTS (SELECT 1 FROM chat_member_read_ahead r
+                WHERE r.member_id=? AND r.joined_after_sequence=? AND r.message_id=chat_message.message_id)""")
+            params.extend(
+                [unread.member.member_id, unread.member.joined_after_sequence]
+            )
+            if unread.sender_member_ids:
+                clauses.append("sender_member_id IN (SELECT value FROM json_each(?))")
+                params.append(json.dumps(unread.sender_member_ids))
         if incoming_for is not None:
             if incoming_for.chat_id != chat_id:
                 raise ValueError("Recipient belongs to a different chat.")
@@ -3403,6 +3483,7 @@ class SqliteMessageRepository:
     def has_incoming(
         self,
         *,
+        sender_member_ids: tuple[int, ...] = (),
         member: ChatMember,
         min_sequence: int,
         after_sequence: int | None,
@@ -3419,6 +3500,9 @@ class SqliteMessageRepository:
             sender_name=sender_name,
             keyword=keyword,
         )
+        if sender_member_ids:
+            where += " AND sender_member_id IN (SELECT value FROM json_each(?))"
+            params.append(json.dumps(sender_member_ids))
         return (
             self._conn.execute(
                 f"SELECT 1 FROM chat_message WHERE {where} LIMIT 1", params

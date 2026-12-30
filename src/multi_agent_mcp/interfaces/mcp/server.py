@@ -25,7 +25,6 @@ from multi_agent_mcp.domain.model.collaboration import (
     collaboration_subject,
     execution_environment,
 )
-from multi_agent_mcp.domain.model.common import NamedEntityRef
 from multi_agent_mcp.domain.model.ticket import (
     ALL_MCP_TOOL_NAMES,
     AgentAddAction,
@@ -50,6 +49,7 @@ from multi_agent_mcp.interfaces.mcp.schemas import (
     WorkspaceRequestDraftSchema,
     simplify_tool_json_schema,
 )
+from multi_agent_mcp.interfaces.message_read import READ_FIELDS, MessageReadRequest
 from multi_agent_mcp.interfaces.workspace_selection import WorkspaceSelectionSchema
 
 # Fields required by the tool signature are shared by every action.
@@ -122,21 +122,7 @@ _ACTION_FIELDS: dict[str, dict[str, ActionFields]] = {
         "cancel": ActionFields(required=("request_id", "operation_id")),
     },
     "message_read": {
-        "history": ActionFields(
-            required=("chat",),
-            optional=(
-                "limit",
-                "unread_only",
-                "wait",
-                "timeout_ms",
-                "before_message_id",
-                "after_message_id",
-                "through_message_id",
-                "sender_name",
-                "keyword",
-            ),
-        ),
-        "message": ActionFields(required=("message_id",), optional=("chat",)),
+        **{key: ActionFields(optional=fields) for key, fields in READ_FIELDS.items()},
         "attachment": ActionFields(
             required=("message_id", "attachment_id"), optional=("chat", "mode")
         ),
@@ -252,7 +238,7 @@ def create_multi_agent_mcp_server(
             "Names can repeat. Copy only {name,id} for references. "
             "Agents collaborate. Environments run software. "
             "Projects (prj_) label Agents and chats independently and grant no access. "
-            "Use a new operation_id per write. Retry unchanged with the same ID."
+            "active_fetch checks for messages directly. auto_receive uses chat notification settings. Use fresh operation IDs and retry unchanged."
         ),
     )
 
@@ -314,7 +300,7 @@ def create_multi_agent_mcp_server(
             Field(description="agents/chats only. Filter by one prj_ ID."),
         ] = None,
     ) -> CallToolResult:
-        """Find Agents, projects, environments, models and chats. Check your profile, chat members and group invitations."""
+        """Find Agents, projects, environments, models and chats. Check new messages with message_read(incoming). Activity does not prove a reply."""
 
         def read(caller: CallerContext) -> dict[str, Any]:
             if action == "projects":
@@ -532,7 +518,8 @@ def create_multi_agent_mcp_server(
             str | None, Field(description="What this environment runs.")
         ] = None,
         driver_kind: Annotated[
-            Literal["claude_code", "antigravity_cli", "codex", "opencode"] | None,
+            Literal["claude_code", "antigravity_cli", "codex", "opencode", "grok_build"]
+            | None,
             Field(description="Managed CLI driver."),
         ] = None,
         transport_kind: Annotated[
@@ -747,66 +734,85 @@ def create_multi_agent_mcp_server(
         action: Annotated[
             MessageReadAction,
             Field(
-                description="history for recent or older pages. message for one msg_ ID. attachment for a file in a message."
+                description="incoming collects unread mail. history browses a chat or gets one message by ID. Returned messages from others are marked read."
             ),
         ],
         ctx: Context,
-        chat: Annotated[
-            NamedEntityRefSchema | None,
-            Field(description="Required for history. Optional cross-check otherwise."),
+        chats: Annotated[
+            list[NamedEntityRefSchema] | None,
+            Field(
+                description="incoming only. Select 1–16 chats. Combine with agents to narrow senders. Omit both and after_message_id for all chats."
+            ),
         ] = None,
-        limit: Annotated[
-            int,
-            Field(description="History page size, 1–100."),
-        ] = 20,
-        unread_only: Annotated[
-            bool,
+        agents: Annotated[
+            list[NamedEntityRefSchema] | None,
             Field(
-                description="Exclude your own and confirmed messages. Only contiguous unread pages without keyword, sender or before filters advance read position."
+                description="incoming only. Only these agt_ senders in shared direct and group chats. With chats, only inside those chats. Up to 16."
             ),
-        ] = False,
+        ] = None,
         wait: Annotated[
-            bool,
+            bool | None,
             Field(
-                description="history only. Wait for other senders. Old matches can return immediately. Does not advance read position. Omit before, through and unread_only."
+                description="incoming only. Check once by default. For tasks lasting minutes or hours, set true to wait if empty. Same filters and read rules."
             ),
-        ] = False,
-        timeout_ms: Annotated[
+        ] = None,
+        timeout_seconds: Annotated[
             int | None,
             Field(
                 gt=0,
-                description="Positive milliseconds with wait=true. Omit for no service deadline. Access loss or disconnect ends the wait.",
+                description="Positive whole seconds with wait=true (1800 = 30 minutes). Omit for no service deadline. A timeout ends only this wait.",
             ),
         ] = None,
-        before_message_id: Annotated[
-            str | None,
+        chat: Annotated[
+            NamedEntityRefSchema | None,
             Field(
-                description="History before this msg_ ID. Use next_before_message_id for older messages."
+                description="Required for a history timeline. Optional cross-check for an exact message or attachment."
+            ),
+        ] = None,
+        limit: Annotated[
+            int | None,
+            Field(
+                ge=1,
+                le=100,
+                description="Total messages in this response, 1–100. Default 20 across selected chats.",
+            ),
+        ] = None,
+        scope: Annotated[
+            Literal["all", "unread"] | None,
+            Field(
+                description="History timeline only. All visible messages by default, or unread messages only."
             ),
         ] = None,
         after_message_id: Annotated[
             str | None,
             Field(
-                description="History after this msg_ ID. To wait for later arrivals, use the send receipt’s message_id."
+                description="Forward history cursor. On incoming, use this ID without chats or agents for later messages from others, including read ones."
             ),
+        ] = None,
+        before_message_id: Annotated[
+            str | None, Field(description="Timeline only. Older than this message.")
         ] = None,
         through_message_id: Annotated[
             str | None,
-            Field(
-                description="Inclusive upper bound for history. Reuse it to exclude later arrivals."
-            ),
+            Field(description="Timeline only. Include messages up to this ID."),
         ] = None,
         sender_name: Annotated[
             str | None,
-            Field(description="History. Exact name at send time, possibly shared."),
+            Field(
+                description="One chat. Exact name at send time, possibly shared. Use agents to select senders by ID."
+            ),
         ] = None,
         keyword: Annotated[
             str | None,
-            Field(description="History text filter."),
+            Field(
+                description="Search one chat. Only matching messages returned to you are marked read."
+            ),
         ] = None,
         message_id: Annotated[
             str | None,
-            Field(description="Required for message and attachment."),
+            Field(
+                description="On history, fetch this exact msg_ ID without paging. On attachment, the containing message."
+            ),
         ] = None,
         attachment_id: Annotated[
             str | None,
@@ -814,48 +820,40 @@ def create_multi_agent_mcp_server(
         ] = None,
         mode: Annotated[
             Literal["auto", "text", "base64", "metadata_only"],
-            Field(
-                description="Attachment encoding. metadata_only avoids loading its contents."
-            ),
+            Field(description="Attachment only. Choose encoding or metadata_only."),
         ] = "auto",
     ) -> CallToolResult:
-        """Read recent or older messages, one message or an attachment. On history use wait=true for incoming, unread_only=true for unread."""
+        """Agent replies often take minutes and can take hours. Check incoming now or use wait=true to avoid polling. Read history or attachments."""
         try:
             caller = _tool_caller(ctx, f"message_read:{action}")
-            ref = chat.to_domain() if chat is not None else None
-            if action == "history":
-                data = await container.read_history.history(
-                    caller=caller,
-                    chat_ref=cast(NamedEntityRef, ref),
-                    limit=limit,
-                    unread_only=unread_only,
-                    before_message_id=before_message_id,
-                    after_message_id=after_message_id,
-                    through_message_id=through_message_id,
-                    sender_name=sender_name,
-                    keyword=keyword,
-                    wait=wait,
-                    timeout_ms=timeout_ms,
-                    disconnected=ctx.request_context.request.is_disconnected,
-                )
-            elif action == "message":
-                data = await container.tx.run(
-                    partial(
-                        container.read_history.handle,
-                        caller=caller,
-                        chat_ref=ref,
-                        message_id=cast(str, message_id),
-                    )
-                )
-            else:
+            if action == "attachment":
                 data = await asyncio.to_thread(
                     container.read_attachment.handle,
                     caller=caller,
                     message_id=cast(str, message_id),
                     attachment_id=cast(str, attachment_id),
-                    chat_ref=ref,
+                    chat_ref=chat.to_domain() if chat else None,
                     mode=mode,
                 )
+            else:
+                request = ctx.request_context.request
+                read = MessageReadRequest(
+                    action=action,
+                    chat=chat,
+                    chats=chats,
+                    agents=agents,
+                    wait=wait,
+                    timeout_seconds=timeout_seconds,
+                    scope=scope,
+                    limit=limit,
+                    before_message_id=before_message_id,
+                    after_message_id=after_message_id,
+                    through_message_id=through_message_id,
+                    sender_name=sender_name,
+                    keyword=keyword,
+                    message_id=message_id,
+                )
+                data = await read.execute(container, caller, request)
             return _json_tool_result(data)
         except (DomainError, ValueError, TypeError) as exc:
             return _tool_failure(exc)
@@ -894,7 +892,7 @@ def create_multi_agent_mcp_server(
             ),
         ] = "next",
     ) -> CallToolResult:
-        """Send a message or reply. Receipt confirms posting only. For long text, share a document’s absolute path if recipients can access it."""
+        """Post or reply. Receipt confirms posting only. To wait, use message_read(incoming, wait=true). Share accessible absolute paths for long text."""
         try:
             receipt = container.send_message.handle(
                 caller=_tool_caller(ctx, "message_send"),

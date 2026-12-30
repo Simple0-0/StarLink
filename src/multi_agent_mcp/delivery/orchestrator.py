@@ -27,6 +27,7 @@ from multi_agent_mcp.delivery.message_page import (
     FrozenPage,
     MessagePagePlanner,
     page_floor,
+    reconcile_read_page,
 )
 from multi_agent_mcp.delivery.settlement import record_input, record_outcome
 from multi_agent_mcp.domain.canonical import canonical_json_str, now_ms
@@ -126,6 +127,7 @@ class _ClaimPlan:
     chat: Chat | None
     floor: int | None = None
     page: FrozenPage | None = None
+    member_version: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -296,6 +298,7 @@ class DeliveryOrchestrator:
         self._draining_runtimes: set[str] = set()
         self._session_dispatch_locks: dict[int, asyncio.Lock] = {}
         self._delivery_signal_listener: Callable[[int | None], None] | None = None
+        self._receipt_listener: Callable[[int], None] | None = None
 
     def _get_session_dispatch_lock(self, session_id: int) -> asyncio.Lock:
         lock = self._session_dispatch_locks.get(session_id)
@@ -307,12 +310,17 @@ class DeliveryOrchestrator:
     def bind_mcp_only_port_resolver(self, resolver: Callable[[], int | None]) -> None:
         self._resolve_mcp_only_port = resolver
 
+    def bind_receipt_listener(self, listener: Callable[[int], None]) -> None:
+        self._receipt_listener = listener
+
     def bind_delivery_signal_listener(
         self, listener: Callable[[int | None], None]
     ) -> None:
         self._delivery_signal_listener = listener
 
     async def _emit_delivery_signal(self, chat_id: int | None) -> None:
+        if chat_id is not None and self._receipt_listener is not None:
+            self._receipt_listener(chat_id)
         if self._delivery_signal_listener is not None:
             try:
                 await self._tx.run(partial(self._delivery_signal_listener, chat_id))
@@ -1130,6 +1138,7 @@ class DeliveryOrchestrator:
                 agent = agents.get(session.agent_id) if session else None
                 chat = chats.get(task.chat_id) if task.chat_id is not None else None
                 floor = None
+                member_version = None
                 page = None
                 if (
                     session
@@ -1157,6 +1166,7 @@ class DeliveryOrchestrator:
                         and member.status is MemberStatus.ACTIVE
                         and chat.status is ChatStatus.ACTIVE
                     ):
+                        member_version = member.version
                         floor = page_floor(uow, task, member, state)
                         page = self._pages.prepare(
                             uow,
@@ -1169,7 +1179,9 @@ class DeliveryOrchestrator:
                             t_now=now_ms(),
                         )
                 plans.append(
-                    _ClaimPlan(cursor, task, session, agent, chat, floor, page)
+                    _ClaimPlan(
+                        cursor, task, session, agent, chat, floor, page, member_version
+                    )
                 )
         return plans
 
@@ -1534,9 +1546,13 @@ class DeliveryOrchestrator:
                     ):
                         continue
 
+                    cand = reconcile_read_page(uow, cand, member, t_now)
+                    if cand is None:
+                        continue
                     if cand.frozen_message_ids is None:
                         if (
                             plan.chat is None
+                            or member.version != plan.member_version
                             or plan.chat.title != chat.title
                             or plan.chat.history_visibility != chat.history_visibility
                             or page_floor(uow, cand, member, d_state) != plan.floor
@@ -2248,6 +2264,10 @@ class DeliveryOrchestrator:
                             )
                             return _CancelledBeforeDispatch(
                                 task.chat_id, "participation_epoch_expired"
+                            )
+                        if reconcile_read_page(uow, task, member, t_now) is not task:
+                            return _CancelledBeforeDispatch(
+                                task.chat_id, "read_before_dispatch"
                             )
                     else:
                         assert task.target_invitation_id is not None

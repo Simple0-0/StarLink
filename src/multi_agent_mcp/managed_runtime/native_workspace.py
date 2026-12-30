@@ -263,7 +263,54 @@ def _claude_records(projects: Path, sid: str | None) -> list[dict]:
     return rows
 
 
+def _grok_records(root: Path, sid: str | None) -> list[dict]:
+    sessions = root / "sessions"
+    if sid is None and not sessions.exists():
+        return []
+    directories = [sessions / str(uuid.UUID(sid))] if sid else sessions.iterdir()
+    rows = []
+    for directory in directories:
+        try:
+            canonical = str(uuid.UUID(directory.name))
+        except ValueError:
+            continue
+        if (
+            directory.is_symlink()
+            or canonical != directory.name
+            or not directory.is_dir()
+        ):
+            continue
+        path = directory / "meta.json"
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue
+        if (
+            not isinstance(data, dict)
+            or data.get("sessionId") != canonical
+            or data.get("isArchived")
+        ):
+            continue
+        roots = data.get("workspacePaths")
+        if not isinstance(roots, list) or not all(isinstance(x, str) for x in roots):
+            raise ValueError("Invalid Grok workspace paths")
+        timestamp = data.get("updatedAtMs") or data.get("createdAtMs")
+        if type(timestamp) is not int:
+            raise ValueError("Invalid Grok session timestamp")
+        rows.append(
+            dict(
+                id=canonical,
+                title=str(data.get("title") or "")[:128],
+                updated_at_ms=timestamp,
+                declared=roots,
+            )
+        )
+    return rows
+
+
 def workspace_records(driver: str, root: Path, sid: str | None) -> list[dict]:
+    if driver == "grok_build":
+        return _grok_records(root, sid)
     if driver == "antigravity_cli":
         return _antigravity_records(root, sid)
     if driver == "claude_code":

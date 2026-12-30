@@ -1,4 +1,4 @@
-"""Offline v11–v15 -> v16 export. Explicit source and fresh candidate; never switches a live service."""
+"""Offline v11–v17 -> v18 export. Explicit source and fresh candidate; never switches a live service."""
 
 from __future__ import annotations
 
@@ -22,6 +22,8 @@ from multi_agent_mcp.infrastructure.persistence.sqlite.connection import (
     verify_schema_integrity,
 )
 
+_V17_SCHEMA_SHA256 = "6cdcd942a9f105cde0c68ccff4312483837062d7e19470144811c27b37276550"
+_V16_SCHEMA_SHA256 = "7c1b2fdc8219291a95c2d0f0591610e4278887af546ed9525e7ffd4cbe9ae1f9"
 _V15_SCHEMA_SHA256 = "fc1c575683bfa41730d23370ab96ad709aac733f37a3a4c0e59ccd1e31875c73"
 _V14_SCHEMA_SHA256 = "cb4e3c355f2231f3555ca9f8da8946d415ab51ec1f5e0b338f87c62861f74659"
 _V13_SCHEMA_SHA256 = "73725547ab9074eeca26fb088ba3aabb0c3e39f8efb67d6b2486d669f831e1a1"
@@ -37,9 +39,11 @@ def _source_version(source: sqlite3.Connection) -> int:
         13: _V13_SCHEMA_SHA256,
         14: _V14_SCHEMA_SHA256,
         15: _V15_SCHEMA_SHA256,
+        16: _V16_SCHEMA_SHA256,
+        17: _V17_SCHEMA_SHA256,
     }.get(version)
     if expected is None:
-        raise ValueError("Expected a v11–v15 backup")
+        raise ValueError("Expected a v11–v17 backup")
     ddl = list(
         source.execute(
             "SELECT type,name,sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name"
@@ -48,7 +52,7 @@ def _source_version(source: sqlite3.Connection) -> int:
     if hashlib.sha256(json.dumps(ddl).encode()).hexdigest() != expected:
         raise ValueError(f"Unknown v{version} schema")
     if (
-        version == 15
+        version >= 15
         and source.execute(
             "SELECT 1 FROM session_runtime_lease UNION ALL SELECT 1 FROM delivery_task WHERE status='claimed' LIMIT 1"
         ).fetchone()
@@ -312,6 +316,45 @@ def _row_digest(row: dict[str, Any]) -> bytes:
     ).digest()
 
 
+def _restore_read_ahead(db: sqlite3.Connection) -> int:
+    """Import only confirmed recipient IDs above the existing prefix in the current epoch."""
+    # _audit_candidate already validated ownership, epoch and the exact ordered IDs.
+    db.execute("""
+        INSERT INTO chat_member_read_ahead(member_id,joined_after_sequence,message_id)
+        SELECT DISTINCT m.member_id,m.joined_after_sequence,x.message_id
+        FROM chat_member m JOIN chat c ON c.chat_id=m.chat_id AND c.status IN ('active','closed') JOIN delivery_task d
+          ON m.member_id=d.target_member_id AND d.chat_id=m.chat_id
+          AND d.joined_after_sequence=m.joined_after_sequence
+        JOIN json_each(d.frozen_message_ids_json) j
+        JOIN chat_message x ON x.message_id=j.value AND x.chat_id=m.chat_id
+        WHERE m.status='active' AND d.delivery_kind='chat_messages' AND d.status='delivered'
+          AND x.event_sequence>m.read_through_sequence AND x.sender_member_id<>m.member_id
+    """)
+    # Verify the old and new unread sets in both directions, independently of page boundaries.
+    mismatch = db.execute("""
+        WITH candidates AS (
+          SELECT m.member_id mid,m.joined_after_sequence epoch,x.message_id msg
+          FROM chat_member m JOIN chat c ON c.chat_id=m.chat_id AND c.status IN ('active','closed') JOIN chat_message x ON x.chat_id=m.chat_id
+          WHERE m.status='active' AND x.sender_member_id<>m.member_id AND x.event_sequence>m.read_through_sequence
+        ), confirmed AS (
+          SELECT d.target_member_id,d.joined_after_sequence,j.value
+          FROM delivery_task d JOIN json_each(d.frozen_message_ids_json) j
+          WHERE d.delivery_kind='chat_messages' AND d.status='delivered'
+        ), previous AS (
+          SELECT * FROM candidates EXCEPT SELECT * FROM confirmed
+        ), current AS (
+          SELECT * FROM candidates EXCEPT SELECT member_id,joined_after_sequence,message_id FROM chat_member_read_ahead
+        )
+        SELECT * FROM (SELECT * FROM previous EXCEPT SELECT * FROM current)
+        UNION ALL
+        SELECT * FROM (SELECT * FROM current EXCEPT SELECT * FROM previous)
+        LIMIT 1
+    """).fetchone()
+    if mismatch:
+        raise ValueError(f"Unread selection changed for member {mismatch[0]}")
+    return db.execute("SELECT count(*) FROM chat_member_read_ahead").fetchone()[0]
+
+
 def export_workspace(source_path: Path, destination: Path) -> dict[str, int]:
     """Read a stopped backup under one snapshot and create a verified, independent database."""
     if destination.exists() or not source_path.is_file():
@@ -336,7 +379,7 @@ def export_workspace(source_path: Path, destination: Path) -> dict[str, int]:
                 with dst:
                     dst.execute("BEGIN IMMEDIATE")
                     dst.execute("PRAGMA defer_foreign_keys=ON")
-                    for table in sorted(EXPECTED_TABLES):
+                    for table in sorted(EXPECTED_TABLES - {"chat_member_read_ahead"}):
                         if source_version < 15 and table in {
                             "control_project",
                             "control_project_item",
@@ -398,9 +441,9 @@ def export_workspace(source_path: Path, destination: Path) -> dict[str, int]:
                                         ref["id"], entity_kind="session"
                                     )
                                     row["resulting_session_name_snapshot"] = ref["name"]
-                            if table == "member_delivery_state":
+                            if source_version < 16 and table == "member_delivery_state":
                                 del row["notified_scan_sequence"]
-                            if table == "delivery_task":
+                            if source_version < 16 and table == "delivery_task":
                                 row["dispatch_history"] = _dispatch_history(row)
                             expected.update(_row_digest(row))
                             fields = ",".join(row)
@@ -426,6 +469,7 @@ def export_workspace(source_path: Path, destination: Path) -> dict[str, int]:
                     dst.execute(f"PRAGMA user_version={SCHEMA_USER_VERSION}")
                     verify_schema_integrity(dst, db_path=destination)
                     _audit_candidate(dst)
+                    counts["chat_member_read_ahead"] = _restore_read_ahead(dst)
                     if (
                         dst.execute("PRAGMA foreign_key_check").fetchone()
                         or dst.execute("PRAGMA integrity_check").fetchone()[0] != "ok"

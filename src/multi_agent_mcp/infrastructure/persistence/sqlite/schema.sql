@@ -1,4 +1,4 @@
--- Standalone Multi-Agent MCP Service SQLite Schema v16 (20 tables)
+-- Standalone Multi-Agent MCP Service SQLite Schema v18 (21 tables)
 
 PRAGMA foreign_keys = ON;
 
@@ -8,7 +8,7 @@ CREATE TABLE IF NOT EXISTS registered_agent (
     description TEXT NOT NULL,
     status TEXT NOT NULL CHECK (status IN ('active', 'disabled')),
     wakeup_mode TEXT NOT NULL CHECK (wakeup_mode IN ('pull_only', 'sdk_driver', 'http_push')),
-    driver_kind TEXT NOT NULL CHECK (driver_kind IN ('none', 'claude_code', 'antigravity_cli', 'codex', 'opencode', 'http_push')),
+    driver_kind TEXT NOT NULL CHECK (driver_kind IN ('none', 'claude_code', 'antigravity_cli', 'codex', 'opencode', 'grok_build', 'http_push')),
     transport_kind TEXT NOT NULL CHECK (transport_kind IN ('none', 'local_process', 'ssh_process', 'http')),
     transport_json TEXT NOT NULL,
     driver_config_json TEXT NOT NULL,
@@ -26,7 +26,7 @@ CREATE TABLE IF NOT EXISTS registered_agent (
     CHECK (
         (wakeup_mode = 'pull_only' AND driver_kind = 'none' AND transport_kind = 'none' AND launch_spec_json IS NULL AND mcp_callback_json IS NULL AND workspaces_json = '[]' AND allowed_permission_modes_json = '[]' AND default_model IS NULL AND max_live_sessions IS NOT NULL) OR
         (wakeup_mode = 'http_push' AND driver_kind = 'http_push' AND transport_kind = 'http' AND launch_spec_json IS NULL AND mcp_callback_json IS NULL AND workspaces_json = '[]' AND allowed_permission_modes_json = '[]' AND default_model IS NULL AND max_live_sessions IS NULL) OR
-        (wakeup_mode = 'sdk_driver' AND driver_kind IN ('claude_code', 'antigravity_cli', 'codex', 'opencode') AND transport_kind IN ('local_process', 'ssh_process') AND launch_spec_json IS NOT NULL AND mcp_callback_json IS NOT NULL AND max_live_sessions IS NOT NULL)
+        (wakeup_mode = 'sdk_driver' AND driver_kind IN ('claude_code', 'antigravity_cli', 'codex', 'opencode', 'grok_build') AND transport_kind IN ('local_process', 'ssh_process') AND launch_spec_json IS NOT NULL AND mcp_callback_json IS NOT NULL AND max_live_sessions IS NOT NULL)
     )
 );
 CREATE INDEX IF NOT EXISTS idx_registered_agent_status ON registered_agent(status, agent_id);
@@ -295,6 +295,16 @@ CREATE TABLE IF NOT EXISTS chat_message (
     UNIQUE (chat_id, event_sequence)
 );
 CREATE INDEX IF NOT EXISTS idx_chat_message_chat_seq_sender ON chat_message(chat_id, event_sequence, sender_member_id);
+
+-- Only messages read beyond the contiguous member prefix need a row.
+CREATE TABLE IF NOT EXISTS chat_member_read_ahead (
+    member_id INTEGER NOT NULL,
+    joined_after_sequence INTEGER NOT NULL,
+    message_id INTEGER NOT NULL REFERENCES chat_message(message_id) ON DELETE CASCADE,
+    PRIMARY KEY (member_id, joined_after_sequence, message_id),
+    FOREIGN KEY (member_id, joined_after_sequence)
+        REFERENCES member_delivery_state(member_id, joined_after_sequence) ON DELETE CASCADE
+) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS chat_attachment (
     attachment_id INTEGER PRIMARY KEY,

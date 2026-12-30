@@ -108,7 +108,7 @@ class DesktopApiClient:
         *,
         params: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
-        timeout: float | None = None,
+        timeout: float | httpx.Timeout | None = None,
     ) -> dict[str, Any]:
         clean_params = (
             {k: v for k, v in params.items() if v is not None}
@@ -216,26 +216,14 @@ class DesktopApiClient:
             json_body={"operation_id": operation_id, "name": name},
         )
 
-    def read_history(
-        self,
-        *,
-        chat_id: str,
-        name: str,
-        limit: int = 30,
-        unread_only: bool = False,
-        before_message_id: str | None = None,
-        after_message_id: str | None = None,
-    ) -> dict[str, Any]:
+    def read_messages(self, payload: dict[str, Any]) -> dict[str, Any]:
+        timeout = None
+        if payload.get("action") == "incoming" and payload.get("wait") is True:
+            # The caller's requested deadline belongs to the service. Keep only
+            # the ordinary connection, write and pool limits on a long read.
+            timeout = httpx.Timeout(self._timeout_seconds, read=None)
         return self._request(
-            "GET",
-            f"/api/v1/chats/{chat_id}/messages",
-            params={
-                "name": name,
-                "limit": limit,
-                "unread_only": unread_only if unread_only else None,
-                "before_message_id": before_message_id,
-                "after_message_id": after_message_id,
-            },
+            "POST", "/api/v1/messages/read", json_body=payload, timeout=timeout
         )
 
     def send_message(self, *, chat_id: str, payload: dict[str, Any]) -> dict[str, Any]:

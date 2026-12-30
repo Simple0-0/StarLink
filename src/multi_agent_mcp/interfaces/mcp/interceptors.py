@@ -19,6 +19,7 @@ from multi_agent_mcp.domain.model.ticket import (
     MCP_TOOL_ACTIONS,
     visible_tool_actions,
 )
+from multi_agent_mcp.interfaces.message_read import invalid_selection
 
 logger = logging.getLogger("multi_agent_mcp.governance")
 
@@ -233,6 +234,8 @@ class McpGovernanceMiddleware:
                     f"{tool_name} requires an action from {', '.join(MCP_TOOL_ACTIONS[tool_name])}.",
                 )
             errors = variants[action_key].errors(args)
+            if not errors and tool_name == "message_read":
+                errors = invalid_selection(action_key, set(args))
             if errors:
                 return _error_call_result(
                     DomainErrorCode.INVALID_ARGUMENT.value, errors

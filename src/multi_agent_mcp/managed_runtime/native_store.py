@@ -121,6 +121,19 @@ def _opencode_in_use(sid: str) -> bool:
 def occupied(driver: str, root: Path, sid: str) -> bool:
     if not sid or any(c in sid for c in ("/", "\\", ":", "\0")) or sid in (".", ".."):
         raise ValueError("Invalid external session identifier")
+    if driver == "grok_build":
+        import uuid
+
+        canonical = str(uuid.UUID(sid))
+        if not (root / "sessions" / canonical / "meta.json").is_file():
+            raise ValueError("Unverified Grok session")
+        locks = [
+            root / name / (canonical + ".lock")
+            for name in ("session-writers", "session-leases")
+        ]
+        if not all(lock.is_file() for lock in locks):
+            raise ValueError("Missing Grok ownership evidence")
+        return any(_held(lock) for lock in locks)
     if driver == "opencode":
         return _opencode_in_use(sid)
     if driver == "claude_code":
@@ -226,6 +239,14 @@ def execution_records(
     import sqlite3
     from contextlib import closing
 
+    if driver == "grok_build":
+        facts = {}
+        for sid in ids:
+            try:
+                facts[sid] = {"occupied": occupied(driver, root, sid)}
+            except (OSError, ValueError):
+                continue
+        return facts
     if driver == "claude_code":
         return _claude_activity(root, ids, command)
     filename = {

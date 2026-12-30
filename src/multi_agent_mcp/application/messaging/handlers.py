@@ -1,15 +1,13 @@
-"""Messaging handlers: bounded history with automatic contiguous unread cursor advancement, and atomic inline-attachment message_send."""
+"""Messaging handlers: timeline and exact reads, and atomic inline-attachment message_send."""
 
 from __future__ import annotations
 
 import base64
-import dataclasses
 import mimetypes
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from dataclasses import dataclass
-from functools import partial
-from typing import Any
+from typing import Any, Literal
 
 from multi_agent_mcp.application.common.caller import (
     CallerContext,
@@ -25,7 +23,6 @@ from multi_agent_mcp.application.common.introduction import (
     present_to_reader,
 )
 from multi_agent_mcp.application.common.security_policy import ServerSecurityPolicy
-from multi_agent_mcp.application.messaging.incoming import IncomingRead, MessageWaiters
 from multi_agent_mcp.application.messaging.projector import VisibleMessageProjector
 from multi_agent_mcp.domain.canonical import (
     format_entity_id,
@@ -39,14 +36,10 @@ from multi_agent_mcp.domain.canonical import (
 )
 from multi_agent_mcp.domain.errors import ConflictError, NotFoundError, ValidationError
 from multi_agent_mcp.domain.mention_parser import parse_inline_mentions
-from multi_agent_mcp.domain.model.agent import (
-    AgentWakeupMode,
-)
 from multi_agent_mcp.domain.model.chat import (
     Chat,
     ChatKind,
     ChatMember,
-    ChatStatus,
     MemberStatus,
 )
 from multi_agent_mcp.domain.model.common import (
@@ -74,7 +67,11 @@ from multi_agent_mcp.domain.policy.notification_policy import (
     NotificationRoutingPolicy,
 )
 from multi_agent_mcp.domain.policy.permission_guard import ChatPermissionGuard
-from multi_agent_mcp.domain.ports.repositories import TransactionManager, UnitOfWork
+from multi_agent_mcp.domain.ports.repositories import (
+    TransactionManager,
+    UnitOfWork,
+    UnreadSelection,
+)
 from multi_agent_mcp.domain.ports.storage import BlobStorePort
 
 
@@ -97,13 +94,7 @@ class _PreparedInlineAttachment:
 
 
 class ReadHistoryHandler:
-    """`message_read(action='history' | 'message')`: paginated history & point lookup.
-
-    Automatically advances caller's `read_through_sequence` ONLY during contiguous
-    sequential unread consumption (`unread_only=True` with no keyword/sender/before filters
-    and no forward gap skip). Filtered searches, historical scroll-back, and single-message
-    point lookups NEVER mutate read progress.
-    """
+    """Read a timeline or one exact message. Only materialized incoming IDs become read."""
 
     def __init__(
         self,
@@ -114,75 +105,19 @@ class ReadHistoryHandler:
         visibility: HistoryVisibilityPolicy,
         on_read: Callable[[ChatKind, int], None],
     ) -> None:
-        self.waiters = MessageWaiters()
-        self._on_read = on_read
         self._tx = tx
         self._qualifier = qualifier
         self._guard = guard
         self._visibility = visibility
-
-    async def history(
-        self,
-        *,
-        caller: CallerContext,
-        chat_ref: NamedEntityRef,
-        limit: int = 20,
-        unread_only: bool = False,
-        before_message_id: str | None = None,
-        after_message_id: str | None = None,
-        through_message_id: str | None = None,
-        sender_name: str | None = None,
-        keyword: str | None = None,
-        wait: bool = False,
-        timeout_ms: int | None = None,
-        disconnected: Callable[[], Awaitable[bool]] | None = None,
-    ) -> dict[str, Any]:
-        if type(wait) is not bool:
-            raise ValidationError("wait must be a boolean.")
-        if timeout_ms is not None and (
-            not wait or type(timeout_ms) is not int or timeout_ms <= 0
-        ):
-            raise ValidationError(
-                "timeout_ms requires wait=true and a positive, exact JSON integer."
-            )
-        if wait and (
-            unread_only
-            or before_message_id is not None
-            or through_message_id is not None
-        ):
-            raise ValidationError(
-                "Waiting cannot consume unread or use before/through bounds."
-            )
-        query = partial(
-            self._read,
-            caller=caller,
-            chat_ref=chat_ref,
-            limit=limit,
-            unread_only=unread_only,
-            before_message_id=before_message_id,
-            after_message_id=after_message_id,
-            through_message_id=through_message_id,
-            sender_name=sender_name,
-            keyword=keyword,
-        )
-        if not wait:
-            result = await self._tx.run(query)
-            assert result is not None
-            return result
-        return await self.waiters.receive(
-            ticket_id=caller.ticket.ticket_id,
-            timeout_ms=timeout_ms,
-            query=lambda incoming: self._tx.run(partial(query, incoming=incoming)),
-            disconnected=disconnected,
-        )
+        self._on_read = on_read
 
     def handle(
         self,
         *,
         caller: CallerContext,
         chat_ref: NamedEntityRef | None = None,
-        limit: int = 20,
-        unread_only: bool = False,
+        limit: int | None = None,
+        scope: Literal["all", "unread"] | None = None,
         before_message_id: str | None = None,
         after_message_id: str | None = None,
         through_message_id: str | None = None,
@@ -190,61 +125,45 @@ class ReadHistoryHandler:
         keyword: str | None = None,
         message_id: str | None = None,
     ) -> dict[str, Any]:
-        result = self._read(
-            caller=caller,
-            chat_ref=chat_ref,
-            limit=limit,
-            unread_only=unread_only,
-            before_message_id=before_message_id,
-            after_message_id=after_message_id,
-            through_message_id=through_message_id,
-            sender_name=sender_name,
-            keyword=keyword,
-            message_id=message_id,
-        )
-        assert result is not None
-        return result
-
-    def _read(
-        self,
-        *,
-        caller: CallerContext,
-        chat_ref: NamedEntityRef | None = None,
-        limit: int = 20,
-        unread_only: bool = False,
-        before_message_id: str | None = None,
-        after_message_id: str | None = None,
-        through_message_id: str | None = None,
-        sender_name: str | None = None,
-        keyword: str | None = None,
-        message_id: str | None = None,
-        incoming: IncomingRead | None = None,
-    ) -> dict[str, Any] | None:
-        pull = caller.agent.wakeup_mode is AgentWakeupMode.PULL_ONLY
-        if message_id is not None:
-            caller.require_tool("message_read:message")
-            if (
-                unread_only
-                or before_message_id is not None
-                or after_message_id is not None
-                or through_message_id is not None
-                or sender_name is not None
-                or keyword is not None
-            ):
-                raise ValidationError(
-                    "`message_id` point lookup cannot be combined with list pagination or filter parameters."
+        tool = "message_read:history"
+        caller.require_tool(tool)
+        if message_id is not None and any(
+            v is not None
+            for v in (
+                scope,
+                limit,
+                before_message_id,
+                after_message_id,
+                through_message_id,
+                sender_name,
+                keyword,
+            )
+        ):
+            raise ValidationError(
+                "Exact message_id cannot be combined with timeline options."
+            )
+        if message_id is None and not chat_ref:
+            raise ValidationError(
+                "Supply chat for a timeline or message_id for one message."
+            )
+        if scope not in (None, "all", "unread"):
+            raise ValidationError("Expected scope all or unread.")
+        if limit is None:
+            limit = 20
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise ValidationError("limit must be an integer from 1 to 100.")
+        if any(v is not None and not v.strip() for v in (sender_name, keyword)):
+            raise ValidationError("Message filters cannot be blank.")
+        original = None
+        for _ in range(4):
+            with self._tx.read() as uow:
+                _, reader, env = revalidate_live_ticket_and_lease(
+                    uow,
+                    ticket_id=caller.ticket.ticket_id,
+                    required_tool=tool,
+                    current_ms=now_ms(),
                 )
-            for committing, transaction in (
-                (False, self._tx.read),
-                (True, self._tx.write),
-            ):
-                with transaction() as uow:
-                    _, reader, environment = revalidate_live_ticket_and_lease(
-                        uow,
-                        ticket_id=caller.ticket.ticket_id,
-                        required_tool="message_read:message",
-                        current_ms=now_ms(),
-                    )
+                if message_id is not None:
                     access = self._qualifier.qualify_message_access(
                         uow,
                         caller=caller,
@@ -253,256 +172,157 @@ class ReadHistoryHandler:
                         chat_ref=chat_ref,
                         allow_closed=True,
                     )
-                    self._guard.require_can_read_chat(
-                        chat=access.chat, actor=access.member
+                    chat, member = access.chat, access.member
+                    self._guard.require_can_read_chat(chat=chat, actor=member)
+                    msgs = (access.message,)
+                    page = {}
+                else:
+                    assert chat_ref is not None
+                    q = self._qualifier.qualify_chat_member_caller(
+                        uow, caller=caller, chat_ref=chat_ref, allow_closed=True
                     )
-                    context = {}
-                    if (
-                        pull
-                        and access.message.sender_member_id != access.member.member_id
-                        and AgentIntroduction.pending(reader, environment)
-                    ):
-                        if not committing:
-                            continue
-                        context = present_to_reader(uow, reader, environment)
-                    view = VisibleMessageProjector.project_one(
+                    chat, member = q.chat, q.member
+                    self._guard.require_can_read_chat(chat=chat, actor=member)
+                    msgs, page = self._timeline(
                         uow,
-                        msg=access.message,
-                        min_visible_sequence=access.min_visible_sequence,
+                        chat,
+                        member,
+                        limit,
+                        scope == "unread",
+                        before_message_id,
+                        after_message_id,
+                        through_message_id,
+                        sender_name,
+                        keyword,
                     )
-                    return {
-                        "chat": NamedEntityRef.of(
-                            access.chat.title, access.chat.chat_id, entity_kind="chat"
-                        ).to_dict(),
-                        **context,
-                        "messages": [view.to_mcp_dict(include_resolved_mentions=True)],
-                    }
-
-        caller.require_tool("message_read:history")
-        if type(limit) is not int or not (1 <= limit <= 100):
-            raise ValidationError("limit must be an integer between 1 and 100.")
-        if type(unread_only) is not bool:
-            raise ValidationError("unread_only must be a boolean.")
-        if chat_ref is None:
-            raise ValidationError(
-                "`chat` is required unless performing a single-message lookup with `message_id`."
-            )
-
-        may_auto_advance = (
-            unread_only
-            and before_message_id is None
-            and sender_name is None
-            and keyword is None
-        )
-        for _ in range(4):
-            with self._tx.read() as uow:
-                ticket, reader, environment = revalidate_live_ticket_and_lease(
+                if original is not None and original != member.participation_epoch:
+                    raise ConflictError("Chat participation changed during the read.")
+                original = member.participation_epoch
+                views = VisibleMessageProjector.project_many(
                     uow,
-                    ticket_id=caller.ticket.ticket_id,
-                    required_tool="message_read:history",
-                    current_ms=now_ms(),
-                )
-                q = self._qualifier.qualify_chat_member_caller(
-                    uow, caller=caller, chat_ref=chat_ref, allow_closed=True
-                )
-                self._guard.require_can_read_chat(chat=q.chat, actor=q.member)
-                min_seq = self._visibility.min_visible_sequence(
-                    chat=q.chat, member=q.member
-                )
-
-                # An older wait must fail on rejoin even if its anchor has
-                # become invisible under the new membership.
-                recipient = q.member if incoming is not None else None
-                if incoming is not None:
-                    incoming.bind(q.member.participation_epoch)
-                    incoming.closed = q.chat.status is ChatStatus.CLOSED
-                    incoming.expires_at_ms = ticket.expires_at_ms
-                anchors = tuple(
-                    parse_entity_id(raw, entity_kind="message")
-                    if raw is not None
-                    else None
-                    for raw in (before_message_id, after_message_id, through_message_id)
-                )
-                refs = uow.messages.references(
-                    chat_id=q.chat.chat_id,
-                    message_ids=tuple(
-                        dict.fromkeys(i for i in anchors if i is not None)
+                    messages=msgs,
+                    min_visible_sequence=self._visibility.min_visible_sequence(
+                        chat=chat, member=member
                     ),
                 )
-                if any(
-                    i is not None
-                    and (i not in refs or refs[i].event_sequence < min_seq)
-                    for i in anchors
-                ):
-                    raise NotFoundError("Message not found or not accessible.")
-                before_seq, after_seq, through_seq = (
-                    refs[i].event_sequence if i is not None else None for i in anchors
-                )
-
-                if incoming is not None:
-                    if (
-                        not incoming.final
-                        and not incoming.closed
-                        and not uow.messages.has_incoming(
-                            member=q.member,
-                            min_sequence=min_seq,
-                            after_sequence=after_seq,
-                            sender_name=sender_name,
-                            keyword=keyword,
-                        )
-                    ):
-                        return None
-
-                unread = (
-                    uow.messages.unread_selection(q.member) if unread_only else None
-                )
-                scope_min_seq = (
-                    max(min_seq, q.member.read_through_sequence + 1)
-                    if unread_only
-                    else min_seq
-                )
-                effective_after = after_seq
-                if unread_only:
-                    read_floor = q.member.read_through_sequence
-                    effective_after = (
-                        max(effective_after, read_floor)
-                        if effective_after is not None
-                        else read_floor
-                    )
-
-                inverted = (
-                    before_seq is not None
-                    and effective_after is not None
-                    and effective_after >= before_seq
-                ) or (
-                    through_seq is not None
-                    and effective_after is not None
-                    and effective_after >= through_seq
-                )
-
-                if inverted:
-                    msgs: tuple[ChatMessage, ...] = ()
-                    has_older = False
-                    has_newer = False
-                else:
-                    msgs, has_older, has_newer = uow.messages.query_window(
-                        chat_id=q.chat.chat_id,
-                        min_sequence=scope_min_seq,
-                        unread=unread,
-                        incoming_for=recipient,
-                        max_sequence=through_seq,
-                        before_sequence=before_seq,
-                        after_sequence=effective_after,
-                        sender_name=sender_name,
-                        keyword=keyword,
-                        limit=limit,
-                    )
-
-                views = VisibleMessageProjector.project_many(
-                    uow, messages=msgs, min_visible_sequence=min_seq
-                )
-
-                consume = (
-                    may_auto_advance
-                    and bool(msgs)
-                    and (
-                        after_seq is None or after_seq <= q.member.read_through_sequence
-                    )
-                )
-                introduce = (
-                    pull
-                    and any(m.sender_member_id != q.member.member_id for m in msgs)
-                    and AgentIntroduction.pending(reader, environment) is not None
-                )
-                if consume:
-                    target = uow.messages.read_prefix(
-                        q.member, after=msgs[-1].event_sequence
-                    )
-
-                result: dict[str, Any] = {
+                result = {
                     "chat": NamedEntityRef.of(
-                        q.chat.title, q.chat.chat_id, entity_kind="chat"
+                        chat.title, chat.chat_id, entity_kind="chat"
                     ).to_dict(),
-                    "messages": [v.to_mcp_dict() for v in views],
+                    "messages": [
+                        v.to_mcp_dict(include_resolved_mentions=message_id is not None)
+                        for v in views
+                    ],
+                    **page,
                 }
-                if msgs and has_newer:
-                    result["next_after_message_id"] = format_entity_id(
-                        msgs[-1].message_id, entity_kind="message"
-                    )
-                if incoming is None:
-                    if msgs and has_older:
-                        result["next_before_message_id"] = format_entity_id(
-                            msgs[0].message_id, entity_kind="message"
-                        )
-                    # Cursors navigate the visible selection. Only through fixes its upper bound.
-                    count = partial(
-                        uow.messages.count_matching,
-                        chat_id=q.chat.chat_id,
-                        min_sequence=scope_min_seq,
-                        unread=unread,
-                        max_sequence=through_seq,
-                        sender_name=sender_name,
-                        keyword=keyword,
-                    )
-                    total = count()
-                    result["total_matching"] = total
-                    if not unread_only and msgs and total > limit:
-                        # Pack pages from the newest end. An arbitrary cursor window
-                        # can straddle two pages and then has no single page number.
-                        newer = (
-                            count(after_sequence=msgs[-1].event_sequence)
-                            if has_newer
-                            else 0
-                        )
-                        if newer % limit == 0 and len(msgs) == min(
-                            limit, total - newer
-                        ):
-                            pages = (total + limit - 1) // limit
-                            result["page"] = f"{pages - newer // limit}/{pages}"
-
-            if not (consume or introduce):
-                return result
-            # Commit only a new introduction or a contiguous, unfiltered unread page.
-            # A concurrent delivery updates the epoch version even when D cannot move.
+                incoming = tuple(
+                    m for m in msgs if m.sender_member_id != member.member_id
+                )
+                if not incoming:
+                    return result
+                needs_intro = AgentIntroduction.for_reader(reader, env) is not None
+                ids = tuple(
+                    m.message_id
+                    for m in incoming
+                    if m.event_sequence > member.read_through_sequence
+                )
+                if not needs_intro and not uow.messages.unread_ids(member, ids):
+                    return result
             with self._tx.write() as uow:
                 _, live, env = revalidate_live_ticket_and_lease(
                     uow,
                     ticket_id=caller.ticket.ticket_id,
-                    required_tool="message_read:history",
+                    required_tool=tool,
                     current_ms=now_ms(),
                 )
-                current = self._qualifier.qualify_chat_member_caller(
-                    uow, caller=caller, chat_ref=chat_ref, allow_closed=True
+                current = uow.members.get_by_id(
+                    chat_id=chat.chat_id, member_id=member.member_id
                 )
-                self._guard.require_can_read_chat(
-                    chat=current.chat, actor=current.member
-                )
-                if incoming is not None:
-                    incoming.bind(current.member.participation_epoch)
+                current_chat = uow.chats.get_by_id(chat.chat_id)
                 if (
-                    current.member != q.member
-                    or current.delivery_state != q.delivery_state
-                    or current.chat.status != q.chat.status
-                    or current.chat.history_visibility != q.chat.history_visibility
+                    current != member
+                    or current_chat is None
+                    or current_chat.status != chat.status
+                    or current_chat.history_visibility != chat.history_visibility
+                    or current_chat.title != chat.title
                 ):
                     continue
-                if consume:
-                    if target > current.chat.event_sequence:
-                        raise ConflictError("Invalid unread prefix.")
-                    uow.members.update(
-                        dataclasses.replace(
-                            current.member,
-                            read_through_sequence=target,
-                            version=current.member.version + 1,
-                        ),
-                        expected_version=current.member.version,
-                    )
-                if introduce:
-                    result.update(present_to_reader(uow, live, env))
-            if consume:
-                self._on_read(q.chat.chat_kind, q.chat.chat_id)
+                updated = uow.messages.record_read(member, ids)
+                result.update(present_to_reader(uow, live, env))
+            if updated != member:
+                self._on_read(chat.chat_kind, chat.chat_id)
             return result
-        raise ConflictError("Read position changed concurrently. Retry the same read.")
+        raise ConflictError("Chat changed concurrently. Retry the read.")
+
+    def _timeline(
+        self,
+        uow: UnitOfWork,
+        chat: Chat,
+        member: ChatMember,
+        limit: int,
+        unread: bool,
+        before: str | None,
+        after: str | None,
+        through: str | None,
+        sender_name: str | None,
+        keyword: str | None,
+    ) -> tuple[tuple[ChatMessage, ...], dict[str, Any]]:
+        minimum = self._visibility.min_visible_sequence(chat=chat, member=member)
+        anchors = tuple(
+            parse_entity_id(raw, entity_kind="message") if raw is not None else None
+            for raw in (before, after, through)
+        )
+        refs = uow.messages.references(
+            chat_id=chat.chat_id,
+            message_ids=tuple(dict.fromkeys(i for i in anchors if i is not None)),
+        )
+        if any(
+            i is not None and (i not in refs or refs[i].event_sequence < minimum)
+            for i in anchors
+        ):
+            raise NotFoundError("Message not found or not accessible.")
+        before_seq, after_seq, upper = (
+            refs[i].event_sequence if i is not None else None for i in anchors
+        )
+        if unread:
+            after_seq = max(after_seq or 0, member.read_through_sequence)
+        window = dict(
+            chat_id=chat.chat_id,
+            min_sequence=minimum,
+            unread=UnreadSelection(member) if unread else None,
+            max_sequence=upper,
+            sender_name=sender_name,
+            keyword=keyword,
+        )
+        msgs, older, newer = uow.messages.query_window(
+            **window, before_sequence=before_seq, after_sequence=after_seq, limit=limit
+        )
+        page: dict[str, Any] = {}
+        if msgs and newer:
+            page["next_after_message_id"] = format_entity_id(
+                msgs[-1].message_id, entity_kind="message"
+            )
+        if msgs and older:
+            page["next_before_message_id"] = format_entity_id(
+                msgs[0].message_id, entity_kind="message"
+            )
+        if msgs and not unread and (older or newer):
+            total = uow.messages.count_matching(**window)
+            following = (
+                uow.messages.count_matching(
+                    **window, after_sequence=msgs[-1].event_sequence
+                )
+                if newer
+                else 0
+            )
+            if (
+                total > limit
+                and following % limit == 0
+                and len(msgs) == min(limit, total - following)
+            ):
+                pages = (total + limit - 1) // limit
+                page["page"] = f"{pages - following // limit}/{pages}"
+        return msgs, page
 
 
 class SendMessageHandler:
@@ -513,7 +333,7 @@ class SendMessageHandler:
         *,
         tx: TransactionManager,
         ids: IdGeneratorPort,
-        on_committed: Callable[[Chat], None],
+        on_committed: Callable[[Chat, tuple[int, ...]], None],
         idempotency: IdempotencyExecutor,
         qualifier: EntityQualifier,
         guard: ChatPermissionGuard,
@@ -701,9 +521,10 @@ class SendMessageHandler:
         enqueued_any = False
 
         changed: Chat | None = None
+        recipients: tuple[int, ...] = ()
 
         def _exec(uow: UnitOfWork, t_now: int) -> dict[str, Any]:
-            nonlocal changed
+            nonlocal changed, recipients
             nonlocal enqueued_any
             q = self._qualifier.qualify_chat_member_caller(
                 uow, caller=caller, chat_ref=chat_ref
@@ -714,6 +535,11 @@ class SendMessageHandler:
             )
             active_members = uow.members.list_by_chat(
                 chat_id=q.chat.chat_id, active_only=True
+            )
+            recipients = tuple(
+                m.session_id
+                for m in active_members
+                if m.member_id != q.member.member_id
             )
             names = uow.members.current_names(chat_id=q.chat.chat_id)
             parsed = parse_inline_mentions(raw_text, member_names=names)
@@ -999,5 +825,5 @@ class SendMessageHandler:
         if not replayed and enqueued_any and self._on_outbox_enqueued is not None:
             self._on_outbox_enqueued()
         if not replayed and changed is not None:
-            self._on_committed(changed)
+            self._on_committed(changed, recipients)
         return receipt

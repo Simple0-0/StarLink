@@ -1,1 +1,1 @@
-"""Messaging handlers (bounded history with auto unread cursor & inline-attachment message_send)."""
+"""Recipient inbox, history, per-message read progress and attachment-aware publishing."""

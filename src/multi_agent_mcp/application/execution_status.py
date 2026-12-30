@@ -39,13 +39,13 @@ from multi_agent_mcp.domain.model.delivery import (
 from multi_agent_mcp.domain.model.project import ControlProject, ProjectScope
 from multi_agent_mcp.domain.model.runtime_interaction import InteractionKind
 from multi_agent_mcp.domain.ports.driver import AgentDriverRegistry
-from multi_agent_mcp.domain.ports.repositories import TransactionManager
+from multi_agent_mcp.domain.ports.repositories import TransactionManager, UnitOfWork
 
 logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
-class _Entry:
+class ActivitySubject:
     session: AgentSession
     agent: RegisteredAgent
     lease: SessionRuntimeLease | None
@@ -104,6 +104,48 @@ class ExecutionStatusService:
         self._slots = asyncio.Semaphore(6)
         self._closed = False
 
+        self._owner_loop: asyncio.AbstractEventLoop | None = None
+
+    def bind_event_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        self._owner_loop = loop
+
+    @staticmethod
+    def direct_peer(
+        uow: UnitOfWork, chat_id: int, reader_id: int
+    ) -> ActivitySubject | None:
+        """Build an authorized direct-peer snapshot in the same read transaction."""
+        members = uow.members.list_by_chat(chat_id=chat_id, active_only=True)
+        if len(members) != 2 or not any(m.session_id == reader_id for m in members):
+            return None
+        peer_id = next(m.session_id for m in members if m.session_id != reader_id)
+        session = uow.sessions.get_by_id(peer_id)
+        if (
+            session is None
+            or not session.discoverable
+            or session.status is not AgentSessionStatus.ACTIVE
+        ):
+            return None
+        agent = uow.agents.get_by_id(session.agent_id)
+        if agent is None or agent.status is not AgentStatus.ACTIVE:
+            return None
+        return ActivitySubject(
+            session, agent, uow.runtime_leases.get_by_session(peer_id), ()
+        )
+
+    def peek(self, subject: ActivitySubject) -> ExecutionStatus | None:
+        """No external probes, no loop crossing and no synthetic activity on a miss."""
+        if self._closed or self._owner_loop is not asyncio.get_running_loop():
+            return None
+        snapshot, source = self._source(subject)
+        if isinstance(source, NativeExecutionTarget):
+            cached = self._cache.get(self._key(subject, source))
+            if not cached or cached[0] <= monotonic():
+                return None
+            source = cached[1]
+        elif snapshot is None:
+            return None
+        return None if source is ExecutionStatus.UNKNOWN else source
+
     async def aclose(self) -> None:
         self._closed = True
         tasks = set(self._pending.values())
@@ -137,7 +179,7 @@ class ExecutionStatusService:
                 "Agent discovery can filter by one public project only."
             )
 
-        def load() -> tuple[list[_Entry], bool]:
+        def load() -> tuple[list[ActivitySubject], bool]:
             with self._tx.read() as uow:
                 if isinstance(caller, CallerContext):
                     revalidate_live_ticket_and_lease(
@@ -181,7 +223,7 @@ class ExecutionStatusService:
                 )
                 for row in rows:
                     entries.append(
-                        _Entry(
+                        ActivitySubject(
                             row,
                             agents[row.agent_id],
                             leases.get(row.session_id),
@@ -228,7 +270,7 @@ class ExecutionStatusService:
         return ObservedPage(tuple(observed), more)
 
     @staticmethod
-    def _key(entry: _Entry, target: NativeExecutionTarget) -> _ProbeKey:
+    def _key(entry: ActivitySubject, target: NativeExecutionTarget) -> _ProbeKey:
         s, ag = entry.session, entry.agent
         return _ProbeKey(
             s.session_id,
@@ -243,7 +285,7 @@ class ExecutionStatusService:
         )
 
     def _source(
-        self, entry: _Entry
+        self, entry: ActivitySubject
     ) -> tuple[ActiveRuntimeSnapshot | None, ExecutionStatus | NativeExecutionTarget]:
         s, ag, lease = entry.session, entry.agent, entry.lease
         unknown = (None, ExecutionStatus.UNKNOWN)

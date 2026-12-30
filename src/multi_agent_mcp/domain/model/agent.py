@@ -53,6 +53,7 @@ class AgentDriverKind(str, Enum):
     ANTIGRAVITY_CLI = "antigravity_cli"
     CODEX = "codex"
     OPENCODE = "opencode"
+    GROK_BUILD = "grok_build"
     HTTP_PUSH = "http_push"
 
 
@@ -120,6 +121,12 @@ class CodexSandboxMode(str, Enum):
     DANGER_FULL_ACCESS = "danger-full-access"
 
 
+class GrokBuildMode(str, Enum):
+    DEFAULT = "default"
+    PLAN = "plan"
+    ASK = "ask"
+
+
 class OpenCodeExecutionMode(str, Enum):
     BUILD = "build"
     PLAN = "plan"
@@ -142,6 +149,7 @@ DRIVER_ALL_PERMISSION_MODES: dict[AgentDriverKind, frozenset[str]] = {
         m.value for m in AntigravityExecutionMode
     ),
     AgentDriverKind.CODEX: frozenset(m.value for m in CodexApprovalPolicy),
+    AgentDriverKind.GROK_BUILD: frozenset(m.value for m in GrokBuildMode),
     AgentDriverKind.OPENCODE: frozenset(m.value for m in OpenCodeExecutionMode),
 }
 
@@ -170,6 +178,7 @@ DRIVER_SAFE_DEFAULT_PERMISSION_MODES: dict[AgentDriverKind, frozenset[str]] = {
             CodexApprovalPolicy.UNTRUSTED.value,
         }
     ),
+    AgentDriverKind.GROK_BUILD: DRIVER_ALL_PERMISSION_MODES[AgentDriverKind.GROK_BUILD],
     AgentDriverKind.OPENCODE: frozenset(
         {
             OpenCodeExecutionMode.BUILD.value,
@@ -186,6 +195,7 @@ DRIVER_NATIVE_BASELINE_PERMISSION_MODE: dict[AgentDriverKind, str | None] = {
     AgentDriverKind.CLAUDE_CODE: ClaudePermissionMode.DEFAULT.value,
     AgentDriverKind.ANTIGRAVITY_CLI: AntigravityExecutionMode.DEFAULT.value,
     AgentDriverKind.CODEX: CodexApprovalPolicy.ON_REQUEST.value,
+    AgentDriverKind.GROK_BUILD: GrokBuildMode.DEFAULT.value,
     AgentDriverKind.OPENCODE: OpenCodeExecutionMode.BUILD.value,
 }
 
@@ -252,6 +262,42 @@ DRIVER_RESERVED_CLI_FLAGS: dict[AgentDriverKind, frozenset[str]] = {
             "--add-dir",
             "--full-auto",
             "--dangerously-bypass-approvals-and-sandbox",
+        }
+    ),
+    AgentDriverKind.GROK_BUILD: frozenset(
+        {
+            "--model",
+            "-m",
+            "--effort",
+            "--reasoning-effort",
+            "--always-approve",
+            "--yolo",
+            "--permission-mode",
+            "--allow",
+            "--deny",
+            "--allowedTools",
+            "--allowed-tools",
+            "--agent-profile",
+            "--leader",
+            "--no-leader",
+            "--leader-socket",
+            "--cwd",
+            "--add-dir",
+            "--sandbox",
+            "--session-id",
+            "-s",
+            "--resume",
+            "-r",
+            "--fork",
+            "--continue",
+            "-c",
+            "--single",
+            "-p",
+            "--system-prompt",
+            "--system-prompt-override",
+            "--rules",
+            "--debug",
+            "--debug-file",
         }
     ),
     AgentDriverKind.OPENCODE: frozenset(
@@ -964,6 +1010,16 @@ class CodexEnvConfig:
 
 
 @dataclass(frozen=True)
+class GrokBuildEnvConfig:
+    @property
+    def driver_kind(self) -> AgentDriverKind:
+        return AgentDriverKind.GROK_BUILD
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"driver_kind": self.driver_kind.value}
+
+
+@dataclass(frozen=True)
 class OpenCodeEnvConfig:
     backend: str = "acp_stdio"
 
@@ -1002,6 +1058,7 @@ DriverEnvConfig: TypeAlias = (
     | ClaudeCodeEnvConfig
     | AntigravityEnvConfig
     | CodexEnvConfig
+    | GrokBuildEnvConfig
     | OpenCodeEnvConfig
     | HttpPushEnvConfig
 )
@@ -1016,6 +1073,8 @@ def default_driver_env_config(driver_kind: AgentDriverKind) -> DriverEnvConfig:
         return AntigravityEnvConfig()
     if driver_kind is AgentDriverKind.CODEX:
         return CodexEnvConfig()
+    if driver_kind is AgentDriverKind.GROK_BUILD:
+        return GrokBuildEnvConfig()
     if driver_kind is AgentDriverKind.OPENCODE:
         return OpenCodeEnvConfig()
     if driver_kind is AgentDriverKind.HTTP_PUSH:
@@ -1055,6 +1114,10 @@ def driver_env_config_from_dict(data: Mapping[str, Any]) -> DriverEnvConfig:
                 f"Unknown codex driver_config fields: {sorted(unknown)}."
             )
         return CodexEnvConfig(backend=str(data.get("backend", "app_server_stdio")))
+    if kind is AgentDriverKind.GROK_BUILD:
+        if set(data) != {"driver_kind"}:
+            raise ValidationError("grok_build accepts only driver_kind.")
+        return GrokBuildEnvConfig()
     if kind is AgentDriverKind.OPENCODE:
         unknown = set(data.keys()) - {"driver_kind", "backend"}
         if unknown:
@@ -1227,6 +1290,37 @@ class CodexSessionRuntimeConfig:
 
 
 @dataclass(frozen=True)
+class GrokBuildSessionRuntimeConfig:
+    mode: GrokBuildMode | None = None
+    effort: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.mode is not None and not isinstance(self.mode, GrokBuildMode):
+            raise ValidationError("Invalid grok_build.mode.")
+        if self.effort is not None:
+            require_identity(self.effort, field_name="grok_build.effort", max_length=64)
+
+    @property
+    def driver_kind(self) -> AgentDriverKind:
+        return AgentDriverKind.GROK_BUILD
+
+    @property
+    def permission_mode_value(self) -> str | None:
+        return self.mode.value if self.mode is not None else None
+
+    @property
+    def effort_value(self) -> str | None:
+        return self.effort
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "driver_kind": self.driver_kind.value,
+            "mode": self.permission_mode_value,
+            "effort": self.effort,
+        }
+
+
+@dataclass(frozen=True)
 class OpenCodeSessionRuntimeConfig:
     mode: OpenCodeExecutionMode | None = None
     effort: str | None = None
@@ -1264,6 +1358,7 @@ SessionRuntimeConfig: TypeAlias = (
     | ClaudeSessionRuntimeConfig
     | AntigravitySessionRuntimeConfig
     | CodexSessionRuntimeConfig
+    | GrokBuildSessionRuntimeConfig
     | OpenCodeSessionRuntimeConfig
 )
 
@@ -1396,6 +1491,17 @@ def session_runtime_config_from_dict(
             effort=(str(eff).strip() if isinstance(eff, str) and eff.strip() else None),
             sandbox_mode=sm_enum,
         )
+    if driver_kind is AgentDriverKind.GROK_BUILD:
+        if (
+            set(raw) - {"driver_kind", "mode", "effort"}
+            or raw.get("driver_kind", driver_kind.value) != driver_kind.value
+        ):
+            raise ValidationError("Invalid grok_build runtime_config fields.")
+        try:
+            mode = GrokBuildMode(raw["mode"]) if raw.get("mode") is not None else None
+        except ValueError as exc:
+            raise ValidationError("Invalid grok_build mode.") from exc
+        return GrokBuildSessionRuntimeConfig(mode=mode, effort=raw.get("effort"))
     if driver_kind is AgentDriverKind.OPENCODE:
         allowed = {"driver_kind", "mode", "permission_mode", "effort"}
         unknown = set(raw.keys()) - allowed
@@ -1537,9 +1643,10 @@ class RegisteredAgent:
                 AgentDriverKind.ANTIGRAVITY_CLI,
                 AgentDriverKind.CODEX,
                 AgentDriverKind.OPENCODE,
+                AgentDriverKind.GROK_BUILD,
             }:
                 raise ValidationError(
-                    "sdk_driver agent requires claude_code, antigravity_cli, codex, or opencode driver."
+                    "sdk_driver agent requires claude_code, antigravity_cli, codex, opencode, or grok_build driver."
                 )
             if tk not in {TransportKind.LOCAL_PROCESS, TransportKind.SSH_PROCESS}:
                 raise ValidationError(

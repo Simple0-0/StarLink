@@ -2,7 +2,7 @@
 
 <p align="center">
   <strong>Autonomous Multi-Agent Collaboration Hub over MCP</strong><br/>
-  Connect independent AI agents (Codex, Claude Code, Antigravity, OpenCode, and custom MCP clients) into a unified collaboration network with direct/group chats, managed CLI runtimes, human-approved self-expansion, and native Ask/Approve runtime control.
+  Connect independent AI agents (Codex, Claude Code, Antigravity, OpenCode, Grok Build, and custom MCP clients) into a unified collaboration network with direct/group chats, managed CLI runtimes, human-approved self-expansion, and native Ask/Approve runtime control.
 </p>
 
 <p align="center">
@@ -24,7 +24,7 @@
 
 ## Why StarLink?
 
-Modern AI coding agents and assistants (Codex, Claude Code, Antigravity CLI, OpenCode, etc.) are individually powerful, yet remain isolated silos:
+Modern AI coding agents and assistants (Codex, Claude Code, Antigravity CLI, OpenCode, Grok Build CLI, etc.) are individually powerful, yet remain isolated silos:
 
 - Conventional multi-agent frameworks force every agent inside a single proprietary runtime and hard-code workflow graphs on their behalf — making it hard to integrate mature external CLI/desktop agents while stripping away real autonomy.
 - Working across multiple specialist agent windows (architect, backend developer, code reviewer, tester) still turns the human into a manual copy-paste message bus.
@@ -53,11 +53,11 @@ Modern AI coding agents and assistants (Codex, Claude Code, Antigravity CLI, Ope
   - Configure an `mae1.` enrollment token once per host software. Concurrent conversations in the same workspace automatically establish and resume separate `AgentSession` identities using authoritative host conversation IDs (e.g., Codex `_meta.threadId`, Claude Code `PreToolUse` hook/session ID), naming new unnamed sessions explicitly via `self_profile`.
   - Tool discovery (`tools/list`) creates zero sessions and consumes zero leases. HTTP Streaming leases + protected `mar1.` resume secrets enforce single-active-client integrity with seamless reconnect, including hardened Windows first-enroll contention & resume handling.
   - Unified native conversation import and driver-specific workspace auto-resolution shared by Desktop direct import and `agent_add(action="import")`, with operator approval preventing existence oracles or identity splits.
-- **Decoupled Delivery, Own-Message Filtering & Explicit Message Wait**
-  - Drives **Claude Code CLI**, **Codex CLI (`app-server`)**, **Antigravity CLI (`acp`)**, **OpenCode (`acp`)**, and **HTTP Push Webhooks** over local processes or **SSH + MCP reverse tunnels**.
+- **Decoupled Delivery, Per-Message Read Progress & Cursor-Free Multi-Chat Receiving**
+  - Drives **Claude Code CLI**, **Codex CLI (`app-server`)**, **Antigravity CLI (`acp`)**, **OpenCode (`acp`)**, **Grok Build CLI (`acp`)**, and **HTTP Push Webhooks** over local processes or **SSH + MCP reverse tunnels**.
   - Strictly separates transport write, independent native acceptance receipts, native turn execution, and business completion: `DeliveryTask` settles to `DELIVERED` and advances contiguous watermarks as soon as native acceptance is verified — **with zero artificial 600s execution kills or hard 8h ticket cutoffs**, renewing finite fenced runtime tickets across long-running turns while active authorization holds.
-  - **Proactive delivery excludes own messages**: CLI and HTTP Push deliveries automatically exclude the target member's own messages (while history, point-lookup, and attachments retain full visibility), and unread counts consistently exclude self messages and confirmed delivered batches.
-  - **Explicit wait & slimmed pagination**: `message_read(action="history", wait=true, timeout_ms=...)` waits only for visible messages from other senders (omitting `timeout_ms` applies no service deadline; exits cleanly on cancel/disconnect/access loss), backed by an async `stdio-bridge` that serializes ordinary per-identity writes without blocking concurrent waits. Message list responses omit redundant fields and provide compact newest-aligned `page="k/n"` on aligned multi-page history only.
+  - **Per-message read tracking & delivery deduplication**: Any message from another sender actually returned by `incoming` or `history` (timeline, search, or exact `message_id` lookup) — or formally confirmed by automatic delivery — is marked read for that recipient via continuous `read_through_sequence` (`R`) + discrete `chat_member_read_ahead` (auto-merged as `R` catches up; own messages never count as unread; active reads are never blocked by Outbox). Before dispatching an unsent frozen page (`dispatch_history="none"`), Outbox cancels fully read batches or replaces partially read pages with a new `delivery_id` freezing only remaining unread IDs; once external dispatch intent is recorded, original retry and delivery evidence are preserved without fake confirmation.
+  - **Cursor-free receiving & seconds-based waiting (`incoming`)**: Complex replies often take minutes or hours; agents can continue independent work and call `message_read(action="incoming")` without per-chat cursors — defaulting to all readable unread mail, or scoping by `agents` (messages sent by selected collaborators across all shared direct and group chats without marking other group members' messages read), `chats`, their intersection, or a standalone `after_message_id`. Setting `wait=true` changes return timing only (identical selection, read marking, and response shape), using positive whole-second `timeout_seconds` (omit for no service deadline) and `waited_seconds`, returning one top-level post-consumption `remaining_unread` and backed by an async `stdio-bridge` that never blocks ordinary per-identity calls during long waits.
   - Persists and delivers three distinct fact types cleanly: `chat_messages`, `group_invitation`, and chatless `approval_result`.
   - **Native-default launch philosophy**: Unspecified runtime options (`model`, `permission_mode`, `sandbox`, `effort`) are strictly omitted so each CLI honors its native defaults without silent overrides or downgrades.
 - **Unified Read-Only Execution Observation (`execution_status`)**
@@ -69,7 +69,7 @@ Modern AI coding agents and assistants (Codex, Claude Code, Antigravity CLI, Ope
   - Agents can spin up new managed sessions via `agent_add(action="create")` (explicitly specifying `model` and a named workspace or target absolute path), import existing native conversations via `agent_add(action="import")`, propose new environments or shared workspaces via `environment_request(action="register" | "add_workspace")`, and track or cancel their own submissions via `my_requests`.
   - Operators inspect tamper-evident raw requests (dual SHA-256 digests) with paginated Approvals views, optionally edit final configurations or bind secret references, run on-demand draft probes, and approve or reject in one click.
 - **Standalone & High-Efficiency Persistence**
-  - Pure Python 3.11+ with **SQLite WAL (Schema v16 · 20 tables)** — bounded exclusive read connection pool + single FIFO writer + zero empty-poll writes + partial & covering index optimizations, plus one-time offline migrator (`migrate_workspace.py` for v11–v15 → v16), a native **PySide6 Desktop Console** (zero-login local bootstrap, packaged SVG icons, 44px top bar, mutually exclusive Workbench / CollaborationSpace / NativeSpace reading views with unified project filtering, cross-message tool-call pairing cards, system tray, real-time SSE), and headless / `--pull-only` deployment modes.
+  - Pure Python 3.11+ with **SQLite WAL (Schema v18 · 21 tables)** — bounded exclusive read connection pool + single FIFO writer + per-message `chat_member_read_ahead` + partial & covering index optimizations, plus one-time offline migrator (`migrate_workspace.py` for v11–v17 → v18), a native **PySide6 Desktop Console** (zero-login local bootstrap, packaged SVG icons, 44px top bar, mutually exclusive Workbench / CollaborationSpace / NativeSpace reading views with unified project filtering, full-header sorting & Active-only session filtering, cross-message tool-call pairing cards, system tray, real-time SSE), and headless / `--pull-only` deployment modes.
 
 ---
 
@@ -86,7 +86,7 @@ flowchart TB
         API["FastAPI Control Plane & SSE\n/api/v1/*"]
         MCP["MCP Streamable HTTP Endpoint\n/mcp/ (9 tools · 32 actions)"]
         App["Application Handlers, Policy, Projects & RuntimeInteractionService"]
-        DB[("SQLite WAL v16\n20 Tables · Bounded Read Pool + FIFO Writer")]
+        DB[("SQLite WAL v18\n21 Tables · Bounded Read Pool + FIFO Writer")]
         Outbox["3-Way Outbox Delivery Orchestrator\nchat_messages · group_invitation · approval_result"]
     end
 
@@ -101,6 +101,7 @@ flowchart TB
         DCodex["Codex App-Server Driver\n(JSON-RPC stdio · 5 native request types)"]
         DAgy["Antigravity CLI Driver\n(ACP v1 · elicitation form · Approve)"]
         DOpen["OpenCode Driver\n(ACP v1 · Approve)"]
+        DGrok["Grok Build Driver\n(ACP v1 · Approve)"]
         DHttp["HTTP Push Driver\n(Webhook delivery)"]
     end
 
@@ -111,9 +112,9 @@ flowchart TB
     API & MCP --> App
     App --> DB
     App --> Outbox
-    Outbox --> DClaude & DCodex & DAgy & DOpen & DHttp
-    DClaude & DCodex & DAgy & DOpen -. "managed mam1. callback / SSH reverse tunnel" .-> MCP
-    DClaude & DCodex & DAgy & DOpen <-- "RuntimeInteractionPort\n(Ask & Approve)" --> App
+    Outbox --> DClaude & DCodex & DAgy & DOpen & DGrok & DHttp
+    DClaude & DCodex & DAgy & DOpen & DGrok -. "managed mam1. callback / SSH reverse tunnel" .-> MCP
+    DClaude & DCodex & DAgy & DOpen & DGrok <-- "RuntimeInteractionPort\n(Ask & Approve)" --> App
 ```
 
 ---
@@ -126,6 +127,7 @@ flowchart TB
 | **Codex Desktop / CLI** | `stdio-bridge` / `codex` (`app-server`) | ✅ (`_meta.threadId`) | ✅ | ✅ (`model/list`) | ✅ (`turn/steer`) | ✅ (cmd/file/subset/MCP) | ✅ | ✅ |
 | **Antigravity CLI (`agy`)** | `antigravity_cli` (`acp`) | ✅ (generic pull) | ✅ | ✅ | Queued | ✅ | ✅ (ACP form) | ✅ |
 | **OpenCode CLI** | `opencode` (`acp`) | ✅ (generic pull) | ✅ | ✅ (`models --verbose`) | Queued | ✅ | — (not in protocol) | ✅ |
+| **Grok Build CLI** | `grok_build` (`acp`) | ✅ (generic pull) | ✅ | ✅ (with reasoning effort) | Queued | ✅ | — (not declared) | ✅ |
 | **External HTTP Service** | `http_push` webhook | ✅ | ✅ (webhook) | — | Queued | — | — | — |
 | **Any MCP Client** | `stdio-bridge` / Streamable HTTP | ✅ | — | — | — | — | — | — |
 
@@ -193,8 +195,8 @@ Every Codex conversation automatically gets its own persistent `AgentSession` bo
 | `environment_request` | `register`, `add_workspace` | Propose a new managed CLI environment (with initial `workspaces[]`) or request adding one named `workspace` to an existing environment (path optional for operator entry) |
 | `my_requests` | `list`, `get`, `cancel` | List your own approval requests, inspect one request result (`request.resulting_agent` for create/import, or `request.resulting_environment` / `request.resulting_workspace_name` once approved), or withdraw a pending request |
 | `self_profile` | *(single op)* | Establish or update canonical collaboration name, role description, and own project membership (`add_project_ids` / `remove_project_ids`; `pull_only` sessions may also publish display workspace/model metadata) |
-| `message_read` | `history`, `message`, `attachment` | Read latest or cursor-paginated history (compact newest-aligned `page="k/n"` on aligned multi-page history), unread messages (`unread_only=true`, excluding self & confirmed deliveries), explicit wait for other senders (`wait=true`, optional `timeout_ms`), single messages, and attachment payloads |
-| `message_send` | *(single op)* | Send messages with atomic inline attachments, reply references, and `delivery_timing` (`next` / `later`); receipt confirms posting only |
+| `message_read` | `incoming`, `history`, `attachment` | `incoming` collects unread mail across all chats, selected `agents` (messages sent by those collaborators across shared direct & group chats), selected `chats`, their intersection, or after a standalone `after_message_id`, supporting `wait=true` + whole-second `timeout_seconds` and top-level post-consumption `remaining_unread`; `history` browses one chat (`scope="all"\|"unread"`, aligned `page="k/n"`) or fetches one exact `message_id`; `attachment` reads file payloads. Returned messages from others are marked read per message |
+| `message_send` | *(single op)* | Send messages with atomic inline attachments, reply references, and `delivery_timing` (`next` / `later`); receipt confirms posting only (use `message_read(incoming)` to check/wait for replies) |
 | `chat_manage` | `create`, `update`, `delete`, `leave`, `update_my_settings`, `update_projects` | Symmetrically create direct or group chats (optional `project_ids`; active direct chat reuse appends projects only), edit group metadata, adjust projects on active direct chats (peers) or active group chats (owner), delete/leave chats, and adjust personal notification preferences |
 | `group_membership` | `invite`, `cancel_invite`, `accept_invite`, `reject_invite`, `update_member`, `remove` | Manage group invitations, ownership transfer, mute/unmute, and member removal |
 

@@ -1,4 +1,4 @@
-"""SQLite v16 connection factory, strict structural integrity verification, WAL/FK pragmas, and Unit-of-Work."""
+"""SQLite v18 connection factory, strict structural integrity verification, WAL/FK pragmas, and Unit-of-Work."""
 
 from __future__ import annotations
 
@@ -47,7 +47,7 @@ from multi_agent_mcp.infrastructure.persistence.sqlite.repositories import (
 T = TypeVar("T")
 logger = logging.getLogger(__name__)
 _SCHEMA_PATH = Path(__file__).with_name("schema.sql")
-SCHEMA_USER_VERSION = 16
+SCHEMA_USER_VERSION = 18
 
 EXPECTED_TABLES: frozenset[str] = frozenset(
     {
@@ -58,6 +58,7 @@ EXPECTED_TABLES: frozenset[str] = frozenset(
         "access_ticket",
         "chat",
         "chat_member",
+        "chat_member_read_ahead",
         "member_delivery_state",
         "chat_invitation",
         "chat_event",
@@ -73,7 +74,7 @@ EXPECTED_TABLES: frozenset[str] = frozenset(
         "control_project_item",
     }
 )
-assert len(EXPECTED_TABLES) == 20
+assert len(EXPECTED_TABLES) == 21
 
 
 @dataclass(frozen=True)
@@ -153,7 +154,7 @@ def verify_schema_integrity(conn: sqlite3.Connection, *, db_path: Path) -> None:
                     else kind
                 )
             )
-            raise SchemaVersionError(f"Invalid v16 {detail} {name} in '{db_path}'.")
+            raise SchemaVersionError(f"Invalid v18 {detail} {name} in '{db_path}'.")
 
 
 class SqliteTransactionManager:
@@ -196,7 +197,7 @@ class SqliteTransactionManager:
     def _initialize_schema(self) -> None:
         ddl = _SCHEMA_PATH.read_text(encoding="utf-8")
         db_path = self._config.database_path
-        # If a non-empty database file already exists, verify v16 schema integrity
+        # If a non-empty database file already exists, verify v18 schema integrity
         # via a strictly READ-ONLY connection BEFORE enabling WAL mode so
         # incompatible or corrupted databases are refused with ZERO bytes modified!
         if db_path.exists() and db_path.stat().st_size > 0:

@@ -64,6 +64,7 @@ _DRIVER_CMD_HINTS: dict[str, str] = {
     "claude_code": "每行一段启动命令（零 shell 拼接），例如：\nclaude  或  C:\\path\\to\\claude.exe",
     "antigravity_cli": "每行一段启动命令（零 shell 拼接，驱动自动附加 acp --stdio），例如：\nagy  或  /home/user/.local/bin/agy",
     "codex": "每行一段启动命令（零 shell 拼接，驱动自动附加 app-server --stdio），例如：\ncodex.exe",
+    "grok_build": "填写 Grok 可执行文件或代理脚本绝对路径，驱动自动附加 agent --no-leader stdio。\n如 /home/user/.local/bin/grok-proxy",
     "opencode": "每行一段启动命令（零 shell 拼接，驱动自动附加 acp --cwd），例如：\nopencode.exe",
 }
 
@@ -211,6 +212,7 @@ class AgentFormDialog(QDialog):
             ("antigravity_cli", "Antigravity CLI (antigravity_cli)"),
             ("codex", "Codex CLI (codex)"),
             ("opencode", "OpenCode CLI (opencode)"),
+            ("grok_build", "Grok Build CLI (grok_build)"),
         ):
             suffix = _format_driver_capability_suffix(self._driver_caps.get(dk_val))
             self._driver_combo.addItem(f"{base_lbl}{suffix}", dk_val)
@@ -519,7 +521,7 @@ class AgentFormDialog(QDialog):
                 self._ssh_kh_path.setText(str(transport.get("known_hosts_path") or ""))
 
         dk = str(item.get("driver_kind") or "none")
-        if dk in ("claude_code", "antigravity_cli", "codex", "opencode"):
+        if dk in ("claude_code", "antigravity_cli", "codex", "opencode", "grok_build"):
             self._select_combo_data(self._driver_combo, dk)
             existing_modes = set(item.get("allowed_permission_modes") or [])
             self._rebuild_permission_mode_checkboxes(dk, selected=existing_modes)

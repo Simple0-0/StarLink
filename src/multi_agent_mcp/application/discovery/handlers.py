@@ -135,7 +135,6 @@ class ListChatsHandler:
                 limit=limit,
             )
             items: list[dict[str, Any]] = []
-            unread = uow.messages.unread_counts(tuple(row.own.member for row in page))
             for row in page:
                 ch = row.chat
                 self_m = row.own.member
@@ -157,7 +156,6 @@ class ListChatsHandler:
                     ).to_dict(),
                     "self_role": self_m.role.value,
                     "status": ch.status.value,
-                    "unread_count": unread[self_m.member_id],
                 }
                 if row.peer is not None:
                     peer = row.peer.session
@@ -229,7 +227,6 @@ class GetChatDetailHandler:
                         member_id=m.member_id,
                         joined_after_sequence=m.joined_after_sequence,
                     )
-                    unread_count = uow.messages.unread_counts((m,))[m.member_id]
                     self_info = {
                         "can_speak": m.can_speak,
                         "member": member_identity(m, sess.name if sess else None),
@@ -237,7 +234,6 @@ class GetChatDetailHandler:
                             d_state.notification_mode.value if d_state else None
                         ),
                         "role": m.role.value,
-                        "unread_count": unread_count,
                     }
 
             settings: dict[str, Any] = {

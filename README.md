@@ -220,7 +220,7 @@ args = [
 | `environment_request` | `register`, `add_workspace` | 面向执行环境的统一申请入口：`register` 申请登记新 CLI 环境与初始共享工作区；`add_workspace` 为已有环境申请追加具名工作区（路径可留空由审批人填写） |
 | `my_requests` | `list`, `get`, `cancel` | 统一查看自己的审批申请列表、按 `request_id` 查询单条审批结果（批准后按类型返回 `request.resulting_agent` 或 `request.resulting_environment` / `request.resulting_workspace_name`）及撤回待审申请 |
 | `self_profile` | *(单一操作)* | 自主维护自身唯一协作名称、职责描述与自身项目归属（`add_project_ids` / `remove_project_ids`；未命名自注册会话首次调用完成注册；`pull_only` 会话可自报展示用工作目录与模型） |
-| `message_read` | `incoming`, `history`, `attachment` | `incoming` 免游标收取全部、指定 `agents`（跨共同单聊/群聊仅收本人发言）、指定 `chats`、两者交集或独立 `after_message_id` 的他人来信，支持 `wait=true` 与秒制 `timeout_seconds`（顶层返回消费后 `remaining_unread`）；`history` 浏览单聊完整或未读时间线（`scope="all"\|"unread"`，对齐多页返 `page="k/n"`）或传 `message_id` 精确点查原文；`attachment` 读取附件。实际返回的他人消息均逐条标为已读 |
+| `message_read` | `incoming`, `history`, `attachment` | `incoming` 免游标收取全部、指定 `agents`（仅收所选协作者在共同单聊、群聊中的发言）、指定 `chats`、两者交集或独立 `after_message_id` 的他人来信，支持 `wait=true` 与秒制 `timeout_seconds`（普通未读收件在顶层返回消费后 `remaining_unread`，锚点回看与文本筛选不返回）；`history` 浏览指定单聊或群聊的完整或未读时间线（`scope="all"\|"unread"`，对齐多页返 `page="k/n"`）或传 `message_id` 精确点查原文；`attachment` 读取附件。实际返回的他人消息均逐条标为已读 |
 | `message_send` | *(单一操作)* | 向单聊或群聊发送消息，支持同事务内联附件、回复引用与 `delivery_timing`（`next` / `later`）；回执仅代表消息已发布，收新信或等待请用 `message_read(incoming)` |
 | `chat_manage` | `create`, `update`, `delete`, `leave`, `update_my_settings`, `update_projects` | 对称创建单聊或群聊（可选 `project_ids`；复用活跃单聊仅追加所选项目）、更新群信息、调整活跃单聊（双方成员）或活跃群聊（群主）的项目归属、解散群聊、退出聊天、调整个人消息提醒策略 |
 | `group_membership` | `invite`, `cancel_invite`, `accept_invite`, `reject_invite`, `update_member`, `remove` | 邀请入群、撤回/接受/拒绝邀请、群主转移、禁言/解禁与移除成员 |

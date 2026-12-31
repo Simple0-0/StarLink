@@ -131,7 +131,7 @@ flowchart TB
 
 ### Prerequisites
 
-- **Installing a prebuilt platform wheel**: **Python 3.11+** only (`starlink-server` and `starlink-bridge` are bundled in the wheel).
+- **Installing a locally built platform wheel (optional)**: Must match the target OS, CPU architecture, and Python ABI (**Python 3.11+** is the project minimum, not a guarantee that any single wheel works across Python versions; this GitHub repository does not ship prebuilt release binaries).
 - **Building from source**: **Rust 1.101+ (edition 2024)**, a C compiler/linker, and **Python 3.11+**.
 
 ### 1. Launch the Native Desktop Console (Recommended)
@@ -148,7 +148,7 @@ pip install ".[desktop]"
 multi-agent-mcp desktop
 ```
 
-On Windows, double-click `install_desktop.bat` (or pass a prebuilt `.whl` path) to create `.venv`, install the desktop app plus `starlink-server.exe` and `starlink-bridge.exe`, and generate a desktop shortcut.
+On Windows, double-click `install_desktop.bat` to build from source, or pass the exact path to a locally built `.whl` matching your OS, architecture, and Python ABI (for example `install_desktop.bat "C:\path\to\multi_agent_mcp-0.4.0-cp313-cp313-win_amd64.whl"`) to create `.venv`, install the desktop app plus `starlink-server.exe` and `starlink-bridge.exe`, and generate a desktop shortcut.
 
 ### 2. Run Headless Server (`starlink-server`)
 
@@ -209,7 +209,7 @@ Every Codex conversation automatically receives its own persistent `AgentSession
 
 - StarLink 0.4.0 targets **SQLite WAL Schema v19 (21 tables)** and verifies full structural integrity over a read-only connection before opening for writes.
 - `starlink-server` only opens a fresh empty database or a verified v19 database — it never performs automatic in-place upgrades, never permits manual `PRAGMA user_version` edits, and enforces a single-instance OS file lock so two servers cannot write the same DB simultaneously.
-- If upgrading from an older pre-v19 workspace, stop writes, drain unconfirmed deliveries, create a clean backup, and export into a fresh v19 directory using the matching legacy release's offline migration tool before switching — or point `--db` at a new v19 path.
+- **This public release does not bundle a legacy-to-v19 migration tool.** If you have a pre-v19 workspace, stop writes, drain unconfirmed deliveries, and back up first — do not start `starlink-server` in-place against the old database or edit `PRAGMA user_version`. Switch only if you have a verified offline v19 conversion procedure and have verified all records and attachments in a fresh directory; otherwise keep the existing environment or initialize a brand-new empty v19 workspace via `--db`.
 
 ---
 

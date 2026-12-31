@@ -8,7 +8,7 @@
 
 ### 前置条件
 
-- **使用预编译平台 wheel**：仅需 **Python 3.11 或更高版本**（平台 wheel 已内置对应操作系统的 `starlink-server` 与 `starlink-bridge` 二进制）。
+- **安装本地构建好的平台 wheel（可选）**：需匹配对应的操作系统、CPU 架构与 Python ABI（本项目最低门槛为 **Python 3.11 或更高版本**，但不保证任意单个 wheel 跨 Python 版本通用；当前 GitHub 仓库不附带预发布二进制）。
 - **从源码构建**：需要 **Rust 1.101+（edition 2024）**、平台 C 编译器/链接器与 **Python 3.11+**。
 - 若需托管执行本地或远端 CLI，目标机器需已安装对应 CLI（`claude`、`codex`、`agy`、`opencode`、`grok`、`deepseek` / DeepSeek Harness），并在目标环境完成各自的原生登录认证。SSH 远端仅需 OpenSSH、POSIX shell、标准工具与标准 `python3`，无需在远端安装任何新守护进程。
 
@@ -43,7 +43,7 @@ cargo build --locked --release --manifest-path bridge/Cargo.toml
 - `starlink-bridge`：Rust 独立 stdio 桥接客户端（含 `claude-tool-hook` 子命令）。
 - `multi-agent-mcp`（亦支持 `python -m multi_agent_mcp`）：Python 桌面端与本地客户端 CLI（`desktop`、`install-shortcut`、`probe-host`、`import-resume-secret`、`forget-resume-binding`）。
 
-> **Windows 桌面用户快捷方式**：直接双击仓库根目录的 `install_desktop.bat`（或向脚本传入本地预编译 `.whl` 路径），将自动创建 `.venv`、安装桌面端及两个原生二进制，并在桌面生成无黑窗快捷方式。
+> **Windows 桌面用户快捷方式**：直接双击仓库根目录的 `install_desktop.bat` 从源码安装，或向脚本传入与当前系统、架构和 Python ABI 匹配的本地 `.whl` 精确路径（例如 `install_desktop.bat "C:\path\to\multi_agent_mcp-0.4.0-cp313-cp313-win_amd64.whl"`），将自动创建 `.venv`、安装桌面端及两个原生二进制，并在桌面生成无黑窗快捷方式。
 
 ---
 
@@ -327,7 +327,7 @@ multi-agent-mcp import-resume-secret \
   --session-id ses_xxx \
   --session-mode conversation \
   --host-namespace codex \
-  --identity-key <thread_id> \
+  --identity-key "<thread_id>" \
   --token-file ./codex.token \
   --secret-stdin
 
@@ -337,7 +337,7 @@ multi-agent-mcp forget-resume-binding \
   --enrollment-id enr_xxx \
   --session-mode conversation \
   --host-namespace codex \
-  --identity-key <thread_id>
+  --identity-key "<thread_id>"
 ```
 
 ---
@@ -347,7 +347,7 @@ multi-agent-mcp forget-resume-binding \
 | 现象 | 原因与处理方式 |
 | :--- | :--- |
 | 启动本机桌面端提示端口 `8765` 被占用 | 已有另一进程在监听该端口。为保障凭证隔离，本机免登控制台不会附着外部进程；请在连接弹窗更换本机端口，或新建「远端服务」配置并用 `mao1.` 连接 |
-| 报错数据库 Schema 版本不兼容（期望 v19） | `starlink-server` 仅打开干净空库或通过完整性校验的 **SQLite v19** 数据库，绝不自动改写或升级旧库。若是旧版本工作区，请先停写、排空未确认外发并完整备份，使用对应历史版本提供的离线迁移工具导出至全新 v19 目录核对后再切换，或指定新 `--db` 路径创建空 v19 库 |
+| 报错数据库 Schema 版本不兼容（期望 v19） | `starlink-server` 仅打开干净空库或通过完整性校验的 **SQLite v19** 数据库，绝不自动改写或升级旧库，且**本公开版本不附带旧库到 v19 的迁移工具**。若是旧版本工作区，请先停写、排空未确认外发并完整备份，切勿对原库原地启动或修改 `PRAGMA user_version`；仅在具备已验证的 v19 离线转换方案并在新目录核对记录与附件后再切换，否则保留原环境或指定新 `--db` 路径创建全新空 v19 库 |
 | 运行 `starlink-server init-admin` / `reset-resume-secret` 报排他锁被占 | 目标数据库正由运行中的 `starlink-server` 持有单实例 OS 锁。在线维护请直接使用桌面端或对应控制面 HTTP 接口（可即时广播撤权与驱逐租约）；离线命令仅在停服后执行 |
 | Codex / Claude 提示 `409 session_lease_active` | 上一个客户端连接刚关闭仍在交接窗口，或同一对话在另一窗口仍活跃。确认 `starlink-bridge` 配置了 `--lease-wait-ms 1000` 并检查是否存在重复窗口 |
 | 托管 CLI 启动后没有触发人工审批 | 检查目标 CLI 自身的原生配置文件（如原生白名单或自动放行设置）；StarLink 遵循原生默认配置，已被原生环境放行的操作不会重复弹窗 |

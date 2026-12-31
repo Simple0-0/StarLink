@@ -136,7 +136,7 @@ flowchart TB
 
 ### 环境要求
 
-- **安装预编译平台 wheel**：仅需 **Python 3.11+**（wheel 已内置对应平台的 `starlink-server` 与 `starlink-bridge` 原生二进制，无需编译）。
+- **安装本地构建好的平台 wheel（可选）**：需匹配对应的操作系统、CPU 架构与 Python ABI（本项目源码最低门槛为 **Python 3.11+**，但单个平台 wheel 仅适用于其构建时对应的 Python ABI，当前 GitHub 仓库不附带预发布二进制）。
 - **从源码构建**：需要 **Rust 1.101+（edition 2024）**、平台 C 编译器/链接器与 **Python 3.11+**。
 - 托管特定 CLI 时，目标本机或 SSH 主机需已安装对应 CLI 并完成原生登录；SSH 目标主机仅需 OpenSSH、POSIX shell 与标准 `python3`。
 
@@ -162,7 +162,7 @@ multi-agent-mcp desktop
 # 等价命令：python -m multi_agent_mcp desktop
 ```
 
-**Windows 一键安装与桌面快捷方式**：直接双击仓库根目录的 `install_desktop.bat`（或传入本地预编译 `.whl` 路径 `install_desktop.bat path\to\multi_agent_mcp-0.4.0-*.whl`），将自动创建 `.venv`、安装桌面端及原生二进制并生成桌面快捷方式。
+**Windows 一键安装与桌面快捷方式**：直接双击仓库根目录的 `install_desktop.bat`（或向脚本传入与当前系统、架构和 Python ABI 匹配的本地 `.whl` 精确路径，例如 `install_desktop.bat "C:\path\to\multi_agent_mcp-0.4.0-cp313-cp313-win_amd64.whl"`），将自动创建 `.venv`、安装桌面端及原生二进制并生成桌面快捷方式。
 
 ### 方式二：无头服务端部署（`starlink-server`）
 
@@ -234,7 +234,7 @@ args = [
 
 - 本版本使用 **SQLite WAL Schema v19（21 张表）**，启动前以只读连接做完整结构与约束校验。
 - `starlink-server` **只打开干净空库或通过校验的 v19 数据库**，拒绝静默修改、禁止自动升级、禁止手工修改 `PRAGMA user_version`，并通过单实例 OS 文件锁禁止两个服务同时写同一份库。
-- 若你持有旧版本（v19 之前）的工作区数据库，请勿直接覆盖或启动新服务：先停止写入并排空未确认外发、做好完整备份，再使用对应历史版本提供的离线导出工具迁移至全新 v19 目录并核对业务记录与附件后切换，或直接指定新 `--db` 路径初始化全新 v19 工作区。
+- **本公开版本不附带旧库到 v19 的迁移工具**。若你持有旧版本（v19 之前）的工作区数据库，请先停止写入、排空未确认外发并做好完整备份，切勿对原库原地启动 `starlink-server` 或手工修改 `PRAGMA user_version`；仅在拥有已验证的 v19 离线转换方案并在全新目录逐项核对业务记录与附件后方可切换，否则请继续保留原运行环境，或指定新的 `--db` 路径初始化全新空 v19 工作区。
 
 ---
 

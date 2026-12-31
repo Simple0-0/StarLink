@@ -1,0 +1,289 @@
+{
+  "none": {
+    "modes": [],
+    "safe": [],
+    "baseline": null,
+    "config": {
+      "driver_kind": "none"
+    },
+    "reserved": [],
+    "extras": false,
+    "sandbox": false,
+    "runtime": {}
+  },
+  "claude_code": {
+    "modes": [
+      "acceptEdits",
+      "auto",
+      "bypassPermissions",
+      "default",
+      "dontAsk",
+      "manual",
+      "plan"
+    ],
+    "safe": [
+      "acceptEdits",
+      "auto",
+      "default",
+      "plan"
+    ],
+    "baseline": "default",
+    "config": {
+      "backend": "cli_stream_json",
+      "driver_kind": "claude_code"
+    },
+    "reserved": [
+      "--add-dir",
+      "--allowedTools",
+      "--append-system-prompt",
+      "--effort",
+      "--input-format",
+      "--mcp-config",
+      "--model",
+      "--output-format",
+      "--permission-mode",
+      "--permission-prompt-tool",
+      "--permission-prompts",
+      "--print",
+      "--resume",
+      "--strict-mcp-config",
+      "-p"
+    ],
+    "extras": true,
+    "sandbox": false,
+    "runtime": {
+      "driver_kind": "claude_code",
+      "effort": null,
+      "permission_mode": null
+    }
+  },
+  "antigravity_cli": {
+    "modes": [
+      "accept-edits",
+      "auto",
+      "bypass-permissions",
+      "default",
+      "plan"
+    ],
+    "safe": [
+      "accept-edits",
+      "auto",
+      "default",
+      "plan"
+    ],
+    "baseline": "default",
+    "config": {
+      "backend": "acp_stdio",
+      "driver_kind": "antigravity_cli"
+    },
+    "reserved": [
+      "--add-dir",
+      "--agent",
+      "--continue",
+      "--conversation",
+      "--dangerously-skip-permissions",
+      "--effort",
+      "--input-format",
+      "--mode",
+      "--model",
+      "--no-server",
+      "--output-format",
+      "--print",
+      "--prompt",
+      "--resume",
+      "--sandbox",
+      "--stdio",
+      "--worker",
+      "--workspace",
+      "-c",
+      "-p",
+      "-r"
+    ],
+    "extras": true,
+    "sandbox": true,
+    "runtime": {
+      "agent_name": null,
+      "driver_kind": "antigravity_cli",
+      "effort": null,
+      "mode": null,
+      "sandbox": null
+    }
+  },
+  "codex": {
+    "modes": [
+      "never",
+      "on-request",
+      "untrusted"
+    ],
+    "safe": [
+      "on-request",
+      "untrusted"
+    ],
+    "baseline": "on-request",
+    "config": {
+      "backend": "app_server_stdio",
+      "driver_kind": "codex"
+    },
+    "reserved": [
+      "--add-dir",
+      "--ask-for-approval",
+      "--cd",
+      "--config",
+      "--dangerously-bypass-approvals-and-sandbox",
+      "--full-auto",
+      "--json",
+      "--model",
+      "--sandbox",
+      "-C",
+      "-a",
+      "-c",
+      "-m",
+      "-s"
+    ],
+    "extras": true,
+    "sandbox": true,
+    "runtime": {
+      "approval_policy": null,
+      "driver_kind": "codex",
+      "effort": null,
+      "sandbox_mode": null
+    }
+  },
+  "opencode": {
+    "modes": [
+      "build",
+      "plan"
+    ],
+    "safe": [
+      "build",
+      "plan"
+    ],
+    "baseline": "build",
+    "config": {
+      "backend": "acp_stdio",
+      "driver_kind": "opencode"
+    },
+    "reserved": [
+      "--agent",
+      "--attach",
+      "--auto",
+      "--continue",
+      "--cwd",
+      "--dir",
+      "--fork",
+      "--format",
+      "--model",
+      "--port",
+      "--print-logs",
+      "--session",
+      "-c",
+      "-m",
+      "-s"
+    ],
+    "extras": false,
+    "sandbox": false,
+    "runtime": {
+      "driver_kind": "opencode",
+      "effort": null,
+      "mode": null
+    }
+  },
+  "grok_build": {
+    "modes": [
+      "ask",
+      "default",
+      "plan"
+    ],
+    "safe": [
+      "ask",
+      "default",
+      "plan"
+    ],
+    "baseline": "default",
+    "config": {
+      "driver_kind": "grok_build"
+    },
+    "reserved": [
+      "--add-dir",
+      "--agent-profile",
+      "--allow",
+      "--allowed-tools",
+      "--allowedTools",
+      "--always-approve",
+      "--continue",
+      "--cwd",
+      "--debug",
+      "--debug-file",
+      "--deny",
+      "--effort",
+      "--fork",
+      "--leader",
+      "--leader-socket",
+      "--model",
+      "--no-leader",
+      "--permission-mode",
+      "--reasoning-effort",
+      "--resume",
+      "--rules",
+      "--sandbox",
+      "--session-id",
+      "--single",
+      "--system-prompt",
+      "--system-prompt-override",
+      "--yolo",
+      "-c",
+      "-m",
+      "-p",
+      "-r",
+      "-s"
+    ],
+    "extras": false,
+    "sandbox": false,
+    "runtime": {
+      "driver_kind": "grok_build",
+      "mode": null,
+      "effort": null
+    }
+  },
+  "deepseek_harness": {
+    "modes": [],
+    "safe": [],
+    "baseline": null,
+    "config": {
+      "driver_kind": "deepseek_harness"
+    },
+    "reserved": [
+      "--add-dir",
+      "--approval-policy",
+      "--dump-config",
+      "--dump-config-schema",
+      "--dump-default-config",
+      "--effort",
+      "--from-default-profile",
+      "--model",
+      "--patch",
+      "--permission-mode",
+      "--profile",
+      "--session-id"
+    ],
+    "extras": false,
+    "sandbox": false,
+    "runtime": {
+      "driver_kind": "deepseek_harness",
+      "effort": null
+    }
+  },
+  "http_push": {
+    "modes": [],
+    "safe": [],
+    "baseline": null,
+    "config": {
+      "driver_kind": "http_push",
+      "protocol_version": "v1"
+    },
+    "reserved": [],
+    "extras": false,
+    "sandbox": false,
+    "runtime": {}
+  }
+}

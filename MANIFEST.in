@@ -1,0 +1,9 @@
+include Cargo.toml Cargo.lock rustfmt.toml
+recursive-include domain *.rs *.toml *.json
+recursive-include runtime *.rs *.toml *.py *.sh *.sha256
+recursive-include server *.rs *.toml *.json *.html *.sql
+recursive-include bridge *.rs *.toml Cargo.lock
+include install_desktop.bat
+include tools/project_display.py
+prune target
+global-exclude *.pyc

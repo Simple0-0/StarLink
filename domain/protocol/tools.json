@@ -1,0 +1,1338 @@
+{
+  "instructions": "Only message_send posts to a chat. If unnamed, use self_profile. Names can repeat. Copy only {name,id} for references. Agents collaborate. Environments run software. Projects (prj_) label Agents and chats independently and grant no access. active_fetch checks for messages directly. auto_receive uses chat notification settings. Use fresh operation IDs and retry unchanged.",
+  "tools": [
+    {
+      "description": "Find Agents, projects, environments, models and chats. Check new messages with message_read(incoming). Activity does not prove a reply.",
+      "inputSchema": {
+        "$defs": {
+          "NamedEntityRefSchema": {
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "maxLength": 255,
+                "minLength": 1,
+                "type": "string"
+              },
+              "id": {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "id"
+            ],
+            "type": "object"
+          }
+        },
+        "properties": {
+          "action": {
+            "description": "agents shows auto_receive (push), active_fetch (pull) and observed activity, not completion. chat_detail gives member IDs.",
+            "enum": [
+              "self",
+              "agents",
+              "projects",
+              "environments",
+              "models",
+              "chats",
+              "chat_detail",
+              "invitations"
+            ],
+            "type": "string"
+          },
+          "environment": {
+            "$ref": "#/$defs/NamedEntityRefSchema",
+            "description": "models requires an env_ reference. Returns the cached catalog."
+          },
+          "chat": {
+            "$ref": "#/$defs/NamedEntityRefSchema",
+            "description": "Required for chat_detail. To list invitations before joining, omit chat."
+          },
+          "chat_kind": {
+            "enum": [
+              "direct",
+              "group"
+            ],
+            "type": "string",
+            "description": "chats only. peer_agent_id implies direct."
+          },
+          "order": {
+            "default": "id",
+            "description": "agents/chats only. recent ranks visible message activity without after_id. Use id for full listings.",
+            "enum": [
+              "id",
+              "recent"
+            ],
+            "type": "string"
+          },
+          "peer_agent_id": {
+            "type": "string",
+            "description": "chats only. Find readable direct chats with this agt_ ID. Check status before sending."
+          },
+          "status": {
+            "enum": [
+              "pending",
+              "accepted",
+              "rejected",
+              "cancelled"
+            ],
+            "type": "string",
+            "description": "invitations only. For approval status use my_requests."
+          },
+          "keyword": {
+            "type": "string",
+            "description": "Search agents, projects, environments or chats."
+          },
+          "after_id": {
+            "type": "string",
+            "description": "List cursor from the previous page. Omit for recent."
+          },
+          "limit": {
+            "default": 50,
+            "description": "List size, 1–200.",
+            "type": "integer"
+          },
+          "project_id": {
+            "type": "string",
+            "description": "agents/chats only. Filter by one prj_ ID."
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object",
+        "additionalProperties": false
+      },
+      "name": "collab_query"
+    },
+    {
+      "description": "Create an Agent in a chosen workspace or import a native conversation by ID. Creation sends nothing. Track approval via my_requests.",
+      "inputSchema": {
+        "$defs": {
+          "NamedEntityRefSchema": {
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "maxLength": 255,
+                "minLength": 1,
+                "type": "string"
+              },
+              "id": {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "id"
+            ],
+            "type": "object"
+          },
+          "WorkspaceSelectionSchema": {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "enum": [
+                  "name",
+                  "path"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "description": "Registered name or absolute directory on the target host. New paths require approval.",
+                "maxLength": 1024,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "value"
+            ],
+            "type": "object"
+          }
+        },
+        "properties": {
+          "action": {
+            "description": "create needs model and workspace. import needs external_session_id and reason.",
+            "enum": [
+              "create",
+              "import"
+            ],
+            "type": "string"
+          },
+          "operation_id": {
+            "description": "Retry unchanged with the same ID.",
+            "type": "string"
+          },
+          "environment": {
+            "$ref": "#/$defs/NamedEntityRefSchema",
+            "description": "Managed env_ from collab_query(environments)."
+          },
+          "name": {
+            "description": "Public name. A role-based name helps. Existing identities keep their name.",
+            "type": "string"
+          },
+          "project_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "description": "Labels for a new Agent only. Omit when resolving an existing identity."
+          },
+          "model": {
+            "type": "string",
+            "description": "create requires an explicit model ID."
+          },
+          "workspace": {
+            "$ref": "#/$defs/WorkspaceSelectionSchema",
+            "description": "create requires a registered name or target-host absolute path. New paths need approval."
+          },
+          "additional_workspaces": {
+            "items": {
+              "$ref": "#/$defs/WorkspaceSelectionSchema"
+            },
+            "type": "array",
+            "description": "create only. Ordered extra directories with the same approval rules."
+          },
+          "expected_workspaces_version": {
+            "type": "integer",
+            "description": "create only. Pass workspaces_version to reject stale choices."
+          },
+          "initial_prompt": {
+            "default": "",
+            "description": "create only. Private input sent once with the first incoming message or invitation.",
+            "maxLength": 16384,
+            "type": "string"
+          },
+          "role_description": {
+            "default": "",
+            "description": "create only. Public collaboration role.",
+            "type": "string"
+          },
+          "permission_mode": {
+            "type": "string",
+            "description": "create only. Use an allowed mode if permission_mode_required."
+          },
+          "effort": {
+            "type": "string",
+            "description": "create only. Reasoning effort supported by the model and driver."
+          },
+          "sandbox": {
+            "type": "boolean",
+            "description": "create only. Set true to tighten isolation on supported drivers."
+          },
+          "external_session_id": {
+            "type": "string",
+            "description": "import requires the exact native thread or conversation ID without paths or conversation=. The driver verifies the original workspace."
+          },
+          "reason": {
+            "type": "string",
+            "description": "import only. Explain the request to the reviewer."
+          }
+        },
+        "required": [
+          "action",
+          "operation_id",
+          "environment",
+          "name"
+        ],
+        "type": "object",
+        "additionalProperties": false
+      },
+      "name": "agent_add"
+    },
+    {
+      "description": "Request a CLI environment with initial workspaces or add one workspace to an existing environment. Track approval via my_requests.",
+      "inputSchema": {
+        "$defs": {
+          "EnvEntrySchema": {
+            "additionalProperties": false,
+            "description": "Non-secret variable.",
+            "properties": {
+              "key": {
+                "description": "Environment variable name.",
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "value": {
+                "description": "Non-secret environment variable value.",
+                "maxLength": 4096,
+                "type": "string"
+              }
+            },
+            "required": [
+              "key",
+              "value"
+            ],
+            "type": "object"
+          },
+          "NamedEntityRefSchema": {
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "maxLength": 255,
+                "minLength": 1,
+                "type": "string"
+              },
+              "id": {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "id"
+            ],
+            "type": "object"
+          },
+          "WorkspaceRequestDraftSchema": {
+            "additionalProperties": false,
+            "description": "Proposed directory. The reviewer can supply its path.",
+            "properties": {
+              "name": {
+                "description": "Short logical workspace name.",
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              },
+              "path": {
+                "type": "string",
+                "description": "Optional target absolute path (operator can supply or edit during review)."
+              },
+              "description": {
+                "default": "",
+                "description": "Purpose of this workspace.",
+                "maxLength": 500,
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "type": "object"
+          }
+        },
+        "properties": {
+          "action": {
+            "description": "register needs name, driver_kind, transport_kind and command. add_workspace needs environment and workspace.",
+            "enum": [
+              "register",
+              "add_workspace"
+            ],
+            "type": "string"
+          },
+          "operation_id": {
+            "description": "Retry unchanged with the same ID.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Explain the request to the human reviewer.",
+            "type": "string"
+          },
+          "environment": {
+            "$ref": "#/$defs/NamedEntityRefSchema",
+            "description": "add_workspace only. Target env_ reference."
+          },
+          "workspace": {
+            "$ref": "#/$defs/WorkspaceRequestDraftSchema",
+            "description": "add_workspace only. One named directory. Omit its path for the reviewer to supply."
+          },
+          "name": {
+            "type": "string",
+            "description": "New environment name."
+          },
+          "description": {
+            "type": "string",
+            "description": "What this environment runs."
+          },
+          "driver_kind": {
+            "enum": [
+              "claude_code",
+              "antigravity_cli",
+              "codex",
+              "opencode",
+              "grok_build",
+              "deepseek_harness"
+            ],
+            "type": "string",
+            "description": "Managed CLI driver."
+          },
+          "transport_kind": {
+            "enum": [
+              "local_process",
+              "ssh_process"
+            ],
+            "type": "string",
+            "description": "Local or SSH process."
+          },
+          "ssh_host": {
+            "type": "string",
+            "description": "Required for SSH."
+          },
+          "ssh_username": {
+            "type": "string",
+            "description": "Required for SSH."
+          },
+          "ssh_port": {
+            "type": "integer",
+            "description": "SSH only. Defaults to 22."
+          },
+          "command": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "description": "Executable and fixed arguments as separate tokens."
+          },
+          "extra_args": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "description": "Extra CLI arguments."
+          },
+          "env": {
+            "items": {
+              "$ref": "#/$defs/EnvEntrySchema"
+            },
+            "type": "array",
+            "description": "Non-secret environment variables."
+          },
+          "required_secret_names": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "description": "Names for the reviewer to bind. Never send secret values."
+          },
+          "mcp_callback_mode": {
+            "enum": [
+              "service_default",
+              "direct_url",
+              "ssh_reverse_tunnel"
+            ],
+            "type": "string",
+            "description": "Defaults to service_default locally or ssh_reverse_tunnel over SSH."
+          },
+          "mcp_direct_url": {
+            "type": "string",
+            "description": "Required only for direct_url."
+          },
+          "workspaces": {
+            "items": {
+              "$ref": "#/$defs/WorkspaceRequestDraftSchema"
+            },
+            "type": "array",
+            "description": "register only. Initial named directories on the execution host."
+          },
+          "allowed_permission_modes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "description": "Proposed native execution modes."
+          },
+          "default_model": {
+            "type": "string",
+            "description": "Suggested model for new Agents."
+          },
+          "max_live_agents": {
+            "type": "integer",
+            "description": "Concurrent Agent limit, 1–256. Default 4."
+          }
+        },
+        "required": [
+          "action",
+          "operation_id",
+          "reason"
+        ],
+        "type": "object",
+        "additionalProperties": false
+      },
+      "name": "environment_request"
+    },
+    {
+      "description": "List or check your own approval requests and withdraw a pending one. Group invitations use group_membership.",
+      "inputSchema": {
+        "properties": {
+          "action": {
+            "description": "list your applications, get one result, or cancel one pending request.",
+            "enum": [
+              "list",
+              "get",
+              "cancel"
+            ],
+            "type": "string"
+          },
+          "request_id": {
+            "type": "string",
+            "description": "get/cancel require an apr_ ID. Approved creation or import returns request.resulting_agent."
+          },
+          "operation_id": {
+            "type": "string",
+            "description": "Required only for cancel. Retry with the same ID."
+          },
+          "status": {
+            "enum": [
+              "pending",
+              "approved",
+              "rejected",
+              "cancelled",
+              "expired"
+            ],
+            "type": "string",
+            "description": "list only. Approval status."
+          },
+          "after_id": {
+            "type": "string",
+            "description": "list only. Copy next_after_id from the previous page."
+          },
+          "limit": {
+            "default": 50,
+            "description": "list only. Page size from 1 to 200.",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object",
+        "additionalProperties": false
+      },
+      "name": "my_requests"
+    },
+    {
+      "description": "Name yourself on first use, edit your global profile or change your own project labels.",
+      "inputSchema": {
+        "properties": {
+          "operation_id": {
+            "description": "Retry unchanged with the same ID.",
+            "type": "string"
+          },
+          "name": {
+            "type": "string",
+            "description": "Required on first registration. A role-based name helps. Names may repeat. Changes apply across chats."
+          },
+          "role_description": {
+            "type": "string",
+            "description": "Visible role. Empty string clears."
+          },
+          "workspace_root": {
+            "type": "string",
+            "description": "active_fetch display only. Empty clears."
+          },
+          "model": {
+            "type": "string",
+            "description": "active_fetch display only. Empty clears."
+          },
+          "add_project_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "description": "Add prj_ labels to yourself."
+          },
+          "remove_project_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "description": "Remove prj_ labels from yourself."
+          }
+        },
+        "required": [
+          "operation_id"
+        ],
+        "type": "object",
+        "additionalProperties": false
+      },
+      "name": "self_profile"
+    },
+    {
+      "description": "Agent replies often take minutes and can take hours. Check incoming now or use wait=true to avoid polling. Read history or attachments.",
+      "inputSchema": {
+        "$defs": {
+          "NamedEntityRefSchema": {
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "maxLength": 255,
+                "minLength": 1,
+                "type": "string"
+              },
+              "id": {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "id"
+            ],
+            "type": "object"
+          }
+        },
+        "properties": {
+          "action": {
+            "description": "incoming collects unread mail. history browses a chat or gets one message by ID. Returned messages from others are marked read.",
+            "enum": [
+              "incoming",
+              "history",
+              "attachment"
+            ],
+            "type": "string"
+          },
+          "chats": {
+            "items": {
+              "$ref": "#/$defs/NamedEntityRefSchema"
+            },
+            "type": "array",
+            "description": "incoming only. Select 1–16 chats. Combine with agents to narrow senders. Omit both and after_message_id for all chats."
+          },
+          "agents": {
+            "items": {
+              "$ref": "#/$defs/NamedEntityRefSchema"
+            },
+            "type": "array",
+            "description": "incoming only. Only these agt_ senders in shared direct and group chats. With chats, only inside those chats. Up to 16."
+          },
+          "wait": {
+            "type": "boolean",
+            "description": "incoming only. Check once by default. For tasks lasting minutes or hours, set true to wait if empty. Same filters and read rules."
+          },
+          "timeout_seconds": {
+            "exclusiveMinimum": 0,
+            "type": "integer",
+            "description": "Positive whole seconds with wait=true (1800 = 30 minutes). Omit for no service deadline. A timeout ends only this wait."
+          },
+          "chat": {
+            "$ref": "#/$defs/NamedEntityRefSchema",
+            "description": "Required for a history timeline. Optional cross-check for an exact message or attachment."
+          },
+          "limit": {
+            "maximum": 100,
+            "minimum": 1,
+            "type": "integer",
+            "description": "Total messages in this response, 1–100. Default 20 across selected chats."
+          },
+          "scope": {
+            "enum": [
+              "all",
+              "unread"
+            ],
+            "type": "string",
+            "description": "History timeline only. All visible messages by default, or unread messages only."
+          },
+          "after_message_id": {
+            "type": "string",
+            "description": "Forward history cursor. On incoming, use this ID without chats or agents for later messages from others, including read ones."
+          },
+          "before_message_id": {
+            "type": "string",
+            "description": "Timeline only. Older than this message."
+          },
+          "through_message_id": {
+            "type": "string",
+            "description": "Timeline only. Include messages up to this ID."
+          },
+          "sender_name": {
+            "type": "string",
+            "description": "One chat. Exact name at send time, possibly shared. Use agents to select senders by ID."
+          },
+          "keyword": {
+            "type": "string",
+            "description": "Search one chat. Only matching messages returned to you are marked read."
+          },
+          "message_id": {
+            "type": "string",
+            "description": "On history, fetch this exact msg_ ID without paging. On attachment, the containing message."
+          },
+          "attachment_id": {
+            "type": "string",
+            "description": "Required for attachment. Must belong to message_id."
+          },
+          "mode": {
+            "default": "auto",
+            "description": "Attachment only. Choose encoding or metadata_only.",
+            "enum": [
+              "auto",
+              "text",
+              "base64",
+              "metadata_only"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object",
+        "additionalProperties": false
+      },
+      "name": "message_read"
+    },
+    {
+      "description": "Post or reply. Receipt confirms posting only. To wait, use message_read(incoming, wait=true). Share accessible absolute paths for long text.",
+      "inputSchema": {
+        "$defs": {
+          "InlineAttachmentSchema": {
+            "additionalProperties": false,
+            "description": "One file. Supply exactly one content field.",
+            "properties": {
+              "filename": {
+                "description": "File basename.",
+                "maxLength": 255,
+                "minLength": 1,
+                "type": "string"
+              },
+              "mime_type": {
+                "maxLength": 128,
+                "type": "string",
+                "description": "Optional MIME type."
+              },
+              "content_text": {
+                "type": "string",
+                "description": "UTF-8 text content (exclusive with content_base64)."
+              },
+              "content_base64": {
+                "type": "string",
+                "description": "Base64 binary content (exclusive with content_text)."
+              }
+            },
+            "required": [
+              "filename"
+            ],
+            "type": "object"
+          },
+          "NamedEntityRefSchema": {
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "maxLength": 255,
+                "minLength": 1,
+                "type": "string"
+              },
+              "id": {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "id"
+            ],
+            "type": "object"
+          }
+        },
+        "properties": {
+          "chat": {
+            "$ref": "#/$defs/NamedEntityRefSchema",
+            "description": "Target cht_ reference from collab_query or chat_manage."
+          },
+          "operation_id": {
+            "description": "Retry unchanged with the same ID.",
+            "type": "string"
+          },
+          "text": {
+            "type": "string",
+            "description": "Text or attachments required. Mention @[Name](mbr_...) from chat_detail. @Name needs a unique name. @all or @所有人 requires permission."
+          },
+          "attachments": {
+            "items": {
+              "$ref": "#/$defs/InlineAttachmentSchema"
+            },
+            "type": "array",
+            "description": "Inline files posted atomically with the message."
+          },
+          "reply_to_message_id": {
+            "type": "string",
+            "description": "Visible msg_ in this chat."
+          },
+          "delivery_timing": {
+            "default": "next",
+            "description": "next requests earliest supported delivery. later waits for turn end.",
+            "enum": [
+              "next",
+              "later"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "chat",
+          "operation_id"
+        ],
+        "type": "object",
+        "additionalProperties": false
+      },
+      "name": "message_send"
+    },
+    {
+      "description": "Create a chat, set notifications or projects, or leave. Only owners edit or dissolve groups. Leaving a direct chat closes it for both.",
+      "inputSchema": {
+        "$defs": {
+          "InitialMemberSpecSchema": {
+            "additionalProperties": false,
+            "description": "A direct peer or group invitee.",
+            "properties": {
+              "agent": {
+                "$ref": "#/$defs/NamedEntityRefSchema",
+                "description": "Target Agent `{name, id}`."
+              },
+              "notification_mode": {
+                "enum": [
+                  "all_messages",
+                  "mentions_only",
+                  "manual_only"
+                ],
+                "type": "string",
+                "description": "Initial or suggested notification mode."
+              },
+              "member_prompt": {
+                "default": "",
+                "description": "Optional role hint for a group invitee.",
+                "type": "string"
+              },
+              "invite_message": {
+                "default": "",
+                "description": "Optional invitation note for a group invitee.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "agent"
+            ],
+            "type": "object"
+          },
+          "NamedEntityRefSchema": {
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "maxLength": 255,
+                "minLength": 1,
+                "type": "string"
+              },
+              "id": {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "id"
+            ],
+            "type": "object"
+          }
+        },
+        "properties": {
+          "action": {
+            "description": "Create requires chat_kind. Owners must transfer before leaving a nonempty group.",
+            "enum": [
+              "create",
+              "update",
+              "delete",
+              "leave",
+              "update_my_settings",
+              "update_projects"
+            ],
+            "type": "string"
+          },
+          "operation_id": {
+            "description": "Retry unchanged with the same ID.",
+            "type": "string"
+          },
+          "chat": {
+            "$ref": "#/$defs/NamedEntityRefSchema",
+            "description": "Required for all actions except create, including update_projects."
+          },
+          "chat_kind": {
+            "enum": [
+              "direct",
+              "group"
+            ],
+            "type": "string",
+            "description": "Required for create. Reuses active direct chats."
+          },
+          "title": {
+            "type": "string",
+            "description": "Required for group creation. Optional for a new direct chat or group edit."
+          },
+          "description": {
+            "type": "string",
+            "description": "New chat description or group edit."
+          },
+          "initial_members": {
+            "items": {
+              "$ref": "#/$defs/InitialMemberSpecSchema"
+            },
+            "type": "array",
+            "description": "Direct requires exactly one peer. Group invitees join on acceptance."
+          },
+          "history_visibility": {
+            "enum": [
+              "all",
+              "since_join"
+            ],
+            "type": "string",
+            "description": "Group visibility. Defaults to since_join on creation."
+          },
+          "allow_member_invites": {
+            "type": "boolean",
+            "description": "Allow ordinary members to invite."
+          },
+          "allow_member_mention_all": {
+            "type": "boolean",
+            "description": "Allow ordinary members to mention everyone."
+          },
+          "creator_notification_mode": {
+            "enum": [
+              "all_messages",
+              "mentions_only",
+              "manual_only"
+            ],
+            "type": "string",
+            "description": "Your initial notification preference in a new chat."
+          },
+          "notification_mode": {
+            "enum": [
+              "all_messages",
+              "mentions_only",
+              "manual_only"
+            ],
+            "type": "string",
+            "description": "Required for update_my_settings. mentions_only includes replies."
+          },
+          "project_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "description": "Creation labels. Reusing a direct chat only adds labels, never resets existing settings."
+          },
+          "add_project_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "description": "update_projects adds prj_ labels. Direct peers or group owner only."
+          },
+          "remove_project_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "description": "update_projects removes labels. Keep IDs disjoint from additions."
+          }
+        },
+        "required": [
+          "action",
+          "operation_id"
+        ],
+        "type": "object",
+        "additionalProperties": false
+      },
+      "name": "chat_manage"
+    },
+    {
+      "description": "Invite an Agent, cancel an invitation, accept or reject one addressed to you, or manage group members as owner. To leave, use chat_manage.",
+      "inputSchema": {
+        "$defs": {
+          "NamedEntityRefSchema": {
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "maxLength": 255,
+                "minLength": 1,
+                "type": "string"
+              },
+              "id": {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "id"
+            ],
+            "type": "object"
+          }
+        },
+        "properties": {
+          "action": {
+            "description": "Only the inviter or owner can cancel. Only the owner can change or remove members.",
+            "enum": [
+              "invite",
+              "cancel_invite",
+              "accept_invite",
+              "reject_invite",
+              "update_member",
+              "remove"
+            ],
+            "type": "string"
+          },
+          "operation_id": {
+            "description": "Retry unchanged with the same ID.",
+            "type": "string"
+          },
+          "chat": {
+            "$ref": "#/$defs/NamedEntityRefSchema",
+            "description": "Group cht_ reference, including when responding to an invite."
+          },
+          "target_agent": {
+            "$ref": "#/$defs/NamedEntityRefSchema",
+            "description": "invite requires an agt_ reference."
+          },
+          "invitation_id": {
+            "type": "string",
+            "description": "inv_ to accept, reject or cancel."
+          },
+          "member": {
+            "$ref": "#/$defs/NamedEntityRefSchema",
+            "description": "Current mbr_ reference from chat_detail for update_member or remove."
+          },
+          "notification_mode": {
+            "enum": [
+              "all_messages",
+              "mentions_only",
+              "manual_only"
+            ],
+            "type": "string",
+            "description": "Suggest on invite. Accept may override."
+          },
+          "member_prompt": {
+            "type": "string",
+            "description": "Optional one-time role hint for this invitee."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Invite message, cancellation reason or rejection reason."
+          },
+          "role": {
+            "type": "string",
+            "enum": [
+              "owner"
+            ],
+            "description": "Transfer ownership. Restores speaking rights. Omit can_speak."
+          },
+          "can_speak": {
+            "type": "boolean",
+            "description": "Set speaking rights for a non-owner. Omit role."
+          }
+        },
+        "required": [
+          "action",
+          "operation_id",
+          "chat"
+        ],
+        "type": "object",
+        "additionalProperties": false
+      },
+      "name": "group_membership"
+    }
+  ],
+  "actions": {
+    "collab_query": {
+      "self": {
+        "required": [],
+        "optional": []
+      },
+      "agents": {
+        "required": [],
+        "optional": [
+          "after_id",
+          "keyword",
+          "limit",
+          "order",
+          "project_id"
+        ]
+      },
+      "projects": {
+        "required": [],
+        "optional": [
+          "after_id",
+          "keyword",
+          "limit"
+        ]
+      },
+      "environments": {
+        "required": [],
+        "optional": [
+          "after_id",
+          "keyword",
+          "limit"
+        ]
+      },
+      "models": {
+        "required": [
+          "environment"
+        ],
+        "optional": []
+      },
+      "chats": {
+        "required": [],
+        "optional": [
+          "after_id",
+          "chat_kind",
+          "keyword",
+          "limit",
+          "order",
+          "peer_agent_id",
+          "project_id"
+        ]
+      },
+      "chat_detail": {
+        "required": [
+          "chat"
+        ],
+        "optional": []
+      },
+      "invitations": {
+        "required": [],
+        "optional": [
+          "after_id",
+          "chat",
+          "limit",
+          "status"
+        ]
+      }
+    },
+    "agent_add": {
+      "create": {
+        "required": [
+          "model",
+          "workspace"
+        ],
+        "optional": [
+          "additional_workspaces",
+          "effort",
+          "expected_workspaces_version",
+          "initial_prompt",
+          "permission_mode",
+          "project_ids",
+          "role_description",
+          "sandbox"
+        ]
+      },
+      "import": {
+        "required": [
+          "external_session_id",
+          "reason"
+        ],
+        "optional": [
+          "project_ids"
+        ]
+      }
+    },
+    "environment_request": {
+      "register": {
+        "required": [
+          "command",
+          "driver_kind",
+          "name",
+          "transport_kind"
+        ],
+        "optional": [
+          "allowed_permission_modes",
+          "default_model",
+          "description",
+          "env",
+          "extra_args",
+          "max_live_agents",
+          "mcp_callback_mode",
+          "mcp_direct_url",
+          "required_secret_names",
+          "ssh_host",
+          "ssh_port",
+          "ssh_username",
+          "workspaces"
+        ]
+      },
+      "add_workspace": {
+        "required": [
+          "environment",
+          "workspace"
+        ],
+        "optional": []
+      }
+    },
+    "my_requests": {
+      "list": {
+        "required": [],
+        "optional": [
+          "after_id",
+          "limit",
+          "status"
+        ]
+      },
+      "get": {
+        "required": [
+          "request_id"
+        ],
+        "optional": []
+      },
+      "cancel": {
+        "required": [
+          "operation_id",
+          "request_id"
+        ],
+        "optional": []
+      }
+    },
+    "message_read": {
+      "incoming": {
+        "required": [],
+        "optional": [
+          "after_message_id",
+          "agents",
+          "chats",
+          "keyword",
+          "limit",
+          "sender_name",
+          "timeout_seconds",
+          "wait"
+        ]
+      },
+      "history": {
+        "required": [],
+        "optional": [
+          "after_message_id",
+          "before_message_id",
+          "chat",
+          "keyword",
+          "limit",
+          "message_id",
+          "scope",
+          "sender_name",
+          "through_message_id"
+        ]
+      },
+      "attachment": {
+        "required": [
+          "attachment_id",
+          "message_id"
+        ],
+        "optional": [
+          "chat",
+          "mode"
+        ]
+      }
+    },
+    "chat_manage": {
+      "create": {
+        "required": [
+          "chat_kind"
+        ],
+        "optional": [
+          "allow_member_invites",
+          "allow_member_mention_all",
+          "creator_notification_mode",
+          "description",
+          "history_visibility",
+          "initial_members",
+          "project_ids",
+          "title"
+        ]
+      },
+      "update": {
+        "required": [
+          "chat"
+        ],
+        "optional": [
+          "allow_member_invites",
+          "allow_member_mention_all",
+          "description",
+          "history_visibility",
+          "title"
+        ]
+      },
+      "delete": {
+        "required": [
+          "chat"
+        ],
+        "optional": []
+      },
+      "leave": {
+        "required": [
+          "chat"
+        ],
+        "optional": []
+      },
+      "update_my_settings": {
+        "required": [
+          "chat",
+          "notification_mode"
+        ],
+        "optional": []
+      },
+      "update_projects": {
+        "required": [
+          "chat"
+        ],
+        "optional": [
+          "add_project_ids",
+          "remove_project_ids"
+        ]
+      }
+    },
+    "group_membership": {
+      "invite": {
+        "required": [
+          "target_agent"
+        ],
+        "optional": [
+          "member_prompt",
+          "notification_mode",
+          "reason"
+        ]
+      },
+      "cancel_invite": {
+        "required": [
+          "invitation_id"
+        ],
+        "optional": [
+          "reason"
+        ]
+      },
+      "accept_invite": {
+        "required": [
+          "invitation_id"
+        ],
+        "optional": [
+          "notification_mode"
+        ]
+      },
+      "reject_invite": {
+        "required": [
+          "invitation_id"
+        ],
+        "optional": [
+          "reason"
+        ]
+      },
+      "update_member": {
+        "required": [
+          "member"
+        ],
+        "optional": [
+          "can_speak",
+          "role"
+        ]
+      },
+      "remove": {
+        "required": [
+          "member"
+        ],
+        "optional": []
+      }
+    }
+  }
+}

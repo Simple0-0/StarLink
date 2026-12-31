@@ -1,0 +1,94 @@
+{
+  "codec": 1,
+  "sources": {
+    "drivers": "2a2b63e4cee0f810cb9938303154bdea7c8e6429737c5a0b5a70921121b76408",
+    "environment": "e683fcbbb81087f823e990183ee008f95153fc5a77e7b2712841d862deef00d8"
+  },
+  "modes": {
+    "none": {
+      "all": [],
+      "safe": []
+    },
+    "claude_code": {
+      "all": [
+        "acceptEdits",
+        "auto",
+        "bypassPermissions",
+        "default",
+        "dontAsk",
+        "manual",
+        "plan"
+      ],
+      "safe": [
+        "acceptEdits",
+        "auto",
+        "default",
+        "plan"
+      ]
+    },
+    "antigravity_cli": {
+      "all": [
+        "accept-edits",
+        "auto",
+        "bypass-permissions",
+        "default",
+        "plan"
+      ],
+      "safe": [
+        "accept-edits",
+        "auto",
+        "default",
+        "plan"
+      ]
+    },
+    "codex": {
+      "all": [
+        "never",
+        "on-request",
+        "untrusted"
+      ],
+      "safe": [
+        "on-request",
+        "untrusted"
+      ]
+    },
+    "opencode": {
+      "all": [
+        "build",
+        "plan"
+      ],
+      "safe": [
+        "build",
+        "plan"
+      ]
+    },
+    "grok_build": {
+      "all": [
+        "ask",
+        "default",
+        "plan"
+      ],
+      "safe": [
+        "ask",
+        "default",
+        "plan"
+      ]
+    },
+    "deepseek_harness": {
+      "all": [],
+      "safe": []
+    },
+    "http_push": {
+      "all": [],
+      "safe": []
+    }
+  },
+  "dangerous": [
+    "bypass-permissions",
+    "bypassPermissions",
+    "dontAsk",
+    "never"
+  ],
+  "default_live_sessions": 4,
+  "maximum_live_sessions": 256
+}

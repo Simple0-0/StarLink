@@ -1,1 +1,0 @@
-"""GroupChat invitation handshake handlers."""

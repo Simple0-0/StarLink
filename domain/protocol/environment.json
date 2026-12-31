@@ -1,0 +1,28 @@
+{
+  "forbidden": [
+    "BASH_ENV",
+    "DYLD_FRAMEWORK_PATH",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+    "ENV",
+    "GIT_SSH_COMMAND",
+    "IFS",
+    "LD_AUDIT",
+    "LD_LIBRARY_PATH",
+    "LD_PRELOAD",
+    "NODE_OPTIONS",
+    "PYTHONHOME",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "SSH_ASKPASS",
+    "ZDOTDIR"
+  ],
+  "dangerous": [
+    "bypass-permissions",
+    "bypassPermissions",
+    "dontAsk",
+    "never"
+  ],
+  "default_live_sessions": 4,
+  "maximum_live_sessions": 256
+}

@@ -1,1 +1,0 @@
-"""Registry & AccessTicket application handlers."""

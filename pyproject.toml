@@ -1,11 +1,11 @@
 [build-system]
-requires = ["setuptools>=77"]
+requires = ["setuptools>=77", "setuptools-rust>=1.12,<2"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "starlink-mcp"
-version = "0.2.0"
-description = "Autonomous multi-agent collaboration over MCP — connect Claude Code, Codex, Antigravity, OpenCode & more with direct/group chats, managed CLI runtimes, and native approvals."
+name = "multi-agent-mcp"
+version = "0.4.0"
+description = "StarLink collaboration service, native bridge, desktop and enrollment SDK"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
@@ -19,6 +19,8 @@ keywords = [
     "claude-code",
     "codex",
     "opencode",
+    "grok-build",
+    "deepseek-harness",
     "acp",
 ]
 classifiers = [
@@ -28,29 +30,17 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Rust",
     "Topic :: Software Development :: Libraries :: Application Frameworks",
     "Topic :: Communications :: Chat",
 ]
-dependencies = [
-    "mcp>=2.3.0",
-    "anyio>=4",
-    "fastapi>=0.115.0",
-    "uvicorn[standard]>=0.30.0",
-    "pydantic>=2.9.0",
-    "httpx>=0.28.0",
-    "websockets>=15",
-]
+dependencies = ["httpx>=0.28,<1"]
 
 [project.optional-dependencies]
-desktop = [
-    "PySide6-Essentials>=6.7.0",
-]
-dev = [
-    "ruff>=0.8.0",
-]
+desktop = ["PySide6-Essentials>=6.7", "httpcore>=1.0.7,<2"]
+dev = ["ruff>=0.8.0"]
 
 [project.scripts]
-starlink = "multi_agent_mcp.cli:main"
 multi-agent-mcp = "multi_agent_mcp.cli:main"
 
 [project.urls]
@@ -58,19 +48,28 @@ Homepage = "https://github.com/Simple0-0/StarLink"
 Repository = "https://github.com/Simple0-0/StarLink"
 Issues = "https://github.com/Simple0-0/StarLink/issues"
 
-[tool.setuptools]
-package-dir = { "" = "src" }
-
 [tool.setuptools.packages.find]
-where = ["src"]
+where = ["python"]
 include = ["multi_agent_mcp*"]
+namespaces = false
 
 [tool.setuptools.package-data]
-multi_agent_mcp = [
-    "infrastructure/persistence/sqlite/*.sql",
-    "interfaces/desktop/*.svg",
-]
+"multi_agent_mcp.interfaces.desktop" = ["*.svg", "display.json"]
+
+[[tool.setuptools-rust.bins]]
+target = "starlink-bridge"
+path = "bridge/Cargo.toml"
+cargo-manifest-args = ["--locked"]
+debug = false
+
+[[tool.setuptools-rust.bins]]
+target = "starlink-server"
+path = "server/Cargo.toml"
+cargo-manifest-args = ["--locked"]
+debug = false
 
 [tool.ruff]
-src = ["src"]
-exclude = [".venv", "build", "dist"]
+src = ["python", "tools"]
+target-version = "py311"
+line-length = 100
+exclude = [".venv", "build", "dist", "target"]

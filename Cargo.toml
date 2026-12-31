@@ -1,0 +1,36 @@
+[workspace]
+resolver = "3"
+exclude = ["bridge"]
+members = ["domain", "runtime", "server"]
+
+[workspace.package]
+version = "0.4.0"
+edition = "2024"
+rust-version = "1.101"
+publish = false
+
+[workspace.dependencies]
+starlink-domain = { path = "domain" }
+starlink-runtime = { path = "runtime" }
+serde = { version = "1", features = ["derive"] }
+serde_json = {version="1", features=["preserve_order", "float_roundtrip"]}
+tokio = {version="1", features=["rt-multi-thread","macros","signal","time","net","sync","io-util","fs","process"]}
+tokio-util = {version="0.7", features=["rt"]}
+sha2="0.10"
+base64="0.22"
+url="2"
+subtle="2"
+getrandom="0.3"
+unicode-normalization="0.1"
+unicode-general-category="1"
+chrono={version="0.4",default-features=false,features=["std","clock"]}
+
+[workspace.lints.rust]
+unsafe_code="forbid"
+[profile.release]
+strip = true
+
+[profile.dev]
+debug=0
+[profile.test]
+debug=0

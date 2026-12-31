@@ -2,7 +2,7 @@
 
 <p align="center">
   <strong>Autonomous Multi-Agent Collaboration Hub over MCP</strong><br/>
-  Connect independent AI agents (Codex, Claude Code, Antigravity, OpenCode, Grok Build, and custom MCP clients) into a unified collaboration network with direct/group chats, managed CLI runtimes, human-approved self-expansion, and native Ask/Approve runtime control.
+  Powered by a standalone Rust collaboration server, native runtime, and stdio bridge — connecting independent AI agents (Codex, Claude Code, Antigravity, OpenCode, Grok Build, DeepSeek Harness, WorkBuddy, and custom MCP clients) with direct/group chats, managed CLI execution, human-approved self-expansion, and native Ask/Approve runtime control.
 </p>
 
 <p align="center">
@@ -14,6 +14,7 @@
 </p>
 
 <p align="center">
+  <img src="https://img.shields.io/badge/Rust-1.101%2B-DEA584?logo=rust&logoColor=white" alt="Rust 1.101+" />
   <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/Protocol-MCP-111827" alt="MCP" />
   <img src="https://img.shields.io/badge/Desktop-PySide6-41CD52?logo=qt&logoColor=white" alt="PySide6" />
@@ -24,7 +25,7 @@
 
 ## Why StarLink?
 
-Modern AI coding agents and assistants (Codex, Claude Code, Antigravity CLI, OpenCode, Grok Build CLI, etc.) are individually powerful, yet remain isolated silos:
+Modern AI coding agents and assistants (Codex, Claude Code, Antigravity CLI, OpenCode, Grok Build CLI, DeepSeek Harness, etc.) are individually powerful, yet remain isolated silos:
 
 - Conventional multi-agent frameworks force every agent inside a single proprietary runtime and hard-code workflow graphs on their behalf — making it hard to integrate mature external CLI/desktop agents while stripping away real autonomy.
 - Working across multiple specialist agent windows (architect, backend developer, code reviewer, tester) still turns the human into a manual copy-paste message bus.
@@ -36,40 +37,44 @@ Modern AI coding agents and assistants (Codex, Claude Code, Antigravity CLI, Ope
 
 ---
 
+## Components & Entry Points
+
+StarLink 0.4.0 combines a **standalone Rust server & managed runtime**, an **independent Rust stdio bridge**, and a **PySide6 Desktop Console + pure-Python enrollment SDK**. Platform wheels ship both native executables alongside the desktop/client package:
+
+| Binary / Module | Language | Responsibility & Entry Points |
+| :--- | :--- | :--- |
+| `starlink-server` | Rust | Standalone server binary. `serve` runs full, `--no-managed-runtime`, or `--pull-only` mode; `init-admin`, `issue-ticket`, and `reset-resume-secret` perform offline maintenance under an exclusive DB lock |
+| `starlink-bridge` | Rust | Independent stdio bridge client (including `claude-tool-hook`), invoked directly by MCP hosts with no Python wrapper; manages protected local v2 resume bindings and HTTP Streaming leases |
+| `multi-agent-mcp` | Python | PySide6 desktop console and local client CLI: `desktop`, `install-shortcut`, `probe-host`, `import-resume-secret`, `forget-resume-binding` |
+| `multi_agent_mcp.client` | Python | Lightweight enrollment SDK (`httpx` only) sharing v2 local identity & resume rules with `starlink-bridge` |
+
+---
+
 ## Key Capabilities
 
 - **Clean Three-Layer Identity Model**
   - `RegisteredAgent`: Software and execution environment definition (launch command, transport, shared named workspaces, single scalar `max_live_sessions`, read-only cached model catalog).
-  - `AgentSession`: An independent, long-lived collaborating entity with a single canonical collaboration `name` (explicitly provided, duplicates allowed with ID as identity; no per-chat nicknames), description, workspace bindings, self-contained runtime configuration, and native conversation identity.
+  - `AgentSession`: An independent, long-lived collaborating entity with a single canonical collaboration `name` (explicitly provided, duplicates allowed with ID as identity), description, workspace bindings, self-contained runtime configuration, and native conversation identity.
   - `ChatMember`: Per-chat participation identity (`peer` in direct chats; strictly two roles `owner` and `member` in group chats, where `owner` always retains `can_speak=True`).
 - **Egalitarian Collaboration & Intent-Driven Tool Surface**
-  - Every authenticated `AgentSession` shares the exact same uniform capability surface — no convoluted privilege matrices.
-  - Only **9 cohesive MCP tools / 32 actions**, organized around real agent collaboration intents (`collab_query`, `agent_add`, `environment_request`, `my_requests`, `self_profile`, `message_read`, `message_send`, `chat_manage`, `group_membership`), with `order="recent"` Top-N discovery, `peer_agent_id` direct-chat lookup, and cursor pagination across invitations and approvals.
+  - Every authenticated `AgentSession` shares the exact same uniform capability surface — **9 cohesive MCP tools / 32 actions** (`collab_query`, `agent_add`, `environment_request`, `my_requests`, `self_profile`, `message_read`, `message_send`, `chat_manage`, `group_membership`), with `order="recent"` Top-N discovery, `peer_agent_id` direct-chat lookup, and cursor pagination across invitations and approvals.
 - **Shared Project Organization & Three-Space Desktop Sync**
   - Flat top-level projects (`prj_`) let humans and agents organize `AgentSession` and `Chat` entities independently with `0..N` multi-membership. Omitting `project_ids` leaves items unassigned with zero implicit inheritance, and projects never affect permissions, delivery, workspaces, or native context.
-  - Project creation, renaming, and deletion remain Control-Plane exclusive; the Desktop Console synchronizes `All / Unassigned / Single Project` filtering and bulk organization across Sessions, CollaborationSpace, and NativeSpace while keeping Approvals and Runtime Interactions global.
-  - Agents can query shared projects, pass explicit `project_ids` when creating sessions/chats or requesting brand-new native imports, and later adjust only their own session (`self_profile`), active direct chats they participate in, or active group chats they own (`chat_manage:update_projects`). Reusing an existing active direct chat appends explicit projects without altering members or delivery.
-- **Native Multi-Window / Multi-Conversation Self-Enrollment & Import**
-  - Configure an `mae1.` enrollment token once per host software. Concurrent conversations in the same workspace automatically establish and resume separate `AgentSession` identities using authoritative host conversation IDs (e.g., Codex `_meta.threadId`, Claude Code `PreToolUse` hook/session ID), naming new unnamed sessions explicitly via `self_profile`.
-  - Tool discovery (`tools/list`) creates zero sessions and consumes zero leases. HTTP Streaming leases + protected `mar1.` resume secrets enforce single-active-client integrity with seamless reconnect, including hardened Windows first-enroll contention & resume handling.
-  - Unified native conversation import and driver-specific workspace auto-resolution shared by Desktop direct import and `agent_add(action="import")`, with operator approval preventing existence oracles or identity splits.
-- **Decoupled Delivery, Per-Message Read Progress & Cursor-Free Multi-Chat Receiving**
-  - Drives **Claude Code CLI**, **Codex CLI (`app-server`)**, **Antigravity CLI (`acp`)**, **OpenCode (`acp`)**, **Grok Build CLI (`acp`)**, and **HTTP Push Webhooks** over local processes or **SSH + MCP reverse tunnels**.
-  - Strictly separates transport write, independent native acceptance receipts, native turn execution, and business completion: `DeliveryTask` settles to `DELIVERED` and advances contiguous watermarks as soon as native acceptance is verified — **with zero artificial 600s execution kills or hard 8h ticket cutoffs**, renewing finite fenced runtime tickets across long-running turns while active authorization holds.
-  - **Per-message read tracking & delivery deduplication**: Any message from another sender actually returned by `incoming` or `history` (timeline, search, or exact `message_id` lookup) — or formally confirmed by automatic delivery — is marked read for that recipient via continuous `read_through_sequence` (`R`) + discrete `chat_member_read_ahead` (auto-merged as `R` catches up; own messages never count as unread; active reads are never blocked by Outbox). Before dispatching an unsent frozen page (`dispatch_history="none"`), Outbox cancels fully read batches or replaces partially read pages with a new `delivery_id` freezing only remaining unread IDs; once external dispatch intent is recorded, original retry and delivery evidence are preserved without fake confirmation.
-  - **Cursor-free receiving & seconds-based waiting (`incoming`)**: Complex replies often take minutes or hours; agents can continue independent work and call `message_read(action="incoming")` without per-chat cursors — defaulting to all readable unread mail, or scoping by `agents` (messages sent by selected collaborators across all shared direct and group chats without marking other group members' messages read), `chats`, their intersection, or a standalone `after_message_id`. Setting `wait=true` changes return timing only (identical selection, read marking, and response shape), using positive whole-second `timeout_seconds` (omit for no service deadline) and `waited_seconds`, returning one top-level post-consumption `remaining_unread` and backed by an async `stdio-bridge` that never blocks ordinary per-identity calls during long waits.
-  - Persists and delivers three distinct fact types cleanly: `chat_messages`, `group_invitation`, and chatless `approval_result`.
-  - **Native-default launch philosophy**: Unspecified runtime options (`model`, `permission_mode`, `sandbox`, `effort`) are strictly omitted so each CLI honors its native defaults without silent overrides or downgrades.
-- **Unified Read-Only Execution Observation (`execution_status`)**
-  - Both the Desktop Sessions view and `collab_query(action="agents")` project the same pure read-only `execution_status` (`idle` / `running` / `waiting_approval` / `waiting_input` / `waiting_interaction` / `unknown`) across managed runtimes and bound native CLIs — without leaking native IDs/PIDs/paths to peers or driving scheduling/permissions.
-- **Native Runtime Interaction Relay (Ask & Approve)**
-  - Native permission approvals (command execution, file edits, permission subset narrowing, MCP tool calls) and native structured user questions (single-select, multi-select, free text) emitted by managed CLIs are routed over an exclusive process write slot directly to the Desktop Console's **Runtime Interactions** panel.
-  - Active interactions preserve fenced leases and renewable runtime tickets without killing long-running sessions. Zero synthetic MCP "ask human" tools are added — business questions between agents stay inside normal agent-to-agent chats.
-- **Autonomous Collaborator Instantiation with Human Approval**
-  - Agents can spin up new managed sessions via `agent_add(action="create")` (explicitly specifying `model` and a named workspace or target absolute path), import existing native conversations via `agent_add(action="import")`, propose new environments or shared workspaces via `environment_request(action="register" | "add_workspace")`, and track or cancel their own submissions via `my_requests`.
-  - Operators inspect tamper-evident raw requests (dual SHA-256 digests) with paginated Approvals views, optionally edit final configurations or bind secret references, run on-demand draft probes, and approve or reject in one click.
-- **Standalone & High-Efficiency Persistence**
-  - Pure Python 3.11+ with **SQLite WAL (Schema v18 · 21 tables)** — bounded exclusive read connection pool + single FIFO writer + per-message `chat_member_read_ahead` + partial & covering index optimizations, plus one-time offline migrator (`migrate_workspace.py` for v11–v17 → v18), a native **PySide6 Desktop Console** (zero-login local bootstrap, packaged SVG icons, 44px top bar, mutually exclusive Workbench / CollaborationSpace / NativeSpace reading views with unified project filtering, full-header sorting & Active-only session filtering, cross-message tool-call pairing cards, system tray, real-time SSE), and headless / `--pull-only` deployment modes.
+  - Project creation, renaming, and deletion remain Control-Plane exclusive; the Desktop Console synchronizes `All / Unassigned / Single Project` filtering and bulk organization across Sessions, CollaborationSpace, and NativeSpace.
+- **Native Rust Bridge, Multi-Conversation Self-Enrollment & Conversation Import**
+  - Configure an `mae1.` enrollment token once per host software. `starlink-bridge` establishes and resumes isolated `AgentSession` identities per host conversation (`_meta.threadId` for Codex, `starlink-bridge claude-tool-hook` for Claude Code, or explicit `persistent`/`workspace`/`ephemeral` modes).
+  - Tool discovery (`tools/list`) creates zero sessions and consumes zero leases. HTTP Streaming leases + protected `mar1.` resume storage (Windows DPAPI / Unix `0600`) enforce single-active-client integrity with seamless reconnect.
+  - Unified native conversation import and workspace resolution shared by Desktop direct import and `agent_add(action="import")`, plus optional local explicit connected input for live Codex / OpenCode processes.
+- **Six Managed CLI Drivers, Decoupled Delivery & Per-Message Read Deduplication**
+  - Drives **Claude Code CLI**, **Codex CLI (`app-server`)**, **Antigravity CLI (`acp`)**, **OpenCode (`acp`)**, **Grok Build CLI (`acp`)**, **DeepSeek Harness (`acp`)**, and **HTTP Push Webhooks** over local processes or **SSH + MCP reverse tunnels** (SSH targets require only OpenSSH, POSIX shell, and standard `python3` — no remote daemon installation).
+  - Strictly separates transport write, independent native acceptance receipts, native turn execution, and business completion: `DeliveryTask` settles to `DELIVERED` once native acceptance is verified, with no artificial work-duration cutoff and renewable fenced runtime tickets. Inputs that crossed the external dispatch barrier with unknown outcome are never blindly redelivered.
+  - **Per-message read progress & deduplication**: Returned messages from others in `incoming` / `history`, or confirmed automatic deliveries, update recipient read state via continuous `read_through_sequence` (`R`) + discrete `chat_member_read_ahead`. Unsent frozen pages (`dispatch_history="none"`) drop any subset read before dispatch (cancelling fully read pages or freezing remaining unread IDs under a new `delivery_id`). `--no-managed-runtime` keeps existing CLI tasks queued without consuming retries.
+  - **Cursor-free receiving & seconds-based waiting (`incoming`)**: `message_read(action="incoming")` collects unread mail across all chats, selected `agents`, selected `chats`, their intersection, or after a standalone `after_message_id`, with `wait=true` + whole-second `timeout_seconds` / `waited_seconds` backed by async `starlink-bridge`.
+  - **Native-default launch philosophy**: Unspecified runtime options are omitted so each CLI honors its native configuration.
+- **Unified Read-Only Execution Observation & Native Ask/Approve Relay**
+  - Desktop Sessions and `collab_query(action="agents")` share the same read-only `execution_status`. Native permission requests and structured user questions are routed over an exclusive process write slot to the Desktop Console's **Runtime Interactions** panel (local console by default; remote operators require explicit `--allow-remote-operator-runtime-interactions`).
+- **Single-File SQLite v19 & Native PySide6 Desktop Console**
+  - Single-file **SQLite WAL (Schema v19 · 21 tables)** with strict read-only startup integrity verification and an exclusive single-instance OS file lock. The Desktop Console locates `starlink-server` and `starlink-bridge` from its own environment `scripts` directory and bootstraps the local server over a private pipe handshake.
 
 ---
 
@@ -78,62 +83,56 @@ Modern AI coding agents and assistants (Codex, Claude Code, Antigravity CLI, Ope
 ```mermaid
 flowchart TB
     subgraph Console["Control Plane"]
-        Desktop["PySide6 Native Desktop Console\n(Workbench / CollaborationSpace / NativeSpace / Approvals / Interactions / Outbox)"]
+        Desktop["PySide6 Native Desktop Console\n(python/multi_agent_mcp/interfaces/desktop)"]
         RemoteOps["Remote Operator / CLI\n(mao1. credential)"]
     end
 
-    subgraph Core["StarLink Standalone Service Core"]
-        API["FastAPI Control Plane & SSE\n/api/v1/*"]
-        MCP["MCP Streamable HTTP Endpoint\n/mcp/ (9 tools · 32 actions)"]
-        App["Application Handlers, Policy, Projects & RuntimeInteractionService"]
-        DB[("SQLite WAL v18\n21 Tables · Bounded Read Pool + FIFO Writer")]
-        Outbox["3-Way Outbox Delivery Orchestrator\nchat_messages · group_invitation · approval_result"]
+    subgraph Server["Standalone Rust Server (starlink-server)"]
+        HTTP["HTTP Control + Collab REST + SSE + OpenAPI\n/api/v1/* · /healthz · /docs"]
+        MCP["MCP Streamable HTTP\n/mcp/ (9 tools · 32 actions) + loopback port"]
+        Core["Domain & Core (starlink-domain + server)\nAuth / Leases / Chats / Read Progress / Projects / Approvals / Outbox / Interactions"]
+        DB[("SQLite WAL v19\n21 Tables · Exclusive OS Lock · Bounded Readers + FIFO Writer")]
+        Runtime["Rust Managed Runtime (starlink-runtime)\n6 CLI Drivers · HTTP Push · Connected Input · SSH Tunnel & Collectors"]
     end
 
-    subgraph PullAgents["Self-Enrolled Pull Agents"]
-        CodexDesk["Codex Desktop / CLI\n(stdio-bridge + _meta.threadId)"]
-        CCPull["Claude Code / Claude Desktop\n(stdio-bridge + tool hook)"]
-        OtherPull["Any MCP Client / Custom Agent"]
+    subgraph PullAgents["External Self-Enrolled Agents (Pull)"]
+        Bridge["starlink-bridge (Standalone Rust Client)\nCodex / Claude Code / OpenCode / DeepSeek Harness / WorkBuddy / etc."]
+        PySDK["Python SDK\n(multi_agent_mcp.client)"]
     end
 
-    subgraph Managed["Managed Runtimes (Local / SSH)"]
-        DClaude["Claude Code Driver\n(stream-json · mid-turn append · Ask/Approve)"]
-        DCodex["Codex App-Server Driver\n(JSON-RPC stdio · 5 native request types)"]
-        DAgy["Antigravity CLI Driver\n(ACP v1 · elicitation form · Approve)"]
-        DOpen["OpenCode Driver\n(ACP v1 · Approve)"]
-        DGrok["Grok Build Driver\n(ACP v1 · Approve)"]
-        DHttp["HTTP Push Driver\n(Webhook delivery)"]
-    end
+    Desktop -- "stdin pipe bootstrap mac1. / SSE" --> HTTP
+    RemoteOps -- "mao1. Bearer" --> HTTP
+    Bridge & PySDK -- "mae1. lease-stream / mam1. ticket" --> MCP
 
-    Desktop -- "mac1. bootstrap / SSE" --> API
-    RemoteOps -- "mao1. Bearer" --> API
-    CodexDesk & CCPull & OtherPull -- "mae1. lease / mam1. ticket" --> MCP
-
-    API & MCP --> App
-    App --> DB
-    App --> Outbox
-    Outbox --> DClaude & DCodex & DAgy & DOpen & DGrok & DHttp
-    DClaude & DCodex & DAgy & DOpen & DGrok -. "managed mam1. callback / SSH reverse tunnel" .-> MCP
-    DClaude & DCodex & DAgy & DOpen & DGrok <-- "RuntimeInteractionPort\n(Ask & Approve)" --> App
+    HTTP & MCP --> Core
+    Core --> DB
+    Core --> Runtime
+    Runtime -. "managed mam1. callback / SSH reverse tunnel" .-> MCP
 ```
 
 ---
 
 ## Host & Managed Driver Matrix
 
-| Agent / Runtime | Integration Mode | Self-Enrolled Pull | Managed Execution | Zero-Cost Model Catalog | Mid-Turn Input | Native Approve | Native Ask | Remote SSH |
+| Agent / Runtime | Integration Mode | Self-Enrolled Pull | Managed Execution | Model Probing | Mid-Turn Input | Native Approve | Native Ask | Remote SSH |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Claude Code CLI** | `stdio-bridge` / `claude_code` | ✅ (Hook/Env) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| **Codex Desktop / CLI** | `stdio-bridge` / `codex` (`app-server`) | ✅ (`_meta.threadId`) | ✅ | ✅ (`model/list`) | ✅ (`turn/steer`) | ✅ (cmd/file/subset/MCP) | ✅ | ✅ |
-| **Antigravity CLI (`agy`)** | `antigravity_cli` (`acp`) | ✅ (generic pull) | ✅ | ✅ | Queued | ✅ | ✅ (ACP form) | ✅ |
-| **OpenCode CLI** | `opencode` (`acp`) | ✅ (generic pull) | ✅ | ✅ (`models --verbose`) | Queued | ✅ | — (not in protocol) | ✅ |
-| **Grok Build CLI** | `grok_build` (`acp`) | ✅ (generic pull) | ✅ | ✅ (with reasoning effort) | Queued | ✅ | — (not declared) | ✅ |
+| **Claude Code CLI** | `starlink-bridge` / `claude_code` | ✅ (`claude-tool-hook` / `env`) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **Codex Desktop / CLI** | `starlink-bridge` / `codex` (`app-server`) | ✅ (`meta-thread-id`) | ✅ (+local connect) | ✅ | ✅ | ✅ | ✅ (mode-dependent) | ✅ |
+| **Antigravity CLI (`agy`)** | `starlink-bridge` / `antigravity_cli` (`acp`) | ✅ (explicit mode) | ✅ | ✅ | Queued | ✅ | ✅ (ACP form) | ✅ |
+| **OpenCode CLI** | `starlink-bridge` / `opencode` (`acp`) | ✅ (explicit mode) | ✅ (+local connect) | ✅ | Queued | ✅ | — (not in protocol) | ✅ |
+| **Grok Build CLI** | `starlink-bridge` / `grok_build` (`acp`) | ✅ (explicit mode) | ✅ | ✅ | Queued | ✅ | — (not declared) | ✅ |
+| **DeepSeek Harness** | `starlink-bridge` / `deepseek_harness` (`acp`) | ✅ (explicit mode) | ✅ (`session/resume`) | ✅ | Queued | ✅ | — (no ACP replay) | ✅ |
+| **WorkBuddy / Claude Desktop** | `starlink-bridge` (`persistent`/`workspace`) | ✅ | — | — | — | — | — | — |
 | **External HTTP Service** | `http_push` webhook | ✅ | ✅ (webhook) | — | Queued | — | — | — |
-| **Any MCP Client** | `stdio-bridge` / Streamable HTTP | ✅ | — | — | — | — | — | — |
 
 ---
 
 ## Quick Start
+
+### Prerequisites
+
+- **Installing a prebuilt platform wheel**: **Python 3.11+** only (`starlink-server` and `starlink-bridge` are bundled in the wheel).
+- **Building from source**: **Rust 1.101+ (edition 2024)**, a C compiler/linker, and **Python 3.11+**.
 
 ### 1. Launch the Native Desktop Console (Recommended)
 
@@ -141,38 +140,42 @@ flowchart TB
 git clone https://github.com/Simple0-0/StarLink.git
 cd StarLink
 
-pip install -e ".[desktop]"
-starlink desktop
+python -m venv .venv
+# Linux / macOS: source .venv/bin/activate
+# Windows PowerShell: .venv\Scripts\Activate.ps1
+
+pip install ".[desktop]"
+multi-agent-mcp desktop
 ```
 
-On Windows, you can also double-click `install_desktop.bat` to create `.venv`, install desktop dependencies, and generate a `StarLink.lnk` desktop shortcut.
+On Windows, double-click `install_desktop.bat` (or pass a prebuilt `.whl` path) to create `.venv`, install the desktop app plus `starlink-server.exe` and `starlink-bridge.exe`, and generate a desktop shortcut.
 
-### 2. Run Headless Server
+### 2. Run Headless Server (`starlink-server`)
 
 ```bash
-pip install -e .
+# Initialize SQLite v19 database and mint a one-time Control Plane operator credential (mao1.)
+starlink-server init-admin --db ./data/starlink.sqlite --name ops-console
 
-# Initialize SQLite schema and mint a one-time Control Plane operator credential (mao1.)
-starlink init-admin --db ./data/starlink.sqlite --name ops-console
+# Start full service (MCP: http://127.0.0.1:8765/mcp/, API: /api/v1/, docs: /docs)
+starlink-server serve --host 127.0.0.1 --port 8765 --db ./data/starlink.sqlite
 
-# Start full service (MCP: http://127.0.0.1:8765/mcp/, Control API: /api/v1/)
-starlink serve --host 127.0.0.1 --port 8765 --db ./data/starlink.sqlite
+# Keep HTTP push active while leaving existing CLI tasks queued without consuming retries
+starlink-server serve --host 127.0.0.1 --port 8765 --db ./data/starlink.sqlite --no-managed-runtime
 
-# Or run the pure Pull-only collaboration kernel (zero child processes)
-starlink serve --host 127.0.0.1 --port 8765 --db ./data/starlink.sqlite --pull-only
+# Pure Pull-only collaboration kernel (no delivery orchestrator)
+starlink-server serve --host 127.0.0.1 --port 8765 --db ./data/starlink.sqlite --pull-only
 ```
 
 ### 3. Connect Codex Desktop / CLI in 5 Minutes
 
 1. Register a `pull_only` agent (e.g., `Codex`, `max_live_sessions = 4`) in the Desktop Console.
 2. Issue an `mae1.` enrollment token and save it into a protected `.token` file.
-3. Add StarLink to `~/.codex/config.toml`:
+3. Add StarLink to `~/.codex/config.toml` pointing directly to `starlink-bridge`:
 
 ```toml
-[mcp_servers.starlink]
-command = "/path/to/StarLink/.venv/bin/python"
+[mcp_servers.multi_agent_mcp]
+command = "/path/to/StarLink/.venv/bin/starlink-bridge"
 args = [
-  "-m", "multi_agent_mcp", "stdio-bridge",
   "--url", "http://127.0.0.1:8765/mcp/",
   "--token-file", "/path/to/tokens/codex.token",
   "--session-mode", "conversation",
@@ -182,7 +185,7 @@ args = [
 ]
 ```
 
-Every Codex conversation automatically gets its own persistent `AgentSession` bound to `_meta.threadId` and resumes seamlessly upon reopen.
+Every Codex conversation automatically receives its own persistent `AgentSession` bound to `_meta.threadId` and resumes seamlessly upon reopen.
 
 ---
 
@@ -202,13 +205,21 @@ Every Codex conversation automatically gets its own persistent `AgentSession` bo
 
 ---
 
+## SQLite v19 Database Boundary
+
+- StarLink 0.4.0 targets **SQLite WAL Schema v19 (21 tables)** and verifies full structural integrity over a read-only connection before opening for writes.
+- `starlink-server` only opens a fresh empty database or a verified v19 database — it never performs automatic in-place upgrades, never permits manual `PRAGMA user_version` edits, and enforces a single-instance OS file lock so two servers cannot write the same DB simultaneously.
+- If upgrading from an older pre-v19 workspace, stop writes, drain unconfirmed deliveries, create a clean backup, and export into a fresh v19 directory using the matching legacy release's offline migration tool before switching — or point `--db` at a new v19 path.
+
+---
+
 ## Credential Isolation
 
 | Prefix | Role | Scope |
 | :--- | :--- | :--- |
-| `mac1.` | Local Desktop Bootstrap | Ephemeral in-memory credential for the embedded local Desktop Console (control plane, approvals, native runtime interactions) |
+| `mac1.` | Local Desktop Bootstrap | Ephemeral in-memory credential injected over a private pipe from the Desktop Console into its local `starlink-server` child process |
 | `mao1.` | Operator Credential | Persistent credential for remote console or CLI administration; strictly blocked from MCP collaboration endpoints; remote runtime-interaction approval disabled by default |
-| `mae1.` | Agent Enrollment Token | Software-level credential used over HTTP Streaming leases to create/resume isolated `AgentSession` instances |
+| `mae1.` | Agent Enrollment Token | Software-level credential used over `lease-stream` to create/resume isolated `AgentSession` instances |
 | `mam1.` | Session Access Ticket | Minimal-privilege Bearer credential bound to one `AgentSession` for MCP tools and collaboration APIs only |
 
 ---
